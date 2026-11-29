@@ -112,9 +112,9 @@
 \begin{slide}[.65]{\cite[PRAWNS]{BBDLN26} for Signing}
 \1 Context-aware threshold PRF
   \2 Let $F(x)$ be a $t$-of-$n$ threshold PRF
-  \2 Each operator gives a share of $F(x)$ under a context $(m, J)$
-  \2 Any $t$ shares with the same context give $F(x)$, $t-1$ learn nothing
-  \2 Shares under different contexts do not combine to $F(x)$
+  \2 Each operator in quorum $J$ gives a share of $F(x)$ under the context $m$
+  \2 Any $t$ shares for the same $m$ and $J$ give $F(x)$, $t-1$ learn nothing
+  \2 Shares under different $m$ or $J$ do not combine to $F(x)$
 \1 Keygen
   \2 WOTS chain starts at PRF value $y_0 = F(x_0)$
   \2 Same chain steps $y_{i+1} = H(y_i)$ (MPC or by dealer in the clear)
@@ -132,7 +132,7 @@ Example of 2-of-3\\
   $P_1$ & $k_0, k_2$ & $\mask_{01}, \mask_{12}$ \\
   $P_2$ & $k_0, k_1$ & $\mask_{02}, \mask_{12}$}
 \tnote{$F(x) = H(k_0, x) \oplus H(k_1, x) \oplus H(k_2, x)$\\
-For context of message $m$ and quorum $J = \{P_0, P_1\}$\\
+For message $m$ and quorum $J = \{P_0, P_1\}$\\
 $P_0$ gives $H(k_1, x) \oplus H(k_2, x) \oplus H(\mask_{01}, x, m, J)$ \\
 $P_1$ gives $H(k_0, x) \oplus H(\mask_{01}, x, m, J)$}
 \end{slide}

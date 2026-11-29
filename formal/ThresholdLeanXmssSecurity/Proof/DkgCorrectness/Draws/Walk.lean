@@ -61,9 +61,6 @@ def SafeThen (D : C.Coalition) {α : Type} (post : α → (HashOutput → Prop) 
 
 variable (D : C.Coalition)
 
-theorem safeThen_pure {α : Type} (post : α → (HashOutput → Prop) → Prop) (a : α) (Q : HashOutput → Prop) :
-    SafeThen (E := E) D post (pure a) Q ↔ post a Q := Iff.rfl
-
 theorem safeThen_query_bind {α : Type} (post : α → (HashOutput → Prop) → Prop) (t : (PartySpec C E RealSpec).Domain)
     (k : (PartySpec C E RealSpec).Range t → OracleComp (PartySpec C E RealSpec) α) (Q : HashOutput → Prop) :
     SafeThen D post (liftM (OracleSpec.query t) >>= k) Q ↔

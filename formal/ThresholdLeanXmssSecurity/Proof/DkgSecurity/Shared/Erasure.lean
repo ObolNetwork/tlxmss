@@ -16,7 +16,7 @@ Three general facts that read no flag.
   function that computes the flag from the records and from the states of `impl` before and after.
 * `FlagErases.fst` gives one law of the result.
 
-`monitorCommutes_stream` and `monitorKeeps_stream` are the two premises of `dkgTsigRun_obsEq` for
+`monitorCommutes_stream` and the keep property of the monitor are the two premises of `dkgTsigRun_obsEq` for
 `streamWorld` with the unit observation.
 -/
 
@@ -226,9 +226,6 @@ theorem monitorCommutes_stream : MonitorCommutes (streamWorld prims D) := fun t 
   WorldSplit.commutes_of_streamAtom (streamAtom_noProgram prims D t (by
     rcases t with (_ | _) | _ <;> simp_all [WorldProgramQuery, GameCount.MonitorCall]))
     (streamAtom_noProgram prims D t' ht')
-
-/-- In `streamWorld` a call of the monitor keeps the unit observation. -/
-theorem monitorKeeps_stream : MonitorKeeps (streamWorld prims D) fun _ => () := fun _ _ _ _ _ => rfl
 
 end Stream
 

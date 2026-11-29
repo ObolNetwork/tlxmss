@@ -5,9 +5,9 @@ import ThresholdLeanXmssSecurity.Proof.Pilot.TailErasure
 /-!
 # The assembly of the pilot
 
-The rows of the pilot give `PilotSound` and `PilotCheck`. `splitAcceptEvidence` proves the trace facts
-`SplitAcceptEvidence` of an accepted check. `pilotSound` and `pilotCheck` are the two theorems of the
-pilot, with the join `pilotJoinOut`.
+The rows of the pilot give `PilotSound`. `splitAcceptEvidence` proves the trace facts
+`SplitAcceptEvidence` of an accepted check. `pilotSound` is the theorem of the pilot, with the join
+`pilotJoinOut`.
 -/
 
 section
@@ -220,12 +220,6 @@ theorem pilotSound_of_join (prims : Primitives) (K : Constants C E) (hjoin : ∀
   exact (ENNReal.le_ofReal_iff_toReal_le (prEvent_ne_top _) hnonneg).mpr
     (c1Real_sound prims K D net step hstep knownE knownB counts x L tg st c2 seen2 expansionKeys salts2
       seen.card salts.card hx hwrong hcopies hc2 hs2 (hseen2.trans hseen1) (hsalts2.trans hsalts1))
-
-/-- `PilotCheck` from the join in its output form `PilotJoinOut` and the trace facts
-`SplitAcceptEvidence`. -/
-theorem pilotCheck_of_join (prims : Primitives) (K : Constants C E) (hjoin : ∀ D, PilotJoinOut prims K D)
-    (he : SplitAcceptEvidence prims K) : PilotCheck prims K :=
-  pilotCheck_of_cases prims K (pilotSound_of_join prims K hjoin) (pilotSplit_of_evidence prims K he)
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 
@@ -762,11 +756,6 @@ variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algeb
 theorem pilotSound : PilotSound prims K :=
   pilotSound_of_join prims K (pilotJoinOut prims K)
 
-/-- The pilot. An honest operator accepts the real check of tuples with a wrong tuple with probability at
-most `pilotError`. -/
-theorem pilotCheck : PilotCheck prims K :=
-  pilotCheck_of_join prims K (pilotJoinOut prims K) (splitAcceptEvidence prims K)
-
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 
 end
@@ -777,10 +766,6 @@ end
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSound_of_join
 
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotCheck_of_join' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotCheck_of_join
-
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.splitAcceptEvidence' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.splitAcceptEvidence
@@ -788,7 +773,3 @@ end
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSound
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotCheck' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotCheck

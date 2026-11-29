@@ -5,7 +5,7 @@ import ThresholdLeanXmssSecurity.Proof.Lemmas
 # The signing
 
 `SigningCorrectnessStatement` follows from the honest run of `KeyGen` and of the signing (PRAWNS,
-Section 3.1). `SigningSecurityStatement` is the security target.
+Section 3.1).
 -/
 
 open OracleComp OracleSpec HashSig LeanXmss ENNReal Finset

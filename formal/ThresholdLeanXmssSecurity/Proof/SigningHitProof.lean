@@ -327,39 +327,6 @@ theorem gatedContinuation_terminal {α : Type} (oa : OracleComp (WorldSpec C) α
   rw [gatedContinuation, ite_eq_left hseen]
   exact continuationReserve_terminal prims oa event z hz he
 
-open Classical in
-/-- Injective gates activate at most one key's reserve per oracle call. -/
-theorem gatedContinuation_sum_step {ι α : Type} [Fintype ι]
-    (oa : OracleComp (WorldSpec C) α) (event : ι → α × LoggedState C → Prop)
-    (gate : ι → (WorldSpec C).Domain) (hinj : Function.Injective gate)
-    (t : (WorldSpec C).Domain) (s : LoggedState C) (ε : ℝ≥0∞)
-    (hgate : ∀ i, ¬GateSeen (gate i) s.2 → t = gate i →
-      (∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] * continuationReserve prims oa (event i) r.2) ≤ ε) :
-    (∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] *
-      ∑ i, gatedContinuation prims oa (event i) (gate i) r.2) ≤
-      (∑ i, gatedContinuation prims oa (event i) (gate i) s) +
-        if ∃ i, t = gate i then ε else 0 := by
-  classical
-  simp_rw [Finset.mul_sum]
-  rw [Summable.tsum_finsetSum (fun _ _ => CompleteLattice.summable)]
-  calc
-    _ ≤ ∑ i, (gatedContinuation prims oa (event i) (gate i) s +
-        if ¬GateSeen (gate i) s.2 ∧ t = gate i then ε else 0) :=
-      Finset.sum_le_sum fun i _ => gatedContinuation_step prims oa (event i) (gate i) t s ε (hgate i)
-    _ = _ + ∑ i, if ¬GateSeen (gate i) s.2 ∧ t = gate i then ε else 0 := Finset.sum_add_distrib
-    _ ≤ _ := by
-      apply add_le_add le_rfl
-      by_cases hex : ∃ i, t = gate i
-      · obtain ⟨i, hi⟩ := hex
-        rw [ite_eq_left ⟨i, hi⟩, Finset.sum_eq_single i]
-        · split_ifs <;> simp
-        · intro j _ hji
-          have hne : t ≠ gate j := fun h => hji (hinj (h.symm.trans hi))
-          simp [hne]
-        · simp
-      · have hn : ∀ i, t ≠ gate i := by simpa using hex
-        simp [hn]
-
 /-- Universal raw-state gate bounds reduce to supported matching prefixes.
 Mismatched raw queries contribute exactly zero. -/
 theorem gate_bound_of_prefix {α : Type} (oa : OracleComp (WorldSpec C) α)
@@ -2958,80 +2925,6 @@ theorem completionPotential_randomOracle_step (relevant : Query C → Prop)
       rw [OracleSpec.randomOracle, QueryImpl.withCaching_run_some _ hc, OracleComp.tsum_prEvent_pure_mul]
       exact le_add_right le_rfl
 
-/-- One candidate's reserve before the honest query, and its collision indicator
-afterwards. The candidate pays once, whichever input is queried first. -/
-def pairPotential (honest candidate : Query C) (cache : HashCache C) : ℝ≥0∞ :=
-  match cache candidate with
-  | none => 0
-  | some output => match cache honest with
-    | none => (2 ^ 128 : ℝ≥0∞)⁻¹
-    | some value => if truncateHash output = truncateHash value then 1 else 0
-
-/-- Lift a cache potential through both copies of the local signing oracle. -/
-theorem cachePotential_loggedStep (f : HashCache C → ℝ≥0∞)
-    (hhash : ∀ input cache,
-      ∑' r, Pr{let z ← ((Query C →ₒ HashOutput).randomOracle input).run cache}[z = r] * f r.2 ≤
-        f cache + (2 ^ 128 : ℝ≥0∞)⁻¹)
-    (t : (WorldSpec C).Domain) (s : LoggedState C) (ht : ¬IsProgram t) :
-    ∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] * f r.2.1.1 ≤
-      f s.1.1 + (SeedHitProof.signCost t : ℝ≥0∞) * (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  simp only [loggedImpl, SigningCacheProof.countImpl, SeedHitProof.withCount, StateT.run_mk,
-    OracleComp.tsum_prEvent_map_mul]
-  rcases t with ((n | (q | p)) | prog) | (n | (q | p))
-  · change (∑' r, Pr{let z ← (unifFwdImpl (Query C →ₒ HashOutput) n).run s.1.1}[z = r] * f r.2) ≤ _
-    exact le_trans (le_of_eq (OracleComp.tsum_prEvent_mul_of_const_on_support _ (c := f s.1.1) fun r hr => by
-      simp [unifFwdImpl] at hr; obtain ⟨a, rfl⟩ := hr; rfl)) le_self_add
-  · change (∑' r, Pr{let z ← ((Query C →ₒ HashOutput).randomOracle q).run s.1.1}[z = r] * f r.2) ≤ _
-    simpa only [SeedHitProof.signCost, Nat.cast_one, one_mul] using hhash q s.1.1
-  · change (∑' r, Pr{let z ← (prgAnswer prims p).run s.1.1}[z = r] * f r.2) ≤ _
-    have hrun : (prgAnswer prims p).run s.1.1 =
-        (fun z : HashOutput × HashCache C => (prims.aes.eval (truncateHash z.1) p.2.2, z.2)) <$>
-          ((Query C →ₒ HashOutput).randomOracle (.streamKey p.2.1)).run s.1.1 := by
-      simp only [prgAnswer, hashAnswer, bind_pure_comp, StateT.run_map]
-    rw [hrun, OracleComp.tsum_prEvent_map_mul]
-    simpa only [SeedHitProof.signCost, Nat.cast_one, one_mul] using hhash (.streamKey p.2.1) s.1.1
-  · exact False.elim (ht (by trivial))
-  · change (∑' r, Pr{let z ← (unifFwdImpl (Query C →ₒ HashOutput) n).run s.1.1}[z = r] * f r.2) ≤ _
-    exact le_trans (le_of_eq (OracleComp.tsum_prEvent_mul_of_const_on_support _ (c := f s.1.1) fun r hr => by
-      simp [unifFwdImpl] at hr; obtain ⟨a, rfl⟩ := hr; rfl)) le_self_add
-  · change (∑' r, Pr{let z ← ((Query C →ₒ HashOutput).randomOracle q).run s.1.1}[z = r] * f r.2) ≤ _
-    simpa only [SeedHitProof.signCost, Nat.cast_one, one_mul] using hhash q s.1.1
-  · change (∑' r, Pr{let z ← (prgAnswer prims p).run s.1.1}[z = r] * f r.2) ≤ _
-    have hrun : (prgAnswer prims p).run s.1.1 =
-        (fun z : HashOutput × HashCache C => (prims.aes.eval (truncateHash z.1) p.2.2, z.2)) <$>
-          ((Query C →ₒ HashOutput).randomOracle (.streamKey p.2.1)).run s.1.1 := by
-      simp only [prgAnswer, hashAnswer, bind_pure_comp, StateT.run_map]
-    rw [hrun, OracleComp.tsum_prEvent_map_mul]
-    simpa only [SeedHitProof.signCost, Nat.cast_one, one_mul] using hhash (.streamKey p.2.1) s.1.1
-
-theorem completionPotential_loggedStep (relevant : Query C → Prop)
-    (completion : OracleComp (Query C →ₒ HashOutput) (CompletionTargets C))
-    (hreads : CompletionReadsTargets relevant completion)
-    (t : (WorldSpec C).Domain) (s : LoggedState C) (ht : ¬IsProgram t) :
-    (∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] *
-      completionPotential relevant completion r.2.1.1) ≤
-      completionPotential relevant completion s.1.1 +
-        (SeedHitProof.signCost t : ℝ≥0∞) * (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  classical
-  apply cachePotential_loggedStep prims (completionPotential relevant completion) _ t s ht
-  intro input cache
-  apply (completionPotential_randomOracle_step relevant completion hreads input cache).trans
-  split_ifs <;> simp
-
-open Classical in
-theorem completionPotential_freeHash_step (relevant : Query C → Prop)
-    (completion : OracleComp (Query C →ₒ HashOutput) (CompletionTargets C))
-    (hreads : CompletionReadsTargets relevant completion) (input : Query C) (s : LoggedState C) :
-    (∑' r, Pr{let z ← (loggedImpl prims (.inr (.inr (.inl input)))).run s}[z = r] *
-      completionPotential relevant completion r.2.1.1) ≤
-      completionPotential relevant completion s.1.1 +
-        if relevant input then (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 := by
-  simp only [loggedImpl, SigningCacheProof.countImpl, SeedHitProof.withCount, StateT.run_mk,
-    OracleComp.tsum_prEvent_map_mul]
-  change (∑' r, Pr{let z ← ((Query C →ₒ HashOutput).randomOracle input).run s.1.1}[z = r] *
-    completionPotential relevant completion r.2) ≤ _
-  exact completionPotential_randomOracle_step relevant completion hreads input s.1.1
-
 theorem completionPotential_terminal (relevant : Query C → Prop)
     (completion : OracleComp (Query C →ₒ HashOutput) (CompletionTargets C)) (cache : HashCache C)
     (hstable : ∀ z ∈ support ((simulateQ (Query C →ₒ HashOutput).randomOracle completion).run cache),
@@ -3442,77 +3335,6 @@ theorem finalRun_gate (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
     · simp [job]
   · simp only [topJobs, List.mem_flatMap, List.mem_finRange, true_and, List.mem_map]
     exact ⟨b, ⟨0, by decide⟩, rfl⟩
-
-/-- Per-key reserves use separate nonstructural PRF calls. The invariant keeps
-their conditional bounds tied to caches actually generated by the transcript. -/
-theorem isHitPotential_of_gated_completion {ι : Type} [Fintype ι]
-    (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
-    (relevant : Query C → Prop)
-    (completion : OracleComp (Query C →ₒ HashOutput) (CompletionTargets C))
-    (hreads : CompletionReadsTargets relevant completion)
-    (input : ι → Query C) (hinj : Function.Injective input)
-    (hirrelevant : ∀ i, ¬relevant (input i))
-    (event : ι → (((Bool × Bool) × Option (TopTree × TsigState C × Forgery)) × LoggedState C) → Prop)
-    (hgate : ∀ i s, RawReachable prims s → ¬GateSeen (.inr (.inr (.inl (input i)))) s.2 →
-      (∑' r, Pr{let z ← (loggedImpl prims (.inr (.inr (.inl (input i))))).run s}[z = r] *
-        continuationReserve prims (SigningDescentProof.finalRun A x) (event i) r.2) ≤
-          (2 ^ 128 : ℝ≥0∞)⁻¹)
-    (hcover : ∀ z ∈ support (loggedRun prims A x), WinHit prims x (z.1, z.2.1) →
-      (∀ r ∈ support ((simulateQ (Query C →ₒ HashOutput).randomOracle completion).run z.2.1.1),
-        CompletedHit relevant r.1 z.2.1.1) ∨
-      ∃ i, event i z ∧ GateSeen (.inr (.inr (.inl (input i)))) z.2.2) :
-    ∃ Inv f, IsHitPotential prims A x Inv f := by
-  classical
-  let gate : ι → (WorldSpec C).Domain := fun i => .inr (.inr (.inl (input i)))
-  let main := SigningDescentProof.finalRun A x
-  let g := completionPotential relevant completion
-  let reserves := fun s => ∑ i, gatedContinuation prims main (event i) (gate i) s
-  let f := fun s : LoggedState C => g s.1.1 + reserves s
-  have hginj : Function.Injective gate := by
-    intro i j he
-    exact hinj (Sum.inl.inj (Sum.inr.inj (Sum.inr.inj he)))
-  refine ⟨RawReachable prims, f, .initial, ?_, ?_, ?_, ?_⟩
-  · have hn : ∀ i, ¬GateSeen (gate i) (loggedInit (C := C)).2 := by
-      intro i h
-      obtain ⟨entry, hmem, _⟩ := h
-      cases hmem
-    simp only [f, g, reserves, gatedContinuation, hn, ite_false, Finset.sum_const_zero, add_zero]
-    exact completionPotential_empty relevant completion
-  · intro t s hs ht r hr
-    exact .step t s hs ht r hr
-  · intro t s hs _ ht
-    change (∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] * (g r.2.1.1 + reserves r.2)) ≤ _
-    simp_rw [mul_add]
-    rw [tsum_add]
-    have hf := gatedContinuation_sum_step prims main event gate hginj t s (2 ^ 128 : ℝ≥0∞)⁻¹
-      (fun i hseen he => by subst t; exact hgate i s hs hseen)
-    by_cases hex : ∃ i, t = gate i
-    · obtain ⟨i, rfl⟩ := hex
-      have hg := completionPotential_freeHash_step prims relevant completion hreads (input i) s
-      simp only [ite_eq_right (hirrelevant i), add_zero] at hg
-      simp only [ite_eq_left (show ∃ j, gate i = gate j from ⟨i, rfl⟩)] at hf
-      calc
-        _ ≤ g s.1.1 + (reserves s + (2 ^ 128 : ℝ≥0∞)⁻¹) := add_le_add hg hf
-        _ = _ := by simp [f, gate, SeedHitProof.signCost, add_assoc]
-    · simp only [ite_eq_right hex, add_zero] at hf
-      have hg := completionPotential_loggedStep prims relevant completion hreads t s ht
-      calc
-        _ ≤ (g s.1.1 + (SeedHitProof.signCost t : ℝ≥0∞) * (2 ^ 128 : ℝ≥0∞)⁻¹) + reserves s :=
-          add_le_add hg hf
-        _ = _ := by dsimp [f]; ac_rfl
-  · intro z hz hwin
-    rcases hcover z hz hwin with hstable | ⟨i, he, hseen⟩
-    · have hg := completionPotential_terminal relevant completion z.2.1.1 hstable
-      change 1 ≤ completionPotential relevant completion z.2.1.1 + _
-      rw [hg]
-      exact le_add_right le_rfl
-    · have hf := gatedContinuation_terminal prims main (event i) (gate i) z hz he hseen
-      have hsum : gatedContinuation prims main (event i) (gate i) z.2 ≤ reserves z.2 := by
-        change _ ≤ ∑ j, gatedContinuation prims main (event j) (gate j) z.2
-        exact Finset.single_le_sum
-          (f := fun j => gatedContinuation prims main (event j) (gate j) z.2)
-          (fun _ _ => zero_le) (Finset.mem_univ i)
-      exact (hf ▸ hsum).trans (le_add_left le_rfl)
 
 /-- A winning replay hit that is not guaranteed to survive honest completion.
 This includes shadow chains caused by missing upstream PRF answers, not only
@@ -5160,92 +4982,10 @@ def step (t : Index × Fin 3 × State) (s : GraphState Index State) :
 
 def Valid (s : GraphState Index State) : Prop := ∀ i, (s.1 i).length = 3
 
-theorem step_potential (t : Index × Fin 3 × State) (s : GraphState Index State)
-    (hs : Valid s) (target : Index → State) :
-    (∑' r, Pr{let z ← step t s}[z = r] * potential r.2.1 target) ≤ growth State * potential s.1 target := by
-  unfold step
-  split
-  · rw [OracleComp.tsum_prEvent_pure_mul]
-    exact le_mul_of_one_le_left' growth_one_le
-  · rename_i hfresh
-    rw [OracleComp.tsum_prEvent_map_mul]
-    have hl : t.2.1.val < (s.1 t.1).length := by rw [hs]; exact t.2.1.isLt
-    have hf : (s.1 t.1)[t.2.1.val] t.2.2 = none := by
-      simpa only [edge, List.getElem?_eq_getElem hl, Option.bind_some] using hfresh
-    exact potential_mean_step s.1 target t.1 (hs t.1) _ hl _ hf
-
-def discounted (target : Index → State) (s : GraphState Index State) : ℝ≥0∞ :=
-  potential s.1 target / growth State ^ s.2
-
-omit [Fintype State] [Nonempty State] [Fintype Index] in
-theorem step_count (t : Index × Fin 3 × State) (s : GraphState Index State)
-    (r : State × GraphState Index State) (hr : r ∈ support (step t s)) : r.2.2 = s.2 + 1 := by
-  unfold step at hr
-  split at hr
-  · simp only [support_pure, Set.mem_singleton_iff] at hr
-    subst r
-    rfl
-  · simp only [support_map, Set.mem_image] at hr
-    obtain ⟨output, _, rfl⟩ := hr
-    rfl
-
-theorem step_discounted (t : Index × Fin 3 × State) (s : GraphState Index State)
-    (hs : Valid s) (target : Index → State) :
-    (∑' r, Pr{let z ← step t s}[z = r] * discounted target r.2) ≤ discounted target s := by
-  calc
-    _ = (∑' r, Pr{let z ← step t s}[z = r] * potential r.2.1 target) / growth State ^ (s.2 + 1) := by
-      rw [div_eq_mul_inv, ← ENNReal.tsum_mul_right]
-      apply tsum_congr
-      intro r
-      by_cases hr : r ∈ support (step t s)
-      · simp only [discounted, step_count t s r hr, div_eq_mul_inv, mul_assoc]
-      · simp only [prEvent_eq_zero_of_not_mem_support _ hr, zero_mul]
-    _ ≤ (growth State * potential s.1 target) / growth State ^ (s.2 + 1) :=
-      ENNReal.div_le_div_right (step_potential t s hs target) _
-    _ = discounted target s := by
-      rw [pow_succ, mul_comm (growth State),
-        ENNReal.mul_div_mul_right _ _ growth_ne_zero growth_ne_top]
-      rfl
-
 def Terminal (target : Index → State) (q : ℕ) (s : GraphState Index State) : Prop :=
   s.2 ≤ q ∧
   (∀ i, Set.InjOn (fun v : Fin 3 × State => v.1.val) (component (s.1 i) 3 3 (target i))) ∧
   68 ≤ ∑ i, (component (s.1 i) 3 3 (target i)).card
-
-omit [SampleableType State] [DecidableEq Index] in
-theorem terminal_discounted (target : Index → State) (q : ℕ) (s : GraphState Index State)
-    (h : Terminal target q s) :
-    (5 : ℝ≥0∞) ^ 68 / growth State ^ q ≤ discounted target s := by
-  apply ENNReal.div_le_div
-  · have hN : (0 : ℝ) < Fintype.card State := by exact_mod_cast Fintype.card_pos
-    simpa only [potential, ENNReal.ofReal_pow (by norm_num : (0 : ℝ) ≤ 5), ENNReal.ofReal_ofNat] using
-      ENNReal.ofReal_le_ofReal (productWeight_terminal _ hN s.1 target h.2.1 h.2.2)
-  · exact pow_le_pow_right₀ growth_one_le h.1
-
-omit [SampleableType State] [DecidableEq Index] in
-theorem terminal_probability_of_expected [DecidableEq Index] {α : Type} (run : ProbComp (α × GraphState Index State))
-    (target : Index → State) (q : ℕ)
-    (hmean : (∑' r, Pr{let z ← run}[z = r] * discounted target r.2) ≤ 1) :
-    Pr{let r ← run}[Terminal target q r.2] ≤ growth State ^ q / (5 : ℝ≥0∞) ^ 68 := by
-  classical
-  have hmass : Pr{let r ← run}[Terminal target q r.2] *
-      ((5 : ℝ≥0∞) ^ 68 / growth State ^ q) ≤ 1 := by
-    calc
-      _ = ∑' r, (if Terminal target q r.2 then Pr{let z ← run}[z = r] else 0) *
-          ((5 : ℝ≥0∞) ^ 68 / growth State ^ q) := by
-        rw [OracleComp.prEvent_eq_tsum_ite, ENNReal.tsum_mul_right]
-      _ ≤ ∑' r, Pr{let z ← run}[z = r] * discounted target r.2 := by
-        refine tsum_le_tsum fun r => ?_
-        dsimp only
-        split_ifs with hr
-        · exact mul_le_mul_right (terminal_discounted target q r.2 hr) _
-        · simp only [zero_mul, zero_le]
-      _ ≤ 1 := hmean
-  rw [← mul_div_assoc] at hmass
-  have hmul := (ENNReal.div_le_iff (pow_ne_zero _ growth_ne_zero)
-    (ENNReal.pow_ne_top growth_ne_top)).mp hmass
-  apply (ENNReal.le_div_iff_mul_le (Or.inl (by norm_num)) (Or.inl (by norm_num))).mpr
-  simpa only [one_mul] using hmul
 
 omit [DecidableEq State] [Nonempty State] [SampleableType State] in
 theorem growth_query_cap (q : ℕ) (hq : q < 2 ^ 127) (hcard : Fintype.card State = 2 ^ 128) :
@@ -6824,11 +6564,6 @@ private theorem run_liftM_ro {σ α : Type} (oa : OracleComp (RoSpec C) α) (st 
   rw [map_eq_bind_pure_comp]
   rfl
 
-private theorem apply_liftM_ro {σ α : Type} (oa : OracleComp (RoSpec C) α) (st : σ) :
-    (liftM oa : StateT σ (OracleComp (RoSpec C)) α) st = (fun a => (a, st)) <$> oa := by
-  rw [map_eq_bind_pure_comp]
-  rfl
-
 theorem safe_bottomOnce (dealt : Dealt C (OracleComp (RoSpec C)))
     (b' : Fin (2 ^ layerHeight)) (st : TsigState C)
     (hbottom : SafeRo prims x b table D (topStarts b) (dealt.bottom b')) :
@@ -8097,24 +7832,6 @@ theorem chain_query_projection (record : QueryCache (ProtectedSlot C →ₒ Hash
         (LayeredGraph.insertEdge (rows record l) k.val v value), n + 1))
     simpa only [Functor.map_map] using hm
 
-set_option backward.isDefEq.respectTransparency false in
-theorem chain_query_discounted (record : QueryCache (ProtectedSlot C →ₒ HashOutput))
-    (n : ℕ) (target : ChainIndex → Digest) (l : ChainIndex) (k : Fin 3) (v : Digest) :
-    (∑' r, Pr{let z ← ((ProtectedSlot C →ₒ HashOutput).randomOracle (.inr (l, k, v))).run record}[z = r] *
-      LayeredGraph.discounted target (rows r.2, n + 1)) ≤
-      LayeredGraph.discounted target (rows record, n) := by
-  have hp := chain_query_projection record n l k v
-  have hm : (∑' r, Pr{let z ← (fun r => (truncateHash r.1, rows r.2, n + 1)) <$>
-      (((ProtectedSlot C →ₒ HashOutput).randomOracle (.inr (l, k, v))).run record)}[z = r] *
-        LayeredGraph.discounted target r.2) =
-      ∑' r, Pr{let z ← LayeredGraph.step (l, k, v) (rows record, n)}[z = r] *
-        LayeredGraph.discounted target r.2 :=
-    tsum_congr fun r => by rw [hp.prEvent_eq (· = r)]
-  simp only [OracleComp.tsum_prEvent_map_mul] at hm
-  rw [hm]
-  exact LayeredGraph.step_discounted (l, k, v) (rows record, n)
-    (fun i => rows_length record i) target
-
 abbrev Spec (C : Committee) := (ProtectedSlot C →ₒ HashOutput) + (unifSpec + (Query C →ₒ HashOutput))
 abbrev State (C : Committee) := QueryCache (ProtectedSlot C →ₒ HashOutput) × (HashCache C × ℕ)
 
@@ -8126,89 +7843,6 @@ def implementation : QueryImpl (Spec C) (StateT (State C) ProbComp)
   | .inr (.inl n) => fun s => (fun value => (value, s)) <$> (liftM (unifSpec.query n) : ProbComp _)
   | .inr (.inr input) => fun s => (fun r => (r.1, s.1, r.2, s.2.2 + 1)) <$>
       ((Query C →ₒ HashOutput).randomOracle input).run s.2.1
-
-def potential (target : ChainIndex → Digest) (s : State C) : ℝ≥0∞ :=
-  LayeredGraph.discounted target (rows s.1, s.2.2)
-
-theorem discounted_tick_le (target : ChainIndex → Digest)
-    (rs : ChainIndex → List (Digest → Option Digest)) (n : ℕ) :
-    LayeredGraph.discounted target (rs, n + 1) ≤ LayeredGraph.discounted target (rs, n) := by
-  apply ENNReal.div_le_div le_rfl
-  exact pow_le_pow_right₀ LayeredGraph.growth_one_le (Nat.le_succ n)
-
-set_option backward.isDefEq.respectTransparency false in
-theorem slot_query_discounted (record : QueryCache (ProtectedSlot C →ₒ HashOutput))
-    (n : ℕ) (target : ChainIndex → Digest) (slot : TprfSecurityProof.Slot C) :
-    (∑' r, Pr{let z ← ((ProtectedSlot C →ₒ HashOutput).randomOracle (.inl slot)).run record}[z = r] *
-      LayeredGraph.discounted target (rows r.2, n + 1)) ≤
-      LayeredGraph.discounted target (rows record, n) := by
-  classical
-  cases hc : record (.inl slot) with
-  | some value =>
-    rw [show ((ProtectedSlot C →ₒ HashOutput).randomOracle (.inl slot)).run record =
-      pure (value, record) from QueryImpl.withCaching_run_some _ hc,
-      OracleComp.tsum_prEvent_pure_mul]
-    exact discounted_tick_le target (rows record) n
-  | none =>
-    rw [show ((ProtectedSlot C →ₒ HashOutput).randomOracle (.inl slot)).run record =
-      (fun value => (value, record.cacheQuery (.inl slot) value)) <$> ($ᵗ HashOutput) from
-        QueryImpl.withCaching_run_none _ hc, OracleComp.tsum_prEvent_map_mul]
-    simp only [rows_update_slot]
-    rw [OracleComp.tsum_prEvent_mul_of_const_on_support _ (fun _ _ => rfl)]
-    exact discounted_tick_le target (rows record) n
-
-set_option backward.isDefEq.respectTransparency false in
-theorem query_discounted (target : ChainIndex → Digest) (t : (Spec C).Domain) (s : State C) :
-    (∑' r, Pr{let z ← (implementation t).run s}[z = r] * potential target r.2) ≤ potential target s := by
-  classical
-  rcases t with (slot | ⟨l, k, v⟩) | n | input
-  · simpa only [implementation, StateT.run, OracleComp.tsum_prEvent_map_mul, potential] using
-      slot_query_discounted s.1 s.2.2 target slot
-  · simpa only [implementation, StateT.run, OracleComp.tsum_prEvent_map_mul, potential] using
-      chain_query_discounted s.1 s.2.2 target l k v
-  · simp only [implementation, StateT.run, OracleComp.tsum_prEvent_map_mul]
-    exact le_of_eq (OracleComp.tsum_prEvent_mul_of_const_on_support _ (fun _ _ => rfl))
-  · simp only [implementation, StateT.run, OracleComp.tsum_prEvent_map_mul, potential]
-    rw [OracleComp.tsum_prEvent_mul_of_const_on_support _ (fun _ _ => rfl)]
-    exact discounted_tick_le target (rows s.1) s.2.2
-
-/-- An adaptive public program may use all 256 answer bits. Only the potential
-is projected, so its drift bound retains that adaptivity without a new game. -/
-theorem expected_discounted {α : Type} (oa : OracleComp (Spec C) α)
-    (target : ChainIndex → Digest) (s : State C) :
-    XmssSecurity.expectedFinal implementation (potential target) oa s ≤ potential target s := by
-  have hz (oa : OracleComp (Spec C) α) (s : State C) :
-      XmssSecurity.expectedSimulatedCost implementation (fun _ _ => 0) oa s = 0 := by
-    induction oa using OracleComp.inductionOn generalizing s with
-    | pure value => rfl
-    | query_bind t k ih =>
-      simp only [XmssSecurity.expectedSimulatedCost_query_bind, ih, mul_zero, tsum_zero, add_zero]
-  have h := XmssSecurity.expectedFinal_le implementation (Inv := fun _ => True)
-    (fun _ _ _ _ _ => trivial) (potential target) (fun _ _ => 0)
-    (fun t s _ => by simpa only [add_zero] using query_discounted target t s) oa s trivial
-  simpa only [hz, add_zero] using h
-
-set_option backward.isDefEq.respectTransparency false in
-/-- Fixed endpoints and an initially empty selected structural cache suffice
-for the public continuation bound, even with an existing positive query count. -/
-theorem terminal_probability {α : Type} (oa : OracleComp (Spec C) α)
-    (target : ChainIndex → Digest) (s : State C)
-    (hempty : rows s.1 = LayeredGraph.emptyRows) (q : ℕ) (hq : q < 2 ^ 127) :
-    Pr{let r ← (simulateQ implementation oa).run s}[
-      LayeredGraph.Terminal target q (rows r.2.1, r.2.2.2)] ≤ (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  let run := (fun r => (r.1, rows r.2.1, r.2.2.2)) <$> (simulateQ implementation oa).run s
-  have hmean : (∑' r, Pr{let z ← run}[z = r] * LayeredGraph.discounted target r.2) ≤ 1 := by
-    rw [OracleComp.tsum_prEvent_map_mul]
-    apply le_trans (expected_discounted oa target s)
-    simp only [potential, LayeredGraph.discounted, hempty, LayeredGraph.potential,
-      LayeredGraph.productWeight_empty, ENNReal.ofReal_one]
-    calc
-      _ ≤ (1 : ℝ≥0∞) / 1 := ENNReal.div_le_div le_rfl (one_le_pow₀ LayeredGraph.growth_one_le)
-      _ = 1 := by simp
-  have h := LayeredGraph.terminal_probability_of_expected run target q hmean
-  rw [prEvent_map] at h
-  exact h.trans (LayeredGraph.growth_query_cap q hq
-    (show Fintype.card Digest = 2 ^ 128 by simp [digestBits]))
 
 set_option backward.isDefEq.respectTransparency false in
 theorem route_count (x : SigningSecurityProof.Keys3 C) (b : XmssSecurity.TopIndex)
@@ -8292,23 +7926,6 @@ theorem rows_empty (record : QueryCache (ProtectedSlot C →ₒ HashOutput))
   simp [rows, LayeredGraph.emptyRows]
   refine ⟨?_, ?_, ?_⟩ <;> (funext v; exact congrArg (Option.map truncateHash) (h l _ v))
 
-set_option backward.isDefEq.respectTransparency false in
-/-- The public terminal bound applies directly to the counted posterior run
-used by the adaptive-read invariant and deferred-sampling identity. -/
-theorem counted_terminal_probability (x : SigningSecurityProof.Keys3 C) (b : XmssSecurity.TopIndex)
-    (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2) {α : Type}
-    (oa : OracleComp (LocalSpec C) α) (cache : HashCache C) (n : ℕ)
-    (hempty : ∀ l k v, cache (protectedInput x b (.inr (l, k, v))) = none)
-    (target : ChainIndex → Digest) (q : ℕ) (hq : q < 2 ^ 127) :
-    Pr{let r ←
-      ((simulateQ (FinitePosterior.lazy CountedPosterior.aux)
-        (simulateQ (CountedPosterior.localQuery prims x b) oa)).run
-          ((ProtectedRouting.split (protectedInput x b) cache).1,
-            (ProtectedRouting.split (protectedInput x b) cache).2, n))}[LayeredGraph.Terminal target q (rows r.2.1, r.2.2.2)] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  rw [← counted_run prims x b hno oa cache n]
-  exact terminal_probability _ target _ (rows_empty _ hempty) q hq
-
 end PublicContinuation
 
 namespace GateProbability
@@ -8322,78 +7939,6 @@ def Good (b : XmssSecurity.TopIndex) (target : ChainIndex → Digest) (q : ℕ)
   PosteriorCompletion.markedEvent r.2.1 (List.finRange 3) target
     (SelectedKeygen.starts table b, (ProtectedTable.split table).2) ∧
   LayeredGraph.Terminal target q (PublicContinuation.rows r.2.1, r.2.2.2)
-
-set_option backward.isDefEq.respectTransparency false in
-theorem inner_bound (b : XmssSecurity.TopIndex) (target : ChainIndex → Digest) (q : ℕ)
-    {α : Type} (r : α × PublicContinuation.State C) :
-    Pr{let h ← $ᵗ (ProtectedSlot C → HashOutput)}[
-      Good b target q r (tableExtending r.2.1 h)] ≤
-      if LayeredGraph.Terminal target q (PublicContinuation.rows r.2.1, r.2.2.2)
-      then ((2 ^ 128 : ℝ≥0∞) ^ 58)⁻¹ else 0 := by
-  classical
-  by_cases ht : LayeredGraph.Terminal target q (PublicContinuation.rows r.2.1, r.2.2.2)
-  · rw [ite_eq_left ht]
-    by_cases ha : ∃ D : Finset C.Party, D.card ≤ C.t - 1 ∧
-        UnopenedPrivacy.RecordAllowed D (UnopenedPrivacy.topStarts b) r.2.1
-    · obtain ⟨D, hD, hallowed⟩ := ha
-      apply le_trans (prEvent_mono _ (fun h => Good b target q r (tableExtending r.2.1 h)) _
-        (fun _ h => h.2.1))
-      exact PosteriorCompletion.marked_density D hD b r.2.1 hallowed (List.finRange 3)
-        (List.nodup_finRange 3) target
-    · exact le_trans (le_of_eq (prEvent_eq_zero_of_forall_not _ _ fun h hg => ha hg.1)) zero_le
-  · rw [ite_eq_right ht]
-    exact le_of_eq (prEvent_eq_zero_of_forall_not _ _ fun h hg => ht hg.2.2)
-
-set_option backward.isDefEq.respectTransparency false in
-/-- Posterior marking pays one whole endpoint-vector density. The terminal
-event stays in the public run, without conditioning on the endpoint relation. -/
-theorem posterior_bound {α : Type}
-    (oa : OracleComp ((ProtectedSlot C →ₒ HashOutput) + CountedPosterior.AuxSpec C) α)
-    (s : PublicContinuation.State C) (b : XmssSecurity.TopIndex)
-    (target : ChainIndex → Digest) (q : ℕ) :
-    Pr{let p ← (do
-      let h ← $ᵗ (ProtectedSlot C → HashOutput)
-      let table := tableExtending s.1 h
-      let r ← (simulateQ (FinitePosterior.eager table CountedPosterior.aux) oa).run s
-      pure (r, table))}[Good b target q p.1 p.2] ≤
-      ((2 ^ 128 : ℝ≥0∞) ^ 58)⁻¹ *
-        Pr{let r ← (simulateQ (FinitePosterior.lazy CountedPosterior.aux) oa).run s}[
-          LayeredGraph.Terminal target q (PublicContinuation.rows r.2.1, r.2.2.2)] := by
-  have hd := FinitePosterior.joint_table_mixed CountedPosterior.aux CountedPosterior.aux_preserves oa s
-  have hp := hd.prEvent_eq (fun p => Good b target q p.1 p.2)
-  rw [hp, OracleComp.prEvent_bind_eq_tsum]
-  simp only [bind_pure_comp, prEvent_map]
-  calc
-    _ ≤ ∑' r, Pr{let z ← (simulateQ (FinitePosterior.lazy CountedPosterior.aux) oa).run s}[z = r] *
-        (if LayeredGraph.Terminal target q (PublicContinuation.rows r.2.1, r.2.2.2)
-          then ((2 ^ 128 : ℝ≥0∞) ^ 58)⁻¹ else 0) :=
-      tsum_le_tsum fun r => mul_le_mul_right (inner_bound b target q r) _
-    _ = _ := by
-      rw [OracleComp.prEvent_eq_tsum_ite, ← ENNReal.tsum_mul_left]
-      apply tsum_congr
-      intro r
-      split <;> simp only [zero_mul, mul_comm]
-
-set_option backward.isDefEq.respectTransparency false in
-/-- For each fixed endpoint vector the actual counted posterior pays its
-vector density times the public-continuation bound. -/
-theorem fixed_endpoint_bound (x : SigningSecurityProof.Keys3 C) (b : XmssSecurity.TopIndex)
-    (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2) {α : Type}
-    (oa : OracleComp (LocalSpec C) α) (cache : HashCache C) (n : ℕ)
-    (hempty : ∀ l k v, cache (protectedInput x b (.inr (l, k, v))) = none)
-    (target : ChainIndex → Digest) (q : ℕ) (hq : q < 2 ^ 127) :
-    let s : PublicContinuation.State C :=
-      ((ProtectedRouting.split (protectedInput x b) cache).1,
-        (ProtectedRouting.split (protectedInput x b) cache).2, n)
-    Pr{let p ← (do
-      let h ← $ᵗ (ProtectedSlot C → HashOutput)
-      let table := tableExtending s.1 h
-      let r ← (simulateQ (FinitePosterior.eager table CountedPosterior.aux)
-        (simulateQ (CountedPosterior.localQuery prims x b) oa)).run s
-      pure (r, table))}[Good b target q p.1 p.2] ≤ ((2 ^ 128 : ℝ≥0∞) ^ 58)⁻¹ * (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  apply le_trans (posterior_bound _ _ b target q)
-  exact mul_le_mul_right (PublicContinuation.counted_terminal_probability prims x b hno oa
-    cache n hempty target q hq) _
 
 theorem adaptive_le_sum {T E α : Type} [Fintype E]
     (prior : ProbComp T) (choose : T → E) (run : E → T → ProbComp α)
@@ -8418,47 +7963,6 @@ theorem adaptive_le_sum {T E α : Type} [Fintype E]
     _ = _ := by
       simp_rw [Finset.mul_sum]
       rw [Summable.tsum_finsetSum (fun _ _ => CompleteLattice.summable)]
-
-set_option backward.isDefEq.respectTransparency false in
-/-- Summing over the endpoint vector cancels its posterior density. The
-endpoint choice remains inside the original table-first execution. -/
-theorem adaptive_endpoint_bound (x : SigningSecurityProof.Keys3 C) (b : XmssSecurity.TopIndex)
-    (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2) {α : Type}
-    (next : (ChainIndex → Digest) → OracleComp (LocalSpec C) α)
-    (choose : (ProtectedSlot C → HashOutput) → (ChainIndex → Digest))
-    (cache : HashCache C) (n : ℕ)
-    (hempty : ∀ l k v, cache (protectedInput x b (.inr (l, k, v))) = none)
-    (q : ℕ) (hq : q < 2 ^ 127) :
-    let s : PublicContinuation.State C :=
-      ((ProtectedRouting.split (protectedInput x b) cache).1,
-        (ProtectedRouting.split (protectedInput x b) cache).2, n)
-    Pr{let p ← (do
-      let h ← $ᵗ (ProtectedSlot C → HashOutput)
-      let table := tableExtending s.1 h
-      let r ← (simulateQ (FinitePosterior.eager table CountedPosterior.aux)
-        (simulateQ (CountedPosterior.localQuery prims x b) (next (choose table)))).run s
-      pure (r, table))}[Good b (choose p.2) q p.1 p.2] ≤ (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  let s : PublicContinuation.State C :=
-    ((ProtectedRouting.split (protectedInput x b) cache).1,
-      (ProtectedRouting.split (protectedInput x b) cache).2, n)
-  let prior := tableExtending s.1 <$> ($ᵗ (ProtectedSlot C → HashOutput))
-  let run := fun target table =>
-    (simulateQ (FinitePosterior.eager table CountedPosterior.aux)
-      (simulateQ (CountedPosterior.localQuery prims x b) (next target))).run s
-  have hs := adaptive_le_sum prior choose run (fun target table r => Good b target q r table)
-  simp only [prior, bind_map_left] at hs
-  apply le_trans hs
-  calc
-    _ ≤ ∑ _target : ChainIndex → Digest,
-        ((2 ^ 128 : ℝ≥0∞) ^ 58)⁻¹ * (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-      apply Finset.sum_le_sum
-      intro target _
-      exact fixed_endpoint_bound prims x b hno (next target) cache n hempty target q hq
-    _ = (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-      rw [Finset.sum_const, Finset.card_univ, nsmul_eq_mul, Fintype.card_fun,
-        show Fintype.card Digest = 2 ^ 128 by simp [digestBits],
-        show Fintype.card ChainIndex = 58 from rfl, Nat.cast_pow, Nat.cast_pow, Nat.cast_ofNat,
-        ← mul_assoc, ENNReal.mul_inv_cancel (by norm_num) (by norm_num), one_mul]
 
 end GateProbability
 
@@ -8681,70 +8185,6 @@ theorem private_bind_bound (x : SigningSecurityProof.Keys3 C) (b : XmssSecurity.
   exact prEvent_mono_of_support _ _ _ (fun r hr he => htransport p hp r hr he)
 
 end PrivateRecord
-
-namespace GateProbability
-
-set_option backward.isDefEq.respectTransparency false in
-/-- Quantitative closure after the genuine selected private block. The sole
-transport premise is pointwise on supported actual/private and reset/visible
-executions; neither the private count nor its cache is averaged prematurely. -/
-theorem after_private_bound (x : SigningSecurityProof.Keys3 C) (b : XmssSecurity.TopIndex)
-    (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2) {α : Type}
-    (next : List (List Bit) → OracleComp (LocalSpec C) α)
-    (cache : HashCache C) (n q : ℕ)
-    (hempty : ∀ l k v, cache (protectedInput x b (.inr (l, k, v))) = none)
-    (hq : q < 2 ^ 127)
-    (event : (ProtectedSlot C → HashOutput) → α × PublicContinuation.State C → Prop)
-    (htransport : ∀ h : ProtectedSlot C → HashOutput,
-      let s : PublicContinuation.State C :=
-        ((ProtectedRouting.split (protectedInput x b) cache).1,
-          (ProtectedRouting.split (protectedInput x b) cache).2, n)
-      let table := tableExtending s.1 h
-      ∀ p ∈ support (CountedPosterior.run prims x b table
-        (liftComp ((SelectedKeygen.jobs b).mapM
-          (referenceJob tweakable (prfValue x.2.1) x.1)) (LocalSpec C)) s),
-      ∀ r ∈ support (CountedPosterior.run prims x b table
-        (next ((List.finRange chainCount).map fun l => bitsOfDigest (SelectedKeygen.endpoints table b l)))
-        (s.1, s.2.1, 0)),
-      event table (PrivateRecord.restoreOutcome p.2.1 p.2.2.2 r) →
-        Good b (SelectedKeygen.endpoints table b) q r table) :
-    let s : PublicContinuation.State C :=
-      ((ProtectedRouting.split (protectedInput x b) cache).1,
-        (ProtectedRouting.split (protectedInput x b) cache).2, n)
-    Pr{let p ← (do
-      let h ← $ᵗ (ProtectedSlot C → HashOutput)
-      let table := tableExtending s.1 h
-      let r ← CountedPosterior.run prims x b table (do
-        let outputs ← liftComp ((SelectedKeygen.jobs b).mapM
-          (referenceJob tweakable (prfValue x.2.1) x.1)) (LocalSpec C)
-        next outputs) s
-      pure (r, table))}[event p.2 p.1] ≤ (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  dsimp only
-  let s : PublicContinuation.State C :=
-    ((ProtectedRouting.split (protectedInput x b) cache).1,
-      (ProtectedRouting.split (protectedInput x b) cache).2, n)
-  let visible := fun target : ChainIndex → Digest =>
-    next ((List.finRange chainCount).map fun l => bitsOfDigest (target l))
-  apply le_trans (b := Pr{let p ← (do
-    let h ← $ᵗ (ProtectedSlot C → HashOutput)
-    let table := tableExtending s.1 h
-    let r ← CountedPosterior.run prims x b table (visible (SelectedKeygen.endpoints table b))
-      (s.1, s.2.1, 0)
-    pure (r, table))}[Good b (SelectedKeygen.endpoints p.2 b) q p.1 p.2])
-  · simp only [OracleComp.prEvent_bind_eq_tsum, bind_pure_comp, prEvent_map]
-    apply tsum_le_tsum
-    intro h
-    apply mul_le_mul_right
-    apply PrivateRecord.private_bind_bound prims x b _ _ _ _ s (FinitePosterior.extending_agrees _ _)
-    · intro p hp
-      rw [(SelectedKeygen.counted_jobs_support prims x b hno _ s p hp).1]
-    · intro p hp
-      exact (SelectedKeygen.counted_jobs_support prims x b hno _ s p hp).2
-    · exact htransport h
-  · exact adaptive_endpoint_bound prims x b hno visible
-      (fun table => SelectedKeygen.endpoints table b) cache 0 hempty q hq
-
-end GateProbability
 
 namespace CanonicalCompletion
 
@@ -9458,102 +8898,6 @@ def SupportedException (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
     r = (z.1, (ProtectedRouting.split (protectedInput x b) z.2.1.1).1,
       (ProtectedRouting.split (protectedInput x b) z.2.1.1).2, z.2.1.2)
 
-set_option backward.isDefEq.respectTransparency false in
-/-- Every supported restored exception yields the reset posterior event.
-This discharges the source-specific premise of `after_private_bound`. -/
-theorem restored_exception_good (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
-    (b : XmssSecurity.TopIndex) (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
-    (after : List XmssSecurity.TopIndex) (hb : b ∉ after) (left : List (List Bit))
-    (cache : HashCache C) (n q : ℕ)
-    (hq : ∀ v ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), v.2 ≤ q)
-    (hallowed : UnopenedPrivacy.RecordAllowed ∅ (UnopenedPrivacy.topStarts b)
-      (ProtectedRouting.split (protectedInput x b) cache).1)
-    (h : ProtectedSlot C → HashOutput) :
-    let s : PublicContinuation.State C :=
-      ((ProtectedRouting.split (protectedInput x b) cache).1,
-        (ProtectedRouting.split (protectedInput x b) cache).2, n)
-    let table := tableExtending s.1 h
-    ∀ p ∈ support (CountedPosterior.run prims x b table
-      (liftComp ((SelectedKeygen.jobs b).mapM
-        (referenceJob tweakable (prfValue x.2.1) x.1)) (LocalSpec C)) s),
-    ∀ r ∈ support (CountedPosterior.run prims x b table
-      (PublicVerification.afterSelected A x b after left (SelectedKeygen.endpoints table b))
-      (s.1, s.2.1, 0)),
-    SupportedException prims A x b (PrivateRecord.restoreOutcome p.2.1 p.2.2.2 r) →
-      Good b (SelectedKeygen.endpoints table b) q r table := by
-  intro s table p hp r hr hex
-  obtain ⟨z, hz, hex, he⟩ := hex
-  have hout := congrArg Prod.fst he
-  have hrecord := congrArg (fun u => u.2.1) he
-  have hraw := congrArg (fun u => u.2.2.1) he
-  have hcounter := congrArg (fun u => u.2.2.2) he
-  change r.1 = z.1 at hout
-  change PrivateRecord.merge p.2.1 r.2.1 = (ProtectedRouting.split (protectedInput x b) z.2.1.1).1 at hrecord
-  change r.2.2.1 = (ProtectedRouting.split (protectedInput x b) z.2.1.1).2 at hraw
-  change p.2.2.2 + r.2.2.2 = z.2.1.2 at hcounter
-  have hpCache := (FinitePosterior.eager_cache CountedPosterior.aux CountedPosterior.aux_preserves table
-    (simulateQ (CountedPosterior.localQuery prims x b) _) s (FinitePosterior.extending_agrees _ _) p hp).2
-  have hrCache := (FinitePosterior.eager_cache CountedPosterior.aux CountedPosterior.aux_preserves table
-    (simulateQ (CountedPosterior.localQuery prims x b) _) (s.1, s.2.1, 0)
-    (FinitePosterior.extending_agrees _ _) r hr).2
-  obtain ⟨observed, hobsRecord, hobsRaw, hverified⟩ := PublicVerification.reset_observed_witness
-    prims A x b hno after left _ cache h r hr
-  have hobs : observed ≤ z.2.1.1 := by
-    apply ProtectedRouting.split_le (protectedInput x b)
-    · rw [← hobsRecord, ← hrecord]
-      exact PrivateRecord.observed_le_merge _ _
-    · rw [← hobsRaw, ← hraw]
-  have hagree : (ProtectedRouting.split (protectedInput x b) z.2.1.1).1.AgreesWithFn table := by
-    rw [← hrecord]
-    exact PrivateRecord.merge_agrees _ _ table hpCache hrCache
-  obtain ⟨top, state, forgery, hsome, hfresh⟩ := forestException_fresh prims A x z hz hex.1
-  have hsome' : r.1.2 = some (top, state, forgery) := (congrArg Prod.snd hout).trans hsome
-  have hview := PublicVerification.afterOutputs_counted_view prims A x b hno table after hb left _
-    (s.1, s.2.1, 0) hallowed r hr top state forgery hsome' hfresh
-  have hflag : r.1.1.2 = false := by
-    rw [hout]
-    exact congrArg Prod.snd hex.1.1.1
-  have hcap : r.2.2.2 ≤ q := by
-    have hzcount := exposedRun_count_le prims A x q hq (z.1, z.2.1) (by
-      rw [← loggedRun_forget, support_map]
-      exact ⟨z, hz, rfl⟩)
-    change z.2.1.2 ≤ q at hzcount
-    omega
-  have hg := good_of_exception prims A x b hno z hz hex observed hobs table hagree
-    ⟨state.corrupt, hview.1, by rw [← hobsRecord]; exact hview.2 hflag⟩
-    (fun top state forgery hh => hverified top state forgery ((congrArg Prod.snd hout).trans hh))
-    r.1 r.2.2.2 q hcap
-  simpa only [← hobsRecord, ← hobsRaw] using hg
-
-set_option backward.isDefEq.respectTransparency false in
-/-- The genuine selected private block followed by the real stopped public
-continuation has exceptional mass at most `2^-128`, conditional on any fresh
-allowed preceding cache. No probability premise remains in this bound. -/
-theorem private_afterOutputs_bound (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
-    (b : XmssSecurity.TopIndex) (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
-    (after : List XmssSecurity.TopIndex) (hb : b ∉ after) (left : List (List Bit))
-    (cache : HashCache C) (n q : ℕ)
-    (hq : ∀ v ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), v.2 ≤ q)
-    (hsmall : q < 2 ^ 127)
-    (hempty : ∀ l k v, cache (protectedInput x b (.inr (l, k, v))) = none)
-    (hallowed : UnopenedPrivacy.RecordAllowed ∅ (UnopenedPrivacy.topStarts b)
-      (ProtectedRouting.split (protectedInput x b) cache).1) :
-    let s : PublicContinuation.State C :=
-      ((ProtectedRouting.split (protectedInput x b) cache).1,
-        (ProtectedRouting.split (protectedInput x b) cache).2, n)
-    Pr{let p ← (do
-      let h ← $ᵗ (ProtectedSlot C → HashOutput)
-      let table := tableExtending s.1 h
-      let r ← CountedPosterior.run prims x b table (do
-        let selected ← liftComp ((SelectedKeygen.jobs b).mapM
-          (referenceJob tweakable (prfValue x.2.1) x.1)) (LocalSpec C)
-        simulateQ worldLocalize (PublicVerification.afterOutputs A x b after left selected)) s
-      pure (r, table))}[SupportedException prims A x b p.1] ≤ (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  apply after_private_bound prims x b hno _ cache n q hempty hsmall
-    (fun _ => SupportedException prims A x b)
-  intro h
-  exact restored_exception_good prims A x b hno after hb left cache n q hq hallowed h
-
 end GateProbability
 
 namespace CountedPosterior
@@ -9606,49 +8950,6 @@ def RawException (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
     (b : XmssSecurity.TopIndex) (r : PublicVerification.Output C × HashCache C × ℕ) : Prop :=
   ∃ log, (r.1, r.2, log) ∈ support (loggedRun prims A x) ∧
     ForestExceptionAt prims x b (r.1, r.2, log)
-
-set_option backward.isDefEq.respectTransparency false in
-theorem raw_block_bound (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
-    (b : XmssSecurity.TopIndex) (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
-    (after : List XmssSecurity.TopIndex) (hb : b ∉ after) (left : List (List Bit))
-    (cache : HashCache C) (n q : ℕ)
-    (hq : ∀ v ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), v.2 ≤ q)
-    (hsmall : q < 2 ^ 127)
-    (hempty : ∀ l k v, cache (protectedInput x b (.inr (l, k, v))) = none)
-    (hallowed : UnopenedPrivacy.RecordAllowed ∅ (UnopenedPrivacy.topStarts b)
-      (ProtectedRouting.split (protectedInput x b) cache).1) :
-    Pr{let z ← (simulateQ (SigningCacheProof.countImpl prims) (PublicVerification.block A x b after left)).run (cache, n)}[
-      RawException prims A x b z] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  apply le_trans (b := Pr{let r ← (simulateQ (SigningCacheProof.countImpl prims) (PublicVerification.block A x b after left)).run (cache, n)}[
-      SupportedException prims A x b
-    (r.1, (ProtectedRouting.split (protectedInput x b) r.2.1).1,
-      (ProtectedRouting.split (protectedInput x b) r.2.1).2, r.2.2)])
-  · apply prEvent_mono
-    intro r hr
-    obtain ⟨log, hz, hex⟩ := hr
-    exact ⟨(r.1, r.2, log), hz, hex, rfl⟩
-  · rw [CountedPosterior.prior_marginal prims x b hno _ (PublicVerification.programFree_block A x b after left)]
-    simpa only [PublicVerification.block, simulateQ_bind, PublicVerification.localize_liftFree] using
-      private_afterOutputs_bound prims A x b hno after hb left cache n q hq hsmall hempty hallowed
-
-theorem logged_block_bound (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
-    (b : XmssSecurity.TopIndex) (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
-    (after : List XmssSecurity.TopIndex) (hb : b ∉ after) (left : List (List Bit))
-    (s : LoggedState C) (q : ℕ)
-    (hq : ∀ v ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), v.2 ≤ q)
-    (hsmall : q < 2 ^ 127)
-    (hempty : ∀ l k v, s.1.1 (protectedInput x b (.inr (l, k, v))) = none)
-    (hallowed : UnopenedPrivacy.RecordAllowed ∅ (UnopenedPrivacy.topStarts b)
-      (ProtectedRouting.split (protectedInput x b) s.1.1).1) :
-    Pr{let r ← (simulateQ (loggedImpl prims) (PublicVerification.block A x b after left)).run s}[
-      RawException prims A x b (r.1, r.2.1)] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  have he := congrArg (fun oa => Pr{let z ← oa}[RawException prims A x b z])
-    (logged_forget prims (PublicVerification.block A x b after left) s)
-  simp only [prEvent_map] at he
-  apply he.le.trans
-  exact raw_block_bound prims A x b hno after hb left s.1.1 s.1.2 q hq hsmall hempty hallowed
 
 end GateProbability
 
@@ -9894,63 +9195,6 @@ theorem gate_residual_block (A : TsigAdversary C) (x : SigningSecurityProof.Keys
 
 end SelectedKeygen
 
-/-- A gate's conditional bound is sufficient; a single global bound of
-`2^-128` on the union of all exceptional keys is unnecessary. -/
-def KeyGateBound (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ) (x : SigningSecurityProof.Keys3 C),
-    x ∈ support (TprfSecurityProof.keyGen3 (C := C)) →
-    ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2 →
-    (∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q) →
-    q < 2 ^ 127 → ∃ T : C.Term, ∀ (b : XmssSecurity.TopIndex) s,
-      RawReachable prims s → ¬GateSeen (.inr (.inr (.inl (topGateInput x T b)))) s.2 →
-      (∑' r, Pr{let z ← (loggedImpl prims (.inr (.inr (.inl (topGateInput x T b))))).run s}[z = r] *
-        continuationReserve prims (SigningDescentProof.finalRun A x) (ForestExceptionAt prims x b) r.2) ≤
-          (2 ^ 128 : ℝ≥0∞)⁻¹
-
-/-- The selected key's first PRF gate funds its entire exceptional winning
-continuation. The private block starts after this gate's preceding prefix. -/
-theorem keyGateBound : KeyGateBound prims C := by
-  intro A q x _ hno hq hsmall
-  obtain ⟨T, terms, hterms⟩ := terms_cons C
-  refine ⟨T, ?_⟩
-  intro b s hs hseen
-  apply gate_bound_of_prefix prims (SigningDescentProof.finalRun A x)
-    (ForestExceptionAt prims x b) (.inr (.inr (.inl (topGateInput x T b))))
-    ((2 ^ 128 : ℝ≥0∞)⁻¹) _ s hs hseen
-  intro n initial k hp hnotseen
-  obtain ⟨after, hb, left, hresidual⟩ := SelectedKeygen.gate_residual_block
-    prims A x b T terms hterms n initial k hp hnotseen
-  have hfresh := SelectedKeygen.gate_prefix_fresh prims A x b T terms hterms n initial k hp hnotseen
-  have hbound := GateProbability.logged_block_bound prims A x b hno after hb left initial q hq hsmall
-    (fun l step value => hfresh _ (by exact ⟨l, step, value, rfl⟩))
-    (SelectedKeygen.fresh_record_allowed x b initial.1.1 hfresh)
-  rw [← PublicVerification.liveBlock_exception_probability prims A x b after left initial] at hbound
-  apply le_trans (b := Pr{let r ← (simulateQ (loggedImpl prims) (OracleComp.queryBind (.inr (.inr (.inl (topGateInput x T b)))) k)).run initial}[
-    GateProbability.RawException prims A x b (r.1, r.2.1)])
-  · apply prEvent_mono_of_support
-    intro r hr hex
-    exact ⟨r.2.2, prefixRun_support_resume prims (SigningDescentProof.finalRun A x)
-      n _ initial hp r hr, hex⟩
-  · rw [hresidual]
-    exact hbound
-
-/-- The concrete per-key route has no unproved deterministic accounting stage:
-gate occurrence, disjoint charges, and terminal coverage are all discharged. -/
-theorem hitPotential_of_keyGates (hgate : KeyGateBound prims C) : HitPotential prims C := by
-  intro A q x hx hkeys hq hsmall
-  obtain ⟨T, hT⟩ := hgate A q x hx hkeys hq hsmall
-  apply isHitPotential_of_gated_completion prims A x (forestRelevant x.1) (forestCompletion x)
-    (forestCompletion_reads x) (topGateInput x T) (topGateInput_injective x T)
-    (fun _ => forestRelevant_prf _ _ _) (ForestExceptionAt prims x) hT
-  intro z hz hwin
-  by_cases h : ∀ r ∈ support ((simulateQ (Query C →ₒ HashOutput).randomOracle
-      (forestCompletion x)).run z.2.1.1), CompletedHit (forestRelevant x.1) r.1 z.2.1.1
-  · exact Or.inl h
-  · obtain ⟨top, state, forgery, hsome, _⟩ := hwin.2
-    refine Or.inr ⟨XmssSecurity.topKeyOf forgery.signature.leafIndex,
-      ⟨⟨hwin, h⟩, top, state, forgery, hsome, rfl⟩, ?_⟩
-    exact finalRun_gate prims A x T _ loggedInit z hz
-
 end SigningHitProof
 
 set_option maxRecDepth 100000 in
@@ -9959,15 +9203,6 @@ theorem noProgramQuery (prims : Primitives) (C : Committee) : NoProgramQuery pri
   intro A x z hz
   exact SigningHitProof.noProgramming_finalRun prims A x loggedInit
     (by simp [loggedInit, Programmed]) z hz
-
-/-- The signing hit potential: completion accounting plus one funded
-exceptional-continuation reserve for each top key. -/
-theorem hitPotential (prims : Primitives) (C : Committee) : HitPotential prims C :=
-  SigningHitProof.hitPotential_of_keyGates prims (SigningHitProof.keyGateBound prims)
-
-/-- The signing hit lane is closed through its original assembly theorem. -/
-theorem hitLaneBoundClosed (prims : Primitives) (C : Committee) : HitLaneBound prims C :=
-  hitLaneBound prims C (hitPotential prims C) (noProgramQuery prims C)
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.completionPotential_randomOracle_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
@@ -10045,21 +9280,9 @@ theorem hitLaneBoundClosed (prims : Primitives) (C : Committee) : HitLaneBound p
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.gate_bound_of_prefix
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.gatedContinuation_sum_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.gatedContinuation_sum_step
-
 /-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.finalRun_gate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.finalRun_gate
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.isHitPotential_of_gated_completion' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.isHitPotential_of_gated_completion
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.hitPotential_of_keyGates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.hitPotential_of_keyGates
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.resolves_referenceBottom_targets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
@@ -10157,21 +9380,9 @@ theorem hitLaneBoundClosed (prims : Primitives) (C : Committee) : HitLaneBound p
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.CanonicalCompletion.marked_of_noCollision
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.PublicContinuation.counted_terminal_probability' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.PublicContinuation.counted_terminal_probability
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.GateProbability.adaptive_endpoint_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.GateProbability.adaptive_endpoint_bound
-
 /-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.FinitePosterior.eager_support_lazy' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.FinitePosterior.eager_support_lazy
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.GateProbability.after_private_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.GateProbability.after_private_bound
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.GateProbability.good_of_exception' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
@@ -10185,18 +9396,6 @@ theorem hitLaneBoundClosed (prims : Primitives) (C : Committee) : HitLaneBound p
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.PublicVerification.reset_observed_witness
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.GateProbability.restored_exception_good' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.GateProbability.restored_exception_good
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.GateProbability.private_afterOutputs_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.GateProbability.private_afterOutputs_bound
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.GateProbability.logged_block_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.GateProbability.logged_block_bound
-
 /-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.PublicVerification.liveTail_exception_probability' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.PublicVerification.liveTail_exception_probability
@@ -10205,20 +9404,8 @@ theorem hitLaneBoundClosed (prims : Primitives) (C : Committee) : HitLaneBound p
 #guard_msgs (whitespace := lax) in
 #print axioms SigningHitProof.SelectedKeygen.gate_residual_block
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningHitProof.keyGateBound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningHitProof.keyGateBound
-
 /-- info: 'ThresholdLeanXmssSecurity.noProgramQuery' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms noProgramQuery
-
-/-- info: 'ThresholdLeanXmssSecurity.hitPotential' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms hitPotential
-
-/-- info: 'ThresholdLeanXmssSecurity.hitLaneBoundClosed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms hitLaneBoundClosed
 
 end ThresholdLeanXmssSecurity

@@ -1,7 +1,6 @@
-import ThresholdLeanXmss.Ideal
+import ThresholdLeanXmssSecurity.Base.Functionalities
 import ThresholdLeanXmss.Scheme
-import ThresholdLeanXmss.Statement.Execution
-import ThresholdLeanXmss.Statement.RandomOracle
+import ThresholdLeanXmss.Games
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.SlotHybrid
 import ThresholdLeanXmssSecurity.Proof.SeedGenFinish
 
@@ -357,8 +356,8 @@ def TopSlotPartCosts : Prop :=
         ((runLimit - j) * ((treeFuel circuits settings + 1) * step + setupClassCalls C) + forge +
           runLimit * 2 ^ layerHeight * ((treeFuel circuits settings + 1) * step + 2 * setupClassCalls C)))
 
-/-- The cost certificate of top slot `j`. The reduction is `q`-query bounded at the budget of
-`HybridContract`. -/
+/-- The cost certificate of top slot `j`. The reduction is `q`-query bounded at the budget of the
+hybrid step. -/
 def TopSlotCost : Prop :=
   ∀ (D : C.Coalition) (A : DkgTsigAdversary C E) (q : ℕ), DkgTsigBounded circuits settings runLimit A q →
     ∀ j < runLimit, IsQueryBounded (topReduction K circuits settings runLimit prims j D A)
@@ -420,7 +419,7 @@ def TopLawFresh : Prop :=
 
 /-! ## The two commutations that the laws need -/
 
-/-- One step of the hybrid at slot `j`, in the form of `HybridContract`, at the budget `budget`. -/
+/-- One step of the hybrid at slot `j`, at the budget `budget`. -/
 def SlotStep (budget : ℕ) (D : C.Coalition) (A : DkgTsigAdversary C E) (j : ℕ) : Prop :=
   ∃ (Aj : Adversary C E Unit PEmpty PEmpty) (Zj : Distinguisher C Aj.State (Keys C)) (z : Aux),
     IsQueryBounded Aj Zj setupRounds budget ∧
@@ -428,12 +427,12 @@ def SlotStep (budget : ℕ) (D : C.Coalition) (A : DkgTsigAdversary C E) (j : �
     fixedProb K circuits settings runLimit prims D A (j + 1) =
       accepts prims (distinguish (setupExec D Aj z) (seedGenHiddenZ D Zj))
 
-/-- `HybridContract` on the top slots. -/
+/-- The steps of the hybrid on the top slots. -/
 def TopSlotContract : Prop :=
   ∀ (D : C.Coalition) (A : DkgTsigAdversary C E) (q : ℕ), DkgTsigBounded circuits settings runLimit A q →
     ∀ j < runLimit, SlotStep K circuits settings runLimit prims (2 * q + honestSetupCalls runLimit C) D A j
 
-/-- `HybridContract` on the slots of the bottom trees. `bottomSlotContract_of_reduction` gives it from
+/-- The steps of the hybrid on the slots of the bottom trees. `bottomSlotContract_of_reduction` gives it from
 the reduction of a bottom slot. -/
 def BottomSlotContract : Prop :=
   ∀ (D : C.Coalition) (A : DkgTsigAdversary C E) (q : ℕ), DkgTsigBounded circuits settings runLimit A q →

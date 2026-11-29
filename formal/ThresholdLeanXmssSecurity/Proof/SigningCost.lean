@@ -1,17 +1,14 @@
 import ThresholdLeanXmssSecurity.Proof.SigningCache
-import ThresholdLeanXmssSecurity.Proof.HiddenCore
+import ThresholdLeanXmssSecurity.Proof.SeedHit
+import ThresholdLeanXmssSecurity.Proof.Coupling
 import XmssSecurity.Proof.AdaptiveFreshTarget
 
 /-!
 # The costs of the signing core
 
-This module holds the common terms of the cost lanes of `HiddenCoreAt` (`Proof/SigningCore.lean`,
-step 5 of the signing plan in the module docstring of `ThresholdLeanXmssSecurity.lean`).
+This module holds the common terms of the cost lanes of the signing core.
 
 * `Outcome` and `finalOf` read an outcome of `exposedRun`.
-* `HitLaneBound` says that a win with a hit costs one unit for each call. The output of a fresh call
-  is a uniform truncation that equals a fixed honest output with probability `2^-128`.
-  `hitLaneBoundClosed` in `SigningHitProof` proves it.
 * The logged run records each call with its answer and forgets to `exposedRun` (`loggedRun_forget`).
 * The budget of `gameAfter` bounds the count of `exposedRun` (`exposedRun_count_le`).
 * Two units for each call give `signingHashError q` (`signingHashError_eq`).
@@ -50,13 +47,6 @@ def WinHit (x : SigningSecurityProof.Keys3 C) (r : Outcome C) : Prop :=
     Hit z.cache z.keys.1 z.key (z.honestKey prims)
 
 /-! ## The lane interfaces -/
-
-/-- The hit lane (step 5 of the plan). A win with a hit costs `2^-128` for each call. -/
-def HitLaneBound (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ) (x : SigningSecurityProof.Keys3 C), x ∈ support (TprfSecurityProof.keyGen3 (C := C)) →
-    ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2 →
-    (∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q) → q < 2 ^ 127 →
-    Pr{let z ← exposedRun prims A x}[WinHit prims x z] ≤ (q : ℝ≥0∞) / 2 ^ 128
 
 /-! ## The logged run -/
 

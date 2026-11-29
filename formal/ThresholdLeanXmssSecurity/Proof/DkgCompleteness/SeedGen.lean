@@ -137,7 +137,7 @@ theorem treePart_cacheQuery (s : HashCache C) (q : Query C) (u : HashOutput) (hq
     simp only [treePart_apply, hn, ↓reduceIte]
   · rw [treePart_apply, treePart_apply, QueryCache.cacheQuery_of_ne _ _ e]
 
-/-- `evalDist_fresh_mapM` with a continuation on the tree cells. -/
+/-- The fresh cells of `qs` with a continuation on the tree cells. -/
 theorem evalDist_fresh_mapM_bind {β : Type} (qs : List (Query C)) :
     ∀ (k : List HashOutput → OracleComp TreeSpec β) (s : HashCache C), qs.Nodup → (∀ q ∈ qs, s q = none) →
       (∀ q ∈ qs, ¬ IsFixed q) → (∀ q ∈ qs, ∀ t, q ≠ treeQuery t) →
@@ -180,8 +180,7 @@ variable {C : Committee} {E : Type} (prims : Primitives)
 /-- The keys of every operator from the values of the derivations. -/
 def valueKeys (values : List HashOutput) : C.Party → Option (Keys C) := fun i => some (keysFromValues values i)
 
-/-- The honest seed generation before a continuation `K` gives the keys from the derivations to `K`.
-It is `evalDist_seedGen_derivations` with a continuation. -/
+/-- The honest seed generation before a continuation `K` gives the keys from the derivations to `K`. -/
 theorem evalDist_seedGen_bind {α : Type} (K : (C.Party → Option (Keys C)) → OracleComp (LocalSpec C) α) :
     (simulateQ (localAnswer prims) (honestStart (fun i => (seedGen i : PartyM C E RealSpec (Keys C))) >>=
         honestRounds noFunctionality (fun l => l.elim) setupRounds >>= K)).run' ∅ =ᵈ
@@ -243,9 +242,6 @@ def dealerTrees (r : PublicParameter × (C.Term → HashOutput) × (C.Party → 
       let bottom ← bottomOf <$> referenceTree treeHash (treeValue r.2.1) r.1 top (.bottom b)
       pure fun i => (some (r.2.2 i), some top, bottom)
   | _ => pure fun _ => (none, none, none)
-
-theorem freeHom_tree {α : Type} (oa : OracleComp TreeSpec α) :
-    freeHom (simulateQ treeImpl oa) = free (liftComp (simulateQ (treeImpl (C := C)) oa) (LocalSpec C)) := rfl
 
 omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
 theorem freeHom_referenceTree (seeds : C.Term → HashOutput) (P : PublicParameter) (top : TopTree) (tree : Tree) :

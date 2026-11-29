@@ -94,19 +94,12 @@ def chk2 (i : C.Party) {σ : Type} (c : CeremonyStart C σ) (x : Option (PreOut 
   | some _, some p => (fun y => (y.1, x.2 ++ y.2)) <$> (recCheck K p.1.2.2.1 p.2).run.run
   | _, _ => pure (none, x.2)
 
-/-- `cont2` with the record of the opening at its place for `early`. -/
+/-- The second continuation with the record of the opening at its place for `early`. -/
 def cont2At (early : Bool) (k : ℕ) (i : C.Party) {σ : Type} (c : CeremonyStart C σ)
     (x : Option (PreOut C) × Record C E) :
     Option (ChkOut C) × Record C E → OracleComp (PartySpec C E RealSpec) (Option CeremonyResult × Record C E) :=
   match c.keys i, x.1 with
   | some keys, some p => recCont (finRestAt K circuits settings early k i keys c.jobs p)
-  | _, _ => fun y => pure (none, y.2)
-
-/-- The program of the third phase, the rest after the check. -/
-def cont2 (k : ℕ) (i : C.Party) {σ : Type} (c : CeremonyStart C σ) (x : Option (PreOut C) × Record C E) :
-    Option (ChkOut C) × Record C E → OracleComp (PartySpec C E RealSpec) (Option CeremonyResult × Record C E) :=
-  match c.keys i, x.1 with
-  | some keys, some p => recCont (finRest K circuits settings k i keys c.jobs p)
   | _, _ => fun y => pure (none, y.2)
 
 omit [Fintype E] [DecidableEq E] in
@@ -278,21 +271,13 @@ def phase2 (cc : ℕ) (c : CeremonyStart C net.State)
   (simulateQ (streamWorld prims D) (executePhaseR worldRoles D net noFunctionality ([] : Record C E) cc y1.1.1
     fun i => chk2 K i c (outOf y1.1.2 i))).run y1.2
 
-/-- `phase3` with the record of the opening at its place for `early`. -/
+/-- The third phase with the record of the opening at its place for `early`. -/
 def phase3At (early : Bool) (k r3 : ℕ) (c : CeremonyStart C net.State)
     (y1 : (net.State × (C.Party → RStep C E RealSpec (PreOut C) (Record C E))) × StreamState C)
     (y2 : (net.State × (C.Party → RStep C E RealSpec (ChkOut C) (Record C E))) × StreamState C) :
     ProbComp ((net.State × CeremonySteps C E) × StreamState C) :=
   (simulateQ (streamWorld prims D) (executePhaseR worldRoles D net noFunctionality ([] : Record C E) r3 y2.1.1
     fun i => cont2At K circuits settings early k i c (outOf y1.1.2 i) (outOf y2.1.2 i))).run y2.2
-
-/-- The third phase, the rest. -/
-def phase3 (k r3 : ℕ) (c : CeremonyStart C net.State)
-    (y1 : (net.State × (C.Party → RStep C E RealSpec (PreOut C) (Record C E))) × StreamState C)
-    (y2 : (net.State × (C.Party → RStep C E RealSpec (ChkOut C) (Record C E))) × StreamState C) :
-    ProbComp ((net.State × CeremonySteps C E) × StreamState C) :=
-  (simulateQ (streamWorld prims D) (executePhaseR worldRoles D net noFunctionality ([] : Record C E) r3 y2.1.1
-    fun i => cont2 K circuits settings k i c (outOf y1.1.2 i) (outOf y2.1.2 i))).run y2.2
 
 /-- `ghostCeremony` with the record of the opening at its place for `early`. -/
 def ghostCeremonyAt (early : Bool) (rounds : ℕ) (c : CeremonyStart C net.State) :

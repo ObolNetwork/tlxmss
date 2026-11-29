@@ -4,9 +4,7 @@ import ThresholdLeanXmssSecurity.Proof.Pilot.Pilot
 /-!
 # The outputs of a batch and of a tree
 
-Right tuples and a good opening give a right output of one batch. Right batch outputs give the
-output of `referenceTree` (`loggedTree_referenceTree`), and a run of a tree whose logged batches are
-right gives the output of `referenceTree` (`runOutput_referenceTree`). `openedSums_agree` states that
+Right tuples and a good opening give a right output of one batch. `openedSums_agree` states that
 two honest operators that pass the hash check of `OpenRep` of one batch open the same sums, when
 their shares agree, the honest messages arrive as sent, and `CopySound` holds at both receivers.
 -/
@@ -80,24 +78,6 @@ variable {m : Type → Type} [Monad m] [LawfulMonad m] (S : ∀ {β : Type}, (β
   (hpure : ∀ {β : Type} (P : β → Prop) (b : β), P b → S P (pure b))
   (hbind : ∀ {β γ : Type} (Q : β → Prop) (P : γ → Prop) (x : m β) (f : β → m γ),
     S Q x → (∀ b, Q b → S P (f b)) → S P (x >>= f))
-
-include hpure hbind in
-theorem rel_mapM {β γ : Type} (f : β → m γ) (g : β → γ) (hf : ∀ b, S (· = g b) (f b)) :
-    ∀ l : List β, S (· = l.map g) (l.mapM f)
-  | [] => hpure _ [] rfl
-  | b :: l => by
-    rw [List.mapM_cons]
-    refine hbind _ _ _ _ (hf b) fun c hc => hbind _ _ _ _ (rel_mapM f g hf l) fun cs hcs => hpure _ _ ?_
-    rw [hc, hcs, List.map_cons]
-
-include hpure hbind in
-theorem rel_batched (size : ℕ) (run : List Job → m (Option (List (List Bit))))
-    (run' : List Job → Option (List (List Bit))) (hr : ∀ js, S (· = run' js) (run js)) (jobs : List Job) :
-    S (· = batched (m := Id) size run' jobs) (batched size run jobs) := by
-  unfold batched
-  refine hbind _ _ _ _ (rel_mapM S hpure hbind run run' hr (chunks size jobs)) fun outs houts => hpure _ _ ?_
-  rw [houts, id_bind_eq, id_mapM]
-  rfl
 
 omit [LawfulMonad m] in
 include hpure hbind in
@@ -177,85 +157,7 @@ theorem fixHash_oracleStep_tweakable (h : Query C → HashOutput) {β : Type} (o
       rfl
     · rw [ih, D_bind, D_hashQuery]
 
-/-- The log of the batches of a run, namely the jobs and the outputs of each batch. -/
-abbrev BatchLog := List (List Job × Option (List (List Bit)))
-
-/-- A program of one operator on the counters of its ceremonies, with the log of its batches. -/
-abbrev LogM (C : Committee) (E : Type) := WriterT BatchLog (StateT (ℕ × ℕ) (PartyM C E RealSpec))
-
-/-- Each outcome of `x` with `H` fixed to `h` and with only `right` batches in its log has a value
-with `P`. -/
-def Sound (h : Query C → HashOutput) (right : List Job → Option (List (List Bit)) → Prop) {β : Type}
-    (P : β → Prop) (x : LogM C E β) : Prop :=
-  ∀ s z, z ∈ support (simulateQ (fixHash h) (x.run.run s).run) → ∀ a w s', z = some ((a, w), s') →
-    (∀ e ∈ w, right e.1 e.2) → P a
-
-/-- A local step of `H` calls with no log. -/
-def hashStep {β : Type} (oa : OracleComp HashSpec β) : LogM C E β :=
-  liftM (StateT.lift (oracleStep (tweakable oa) : PartyM C E RealSpec β) : StateT (ℕ × ℕ) (PartyM C E RealSpec) β)
-
 variable (h : Query C → HashOutput) (right : List Job → Option (List (List Bit)) → Prop)
-
-theorem sound_pure {β : Type} (P : β → Prop) (b : β) (hb : P b) : Sound (E := E) h right P (pure b) := by
-  intro s z hz a w s' hzeq hw
-  simp [WriterT.run_pure] at hz
-  rw [hz] at hzeq
-  cases hzeq
-  exact hb
-
-theorem sound_bind {β γ : Type} (Q : β → Prop) (P : γ → Prop) (x : LogM C E β) (f : β → LogM C E γ)
-    (hx : Sound h right Q x) (hf : ∀ b, Q b → Sound h right P (f b)) : Sound h right P (x >>= f) := by
-  intro s z hz a w s' hzeq hw
-  subst hzeq
-  rw [WriterT.run_bind, StateT.run_bind, OptionT.run_bind, Option.elimM, simulateQ_bind,
-    mem_support_bind_iff] at hz
-  obtain ⟨o, ho, hz⟩ := hz
-  rcases o with _ | ⟨⟨b, w₁⟩, s₁⟩
-  · simp at hz
-  · simp only [Option.elim, StateT.run_map, OptionT.run_map, simulateQ_map, support_map, Set.mem_image] at hz
-    obtain ⟨o, ho', hz⟩ := hz
-    rcases o with _ | ⟨⟨c, w₂⟩, s₂⟩
-    · simp at hz
-    · simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hz
-      obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hz
-      have hQ := hx s _ ho b w₁ s₁ rfl fun e he => hw e (List.mem_append_left _ he)
-      exact hf b hQ s₁ _ ho' c w₂ s₂ rfl fun e he => hw e (List.mem_append_right _ he)
-
-/-- Each outcome of a step with no log, with `H` fixed to `h`, has a value with `P`. -/
-theorem sound_liftM {β : Type} (P : β → Prop) (x : StateT (ℕ × ℕ) (PartyM C E RealSpec) β)
-    (hx : ∀ s z, z ∈ support (simulateQ (fixHash h) (x.run s).run) → ∀ b s', z = some (b, s') → P b) :
-    Sound h right P (liftM x : LogM C E β) := by
-  intro s z hz a w s' hzeq hw
-  subst hzeq
-  rw [WriterT.run_liftM, StateT.run_map, OptionT.run_map, simulateQ_map, support_map] at hz
-  obtain ⟨o, ho, hz⟩ := hz
-  rcases o with _ | ⟨b, s₁⟩
-  · simp at hz
-  · simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hz
-    obtain ⟨⟨rfl, -⟩, rfl⟩ := hz
-    exact hx s _ ho _ s₁ rfl
-
-theorem sound_true {β : Type} (x : LogM C E β) : Sound h right (fun _ => True) x :=
-  fun _ _ _ _ _ _ _ _ => trivial
-
-/-- The log of `tell` is right. -/
-theorem sound_tell (js : List Job) (o : Option (List (List Bit))) :
-    Sound h right (fun _ => right js o) (tell [(js, o)] : LogM C E PUnit) := by
-  intro s z hz a w s' hzeq hw
-  subst hzeq
-  simp [WriterT.run_tell] at hz
-  obtain ⟨rfl, -⟩ := hz
-  exact hw _ (List.mem_singleton_self _)
-
-/-- A local step of `H` calls has its value with `H` fixed to `h`. -/
-theorem sound_hash {β : Type} (oa : OracleComp HashSpec β) :
-    Sound h right (· = D prims h (tweakable oa)) (hashStep (C := C) (E := E) oa) := by
-  refine sound_liftM h right _ _ fun s z hz b s' hzeq => ?_
-  subst hzeq
-  rw [StateT.run_lift, OptionT.run_bind, Option.elimM, simulateQ_bind,
-    fixHash_oracleStep_tweakable prims h oa, pure_bind] at hz
-  simp at hz
-  exact hz.1
 
 end Program
 
@@ -266,129 +168,11 @@ section Logged
 variable {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E]
   (prims : Primitives) (K : Constants C E) (circuits : Circuits) (settings : Settings)
 
-/-- One ceremony at operator `i`, as in `newTree`, with the jobs and the outputs of each batch in the
-log. -/
-def loggedRun (i : C.Party) (keys : Keys C) (jobs : List Job) : LogM C E (Option (List (List Bit))) := do
-  let prss ← liftM (StateT.lift (prssSetup i) : StateT (ℕ × ℕ) (PartyM C E RealSpec) (PrssKeys C))
-  batched settings.batchSize (fun js => do
-    let outputs ← liftM (realBatch K circuits settings.mode ⟨i, keys, prss⟩ keys.parameter js)
-    tell [(js, outputs)]
-    pure outputs) jobs
-
-/-- The ceremonies of a tree at operator `i`, as in `newTree`, with the log of all its batches. -/
-def loggedTree (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    PartyM C E RealSpec (Option TreeOutput × BatchLog) :=
-  (ceremonyOutput (m := LogM C E) (fun oa => hashStep oa)
-    keys.parameter (loggedRun K circuits settings i keys) top tree).run.run' (0, 0)
-
 /-- The outputs of one batch are right. They are the circuit values of its jobs on the PRF values of
 `seeds`, with `H` fixed to `h`. -/
 def RightBatch (h : Query C → HashOutput) (parameter : PublicParameter) (seeds : C.Term → HashOutput)
     (jobs : List Job) (outputs : Option (List (List Bit))) : Prop :=
   outputs = some (jobs.map fun job => D prims h (evalJob circuits parameter seeds job))
-
-omit [Fintype E] [DecidableEq E] in
-/-- With right batches, a ceremony has the right outputs of all its jobs. -/
-theorem sound_loggedRun (h : Query C → HashOutput) (seeds : C.Term → HashOutput)
-    (hsize : 0 < settings.batchSize) (i : C.Party) (keys : Keys C) (jobs : List Job) :
-    Sound h (RightBatch prims circuits h keys.parameter seeds)
-      (· = evalRun prims circuits keys.parameter seeds h jobs) (loggedRun K circuits settings i keys jobs) := by
-  let right := RightBatch prims circuits h keys.parameter seeds
-  refine sound_bind h right _ _ _ _ (sound_true h right _) fun prss _ => ?_
-  rw [evalRun_eq, ← batched_id settings.batchSize hsize]
-  refine rel_batched (fun P x => Sound h right P x) (fun P b hb => sound_pure h right P b hb)
-    (fun Q P x f hx hf => sound_bind h right Q P x f hx hf) _ _ _ (fun js => ?_) jobs
-  refine sound_bind h right _ _ _ _ (sound_true h right _) fun o _ => ?_
-  exact sound_bind h right _ _ _ _ (sound_tell h right js o) fun _ ho => sound_pure h right _ _ ho
-
-omit [Fintype E] [DecidableEq E] in
-/-- With right batches, the tree of an operator is `ceremonyAt`. -/
-theorem sound_loggedTree (h : Query C → HashOutput) (seeds : C.Term → HashOutput)
-    (hsize : 0 < settings.batchSize) (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    Sound h (RightBatch prims circuits h keys.parameter seeds)
-      (· = ceremonyAt prims circuits keys.parameter seeds h top tree)
-      (ceremonyOutput (m := LogM C E) (fun oa => hashStep oa)
-        keys.parameter (loggedRun K circuits settings i keys) top tree) := by
-  let right := RightBatch prims circuits h keys.parameter seeds
-  exact rel_ceremonyOutput (fun P x => Sound h right P x) (fun P b hb => sound_pure h right P b hb)
-    (fun Q P x f hx hf => sound_bind h right Q P x f hx hf) _ (fun oa => D prims h (tweakable oa))
-    (fun oa => sound_hash prims h right oa) _ _
-    (fun js => sound_loggedRun prims K circuits settings h seeds hsize i keys js) keys.parameter top tree
-
-omit [Fintype E] [DecidableEq E] in
-/-- With its log dropped, a logged ceremony is `ceremonyRun` of `newTree`. -/
-theorem dropLog_loggedRun (i : C.Party) (keys : Keys C) (jobs : List Job) :
-    dropLog (loggedRun K circuits settings i keys jobs) =
-      ceremonyRun K circuits settings (fun ctx _ _ => realRunBuildingBlocks K ctx settings.mode) i keys jobs := by
-  unfold loggedRun
-  rw [MonadHom.mmap_bind]
-  simp only [monadHom_batched, MonadHom.mmap_bind, MonadHom.mmap_pure, dropLog_liftM, dropLog_tell, pure_bind, bind_pure]
-  rfl
-
-omit [Fintype E] [DecidableEq E] in
-/-- With its log dropped, `loggedTree` is `newTree`. -/
-theorem newTree_eq_loggedTree (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    newTree K circuits settings i keys top tree =
-      loggedTree K circuits settings i keys top tree >>= fun p => match p.1 with
-        | some output => pure output
-        | none => failure := by
-  have key : dropLog (ceremonyOutput (m := LogM C E) (fun oa => hashStep oa) keys.parameter
-      (loggedRun K circuits settings i keys) top tree) =
-      ceremonyOutput (m := StateT (ℕ × ℕ) (PartyM C E RealSpec))
-        (fun oa => StateT.lift (oracleStep (tweakable oa))) keys.parameter
-        (ceremonyRun K circuits settings (fun ctx _ _ => realRunBuildingBlocks K ctx settings.mode) i keys)
-        top tree := by
-    have hlift : ∀ {β : Type} (oa : OracleComp HashSpec β),
-        dropLog (hashStep (C := C) (E := E) oa) = StateT.lift (oracleStep (tweakable oa)) :=
-      fun oa => dropLog_liftM _
-    rw [monadHom_ceremonyOutput]
-    simp only [hlift, dropLog_loggedRun]
-  have hdrop : ∀ (Y : LogM C E (Option TreeOutput)) (g : Option TreeOutput → PartyM C E RealSpec TreeOutput),
-      (dropLog Y).run' (0, 0) >>= g = Y.run.run' (0, 0) >>= fun p => g p.1 := by
-    intro Y g
-    change (Prod.fst <$> Y.run).run' (0, 0) >>= g = _
-    simp only [StateT.run'_eq, StateT.run_map, Functor.map_map, bind_map_left]
-  unfold newTree
-  rw [← key, hdrop]
-  unfold loggedTree
-  refine bind_congr fun p => ?_
-  rcases p with ⟨_ | output, log⟩ <;> rfl
-
-omit [Fintype E] [DecidableEq E] in
-/-- The output of one operator from right batches. In each outcome of `loggedTree` with `H` fixed to `h`,
-an output with right batches is `ceremonyAt` on the parameter of the operator. -/
-theorem loggedTree_ceremonyAt (h : Query C → HashOutput) (seeds : C.Term → HashOutput)
-    (hsize : 0 < settings.batchSize) (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    ∀ z ∈ support (simulateQ (fixHash h) (loggedTree K circuits settings i keys top tree).run),
-      ∀ (output : TreeOutput) (log : BatchLog), z = some (some output, log) →
-        (∀ e ∈ log, RightBatch prims circuits h keys.parameter seeds e.1 e.2) →
-        some output = ceremonyAt prims circuits keys.parameter seeds h top tree := by
-  intro z hz output log hzeq hlog
-  subst hzeq
-  unfold loggedTree at hz
-  rw [StateT.run'_eq, OptionT.run_map, simulateQ_map, support_map] at hz
-  obtain ⟨o, ho, hz⟩ := hz
-  rcases o with _ | ⟨⟨a, w⟩, s'⟩
-  · simp at hz
-  · simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hz
-    obtain ⟨rfl, rfl⟩ := hz
-    exact sound_loggedTree prims K circuits settings h seeds hsize i keys top tree (0, 0) _ ho _ _ s' rfl hlog
-
-omit [Fintype E] [DecidableEq E] in
-/-- The output of one operator from right batches, with `referenceTree`. In each outcome of `loggedTree`
-with `H` fixed to a good `h`, an output with right batches is the output of `referenceTree` on the
-PRF values of `seeds`, the parameter of the operator and its top tree, when the circuits compute
-`Th`. -/
-theorem loggedTree_referenceTree (hc : CircuitsCompute circuits prims.Th) (h : Query C → HashOutput)
-    (hg : Good prims h) (seeds : C.Term → HashOutput) (hsize : 0 < settings.batchSize) (i : C.Party)
-    (keys : Keys C) (top : TopTree) (tree : Tree) :
-    ∀ z ∈ support (simulateQ (fixHash h) (loggedTree K circuits settings i keys top tree).run),
-      ∀ (output : TreeOutput) (log : BatchLog), z = some (some output, log) →
-        (∀ e ∈ log, RightBatch prims circuits h keys.parameter seeds e.1 e.2) →
-        some output = D prims h (referenceTree tweakable (prfValue seeds) keys.parameter top tree) := by
-  intro z hz output log hzeq hlog
-  rw [loggedTree_ceremonyAt prims K circuits settings h seeds hsize i keys top tree z hz output log hzeq hlog,
-    ceremonyAt_eq_referenceTree prims circuits hc hg]
 
 end Logged
 
@@ -403,64 +187,6 @@ variable {E : Type} [Field E] [Algebra Bit E]
 has `z = x * y`. It is the negation of `WrongTuple`. -/
 def RightTuples (D : C.Coalition) (x : C.Party → List (Tuple C)) : Prop :=
   ¬ WrongTuple D x
-
-/-- `newTree` with the log of its batches in its output. It aborts as `newTree` does. -/
-def loggedProgram (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    PartyM C E RealSpec (TreeOutput × BatchLog) :=
-  loggedTree K circuits settings i keys top tree >>= fun p => match p.1 with
-    | some output => pure (output, p.2)
-    | none => failure
-
-/-- `treeProgram` with the log of its batches in its output. -/
-def loggedTreeProgram (i : C.Party) (operator : OperatorState C) : Tree → PartyM C E RealSpec (TreeOutput × BatchLog)
-  | .top => match operator.keys with
-    | some keys => loggedProgram K circuits settings i keys emptyTop .top
-    | none => failure
-  | .bottom b => match operator.keys, operator.top with
-    | some keys, some top => loggedProgram K circuits settings i keys top (.bottom b)
-    | _, _ => failure
-
-/-- The projection of a run on the network on the path of one honest operator. For each outcome of a
-run of programs in the world `impl` from each state, each good `h` that agrees with the final hash
-cache `cacheOf` and each honest operator with an output, the output is an outcome of its program
-with `H` fixed to `h`. -/
-def ProjectsOnPaths {σ : Type} (impl : QueryImpl (WorldSpec C) (StateT σ ProbComp)) (cacheOf : σ → HashCache C) :
-    Prop :=
-  ∀ {α : Type} (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (fuel : ℕ) (st : net.State)
-    (program : C.Party → PartyM C E RealSpec α) (s : σ) (z : (net.State × (C.Party → Option α)) × σ),
-    z ∈ support ((simulateQ impl (executePhase worldRoles D net noFunctionality fuel st program)).run s) →
-    ∀ h, Good prims h → Agrees h (cacheOf z.2) → ∀ i, i ∉ D.1 → ∀ a, z.1.2 i = some a →
-      some a ∈ support (simulateQ (fixHash h) (program i).run)
-
-/-- The outputs of a run on the network from right batches. In a run of the logged tree programs in a
-world with `ProjectsOnPaths`, an honest output whose log has only right batches on `seeds` is the output
-of `referenceTree` on the PRF values of `seeds`, with the parameter and the top tree of its operator and
-`H` fixed to each good `h` that agrees with the final cache. -/
-theorem runOutput_referenceTree [Fintype E] [DecidableEq E] {σ : Type}
-    (impl : QueryImpl (WorldSpec C) (StateT σ ProbComp)) (cacheOf : σ → HashCache C)
-    (hproj : ProjectsOnPaths (E := E) prims impl cacheOf) (hc : CircuitsCompute circuits prims.Th)
-    (hsize : 0 < settings.batchSize) (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (fuel : ℕ)
-    (st : net.State) (operators : C.Party → OperatorState C) (tree : Tree) (s : σ)
-    (z : (net.State × (C.Party → Option (TreeOutput × BatchLog))) × σ)
-    (hz : z ∈ support ((simulateQ impl (executePhase worldRoles D net noFunctionality fuel st
-      fun i => loggedTreeProgram K circuits settings i (operators i) tree)).run s))
-    (h : Query C → HashOutput) (hg : Good prims h) (ha : Agrees h (cacheOf z.2)) (i : C.Party) (hi : i ∉ D.1)
-    (output : TreeOutput) (log : BatchLog) (hout : z.1.2 i = some (output, log)) (keys : Keys C) (top : TopTree)
-    (hprogram : loggedTreeProgram K circuits settings i (operators i) tree =
-      loggedProgram K circuits settings i keys top tree)
-    (seeds : C.Term → HashOutput) (hright : ∀ e ∈ log, RightBatch prims circuits h keys.parameter seeds e.1 e.2) :
-    some output =
-      ThresholdLeanXmssSecurity.D prims h (referenceTree tweakable (prfValue seeds) keys.parameter top tree) := by
-  have hpath := hproj D net fuel st _ s z hz h hg ha i hi _ hout
-  rw [hprogram, loggedProgram, OptionT.run_bind, Option.elimM, simulateQ_bind, mem_support_bind_iff] at hpath
-  obtain ⟨o, ho, hpath⟩ := hpath
-  rcases o with _ | ⟨_ | output', log'⟩
-  · simp at hpath
-  · simp [OptionT.run_failure] at hpath
-  · simp at hpath
-    obtain ⟨rfl, rfl⟩ := hpath
-    exact loggedTree_referenceTree prims K circuits settings hc h hg seeds hsize i keys top tree _ ho
-      output log rfl hright
 
 end Network
 
@@ -1167,18 +893,6 @@ end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 end
 
 end
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.runOutput_referenceTree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.runOutput_referenceTree
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.loggedTree_referenceTree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.loggedTree_referenceTree
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.newTree_eq_loggedTree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.newTree_eq_loggedTree
 
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.opened_right' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

@@ -189,6 +189,5 @@ theorem joint_mark_eq {α : Type} (P : PublicParameter) (seeds : C.Term → Hash
       exact (ih mid.1.1 (hb.2 mid.1.1) mid.1.2 mid.2 hz).trans he
 
 attribute [local irreducible] Queries Safe Marks.Quiet
-attribute [local irreducible] sourceProgramX sourceProgram sourceGameX sourceGame
 
 end ThresholdLeanXmssSecurity.SigningCompilerShare.NoFalse

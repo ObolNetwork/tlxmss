@@ -18,7 +18,6 @@ open SigningCompilerCouplingProof
 variable {C : Committee}
 attribute [local instance] Classical.propDecidable
 set_option backward.isDefEq.respectTransparency false
-attribute [local irreducible] sourceProgramX sourceProgram sourceGameX sourceGame
 
 def NoMark : (SpecX C).Domain → Prop
   | .inl (.inr _) => False

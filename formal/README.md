@@ -4,7 +4,7 @@ Lean 4 statements and proofs of the security claims of threshold leanXMSS. Four 
 
 ## The claims
 
-The structure `Theorems` in [Statement/Theorems.lean](./ThresholdLeanXmss/Statement/Theorems.lean) has five fields. Each field is a game with a fixed bound. [statement.tex](./statement.tex) is the guide to the claims.
+The structure `Theorems` in [Statement.lean](./ThresholdLeanXmss/Statement.lean) has five fields. Each field is a game with a fixed bound. [statement.tex](./statement.tex) is the guide to the claims.
 
 | Field | Claim | Model in the papers | State |
 | --- | --- | --- | --- |
@@ -87,20 +87,15 @@ The dashed box is the end-to-end bound of `dkgTsigGame`.
 
 | File | Content |
 | --- | --- |
-| [ThresholdLeanXmss/Statement/Theorems.lean](./ThresholdLeanXmss/Statement/Theorems.lean) | The bundle `Theorems` and the model. The entry file. |
-| [ThresholdLeanXmss/Statement/Signing.lean](./ThresholdLeanXmss/Statement/Signing.lean) | `tsigGame` and the two signing claims |
-| [ThresholdLeanXmss/Statement/DkgGame.lean](./ThresholdLeanXmss/Statement/DkgGame.lean) | `dkgTsigGame`, `dkgTreeGame`, `honestDkg` and `dealerDkg` |
-| [ThresholdLeanXmss/Statement/Dkg.lean](./ThresholdLeanXmss/Statement/Dkg.lean) | `CircuitsCompute` and the three claims of the DKG, with their adaptations of the papers |
-| [ThresholdLeanXmss/Statement/DkgErrors.lean](./ThresholdLeanXmss/Statement/DkgErrors.lean) | The error and cost terms of the three claims of the DKG |
-| [ThresholdLeanXmss/Statement/DkgReduction.lean](./ThresholdLeanXmss/Statement/DkgReduction.lean) | `dkgReduction`, the named forger of `dkgSecurityPreservation` |
-| [ThresholdLeanXmss/Statement/RandomOracle.lean](./ThresholdLeanXmss/Statement/RandomOracle.lean) | `world`, `signingWorld` and the count of the calls |
-| [ThresholdLeanXmss/Statement/Execution.lean](./ThresholdLeanXmss/Statement/Execution.lean) | The execution of a protocol on the network |
-| [ThresholdLeanXmss/Scheme.lean](./ThresholdLeanXmss/Scheme.lean) | The protocol, the oracles and the dealer `dealerKeyGen` |
-| [ThresholdLeanXmss/Ideal.lean](./ThresholdLeanXmss/Ideal.lean) | The oracles of the signing game and its win test |
-| [ThresholdLeanXmss/Reductions.lean](./ThresholdLeanXmss/Reductions.lean) | `prgReduction`, the fixed reduction of the PRF term |
+| [ThresholdLeanXmss/Statement.lean](./ThresholdLeanXmss/Statement.lean) | The bundle `Theorems` of the five claims. The entry file. |
+| [ThresholdLeanXmss/Sign.lean](./ThresholdLeanXmss/Sign.lean) | The two signing claims with their adaptations of the papers |
+| [ThresholdLeanXmss/Dkg.lean](./ThresholdLeanXmss/Dkg.lean) | The error terms and the three claims of the setup with their adaptations of the papers |
+| [ThresholdLeanXmss/Games.lean](./ThresholdLeanXmss/Games.lean) | `world`, `signingWorld`, the real execution, `tsigGame`, `dkgTsigGame`, `dkgTreeGame`, `honestDkg` and `dealerDkg` |
+| [ThresholdLeanXmss/Reduction.lean](./ThresholdLeanXmss/Reduction.lean) | `dkgReduction`, the named forger of `dkgSecurityPreservation` |
+| [ThresholdLeanXmss/Scheme.lean](./ThresholdLeanXmss/Scheme.lean) | The protocol, the oracles, the network and the dealer `dealerKeyGen` |
 | [ThresholdLeanXmssSecurity.lean](./ThresholdLeanXmssSecurity.lean) | The root of the proof library. It has `theorems_of_sharedStep`, and it checks the axioms of that theorem and of the four proved field theorems. |
 | [ThresholdLeanXmssSecurity/Proof/](./ThresholdLeanXmssSecurity/Proof/) | The proofs |
-| [ThresholdLeanXmssSecurity/Base/](./ThresholdLeanXmssSecurity/Base/) | The definitions that the proofs use and that the statement layer does not hold |
+| [ThresholdLeanXmssSecurity/Base/](./ThresholdLeanXmssSecurity/Base/) | The definitions that the proofs use and that the statement layer does not hold, with the functionalities of GS20 in `Functionalities.lean` |
 | [statement.tex](./statement.tex) | The guide to the claims |
 | [doc/model.md](./doc/model.md) | The model of the five claims |
 | [doc/differences.md](./doc/differences.md) | Each difference to GS20, PRAWNS, the note, leanXMSS and Gurkan and others |

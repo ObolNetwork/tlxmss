@@ -3,7 +3,7 @@ import ThresholdLeanXmssSecurity.Proof.SigningCompilerO1Canonical
 
 /-! # The final events of the O1 coupling
 
-At the end of two runs that did not stop, the real event of `CompilerCouplingO1` gives the good
+At the end of two runs that did not stop, the real event `RealEvent` gives the good
 event of the compiler outcome. No logged input hits its target, the stale bit is clear, and the
 lane 2 event passes to the compiler state.
 -/

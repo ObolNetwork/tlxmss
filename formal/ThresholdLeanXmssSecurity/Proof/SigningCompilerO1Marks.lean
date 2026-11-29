@@ -22,7 +22,6 @@ open SigningCompilerO1SourceProof SigningCompilerO1Share
 variable {C : Committee}
 attribute [local instance] Classical.propDecidable
 set_option backward.isDefEq.respectTransparency false
-attribute [local irreducible] sourceProgramX sourceProgram sourceGameX sourceGame
 attribute [local irreducible] sourceProgramO1X sourceGameO1X SigningCompilerShare.route
 
 /-- A segment of the O1 source that asks no mark and keeps the hidden flag. -/

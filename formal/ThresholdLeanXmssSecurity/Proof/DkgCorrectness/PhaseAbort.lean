@@ -5,8 +5,7 @@ import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.Route
 # The abort of an honest operator before a round
 
 `phase_dead_noOutput` states that an honest operator that aborts at once makes each honest operator
-end a phase with no output, when each honest program starts with a round. `bottomRest_noOutput` gives
-this for the rest of a bottom tree after the cut, with an honest operator that has no head result.
+end a phase with no output, when each honest program starts with a round.
 -/
 
 section
@@ -106,33 +105,6 @@ open OracleComp OracleSpec HashSig LeanXmss ENNReal ThresholdLeanXmss ThresholdL
 
 noncomputable section
 
-namespace ThresholdLeanXmssSecurity.DkgCorrectnessProof
-
-attribute [local instance] Classical.propDecidable
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E]
-
-attribute [local instance] inhabitedField
-
-variable (prims : Primitives) (K : Constants C E) (circuits : Circuits) (settings : Settings) (runLimit : ℕ)
-
-omit [Fintype E] [DecidableEq E] in
-/-- An honest operator with no head result leaves no honest output of the rest of a bottom tree. Each
-living operator meets the abort frame in the first exchange of its second PRSS setup. This is `CutDead` up to the line of the monitor. -/
-theorem bottomRest_noOutput (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (b : Fin (2 ^ layerHeight))
-    (s : RealState C net.State) (st : net.State) (heads : C.Party → Option HeadResult) (m : ℕ)
-    (w : StreamState C) (i₀ : C.Party) (hi₀ : i₀ ∉ D.1) (hnone : heads i₀ = none)
-    (r : (net.State × (C.Party → Option TreeOutput)) × StreamState C)
-    (hr : r ∈ support ((simulateQ (streamWorld prims D) (executePhase worldRoles D net noFunctionality m st fun i =>
-      (heads i).elim failure (CheckTiming.bottomTail K circuits settings i (s.operators i) b))).run w)) :
-    ∀ i, i ∉ D.1 → r.1.2 i = none := by
-  refine phase_dead_noOutput prims D net m st _ i₀ hi₀ (by simp [hnone]) (fun i _ => ?_) w r hr
-  cases heads i with
-  | none => exact startsWithRound_failure
-  | some x => exact startsWithRound_bottomTail K circuits settings i (s.operators i) b x
-
-end ThresholdLeanXmssSecurity.DkgCorrectnessProof
-
 end
 
 end
@@ -140,7 +112,3 @@ end
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.phase_dead_noOutput' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.phase_dead_noOutput
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.bottomRest_noOutput' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.bottomRest_noOutput

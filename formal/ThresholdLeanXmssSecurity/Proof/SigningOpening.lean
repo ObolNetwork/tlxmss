@@ -37,7 +37,7 @@ the `hiddenHit` flag instead, and the lane requires that flag to stay false.
 * `countImpl` counts the calls, and `cappedCall` lets only the first `q` raise the flag.
   `revealImpl` adds a reveal oracle for the secrets. A capped input-side call hits an unrevealed
   secret, and any other capped call hits an output-side target.
-* `revealImpl_run_congr`, `revealImpl_inr_run` and `sum_uniform_reveal_le` average a run over the
+* `sum_uniform_reveal_le` averages a run over the
   secret of one key at its reveal.
 * `simulateQ_sticky` keeps a sticky bad event on the state through a run.
 
@@ -121,60 +121,6 @@ def revealImpl (impl : QueryImpl spec (StateT σ ProbComp)) (counted : κ → σ
 
 variable (impl : QueryImpl spec (StateT σ ProbComp)) (counted : κ → σ → Prop) (inputSide : κ → Prop)
   (outHit : (t : κ) → σ → spec t × σ → Prop) (p : κ → Prop) (keyOf : κ → K) (point : κ → T)
-
-omit [Fintype K] [Fintype T] [SampleableType (K → T)] in
-theorem revealImpl_query_bind_run (s : K → T) (t : κ ⊕ K)
-    (k : (spec + RevealSpec K T) t → OracleComp (spec + RevealSpec K T) β) (st : σ × (K → Option T) × Bool) :
-    (simulateQ (revealImpl impl counted inputSide outHit keyOf point s)
-        (liftM ((spec + RevealSpec K T).query t) >>= k)).run st =
-      (revealImpl impl counted inputSide outHit keyOf point s t).run st >>= fun x =>
-        (simulateQ (revealImpl impl counted inputSide outHit keyOf point s) (k x.1)).run x.2 := by
-  simp
-
-omit [Fintype K] [Fintype T] [SampleableType (K → T)] in
-/-- A run reads the secrets only at keys that are not revealed yet. -/
-theorem revealImpl_run_congr (s s' : K → T) (oa : OracleComp (spec + RevealSpec K T) β) :
-    ∀ (σ₀ : σ) (stored : K → Option T) (b : Bool), (∀ k, stored k = none → s k = s' k) →
-      (simulateQ (revealImpl impl counted inputSide outHit keyOf point s) oa).run (σ₀, stored, b) =
-        (simulateQ (revealImpl impl counted inputSide outHit keyOf point s') oa).run (σ₀, stored, b) := by
-  induction oa using OracleComp.inductionOn with
-  | pure a => intros; simp
-  | query_bind t k ih =>
-    intro σ₀ stored b hs
-    rw [revealImpl_query_bind_run, revealImpl_query_bind_run]
-    rcases t with t | key
-    · have hflag : ∀ x : spec t × σ, decide (counted t σ₀ ∧
-          ((inputSide t ∧ stored (keyOf t) = none ∧ s (keyOf t) = point t) ∨
-            (¬inputSide t ∧ outHit t σ₀ x))) = decide (counted t σ₀ ∧
-          ((inputSide t ∧ stored (keyOf t) = none ∧ s' (keyOf t) = point t) ∨
-            (¬inputSide t ∧ outHit t σ₀ x))) := by
-        intro x
-        by_cases h : stored (keyOf t) = none
-        · rw [hs _ h]
-        · simp [h]
-      simp only [revealImpl, StateT.run_mk, hflag, bind_map_left]
-      refine bind_congr fun x => ?_
-      exact ih x.1 _ _ _ hs
-    · have hv : (stored key).getD (s key) = (stored key).getD (s' key) := by
-        cases h : stored key with
-        | none => simp [hs _ h]
-        | some v => simp
-      simp only [revealImpl, StateT.run_mk, hv, pure_bind]
-      refine ih _ _ _ _ fun k' hk' => hs k' ?_
-      by_cases hk : k' = key
-      · subst hk; simp at hk'
-      · simpa [Function.update_of_ne hk] using hk'
-
-omit [Fintype K] [Fintype T] [SampleableType (K → T)] in
-/-- A reveal returns the stored secret, or else the secret itself, and stores it. -/
-theorem revealImpl_inr_run (s : K → T) (key : K) (k : T → OracleComp (spec + RevealSpec K T) β)
-    (σ₀ : σ) (stored : K → Option T) (b : Bool) :
-    (simulateQ (revealImpl impl counted inputSide outHit keyOf point s)
-        (liftM ((spec + RevealSpec K T).query (.inr key)) >>= k)).run (σ₀, stored, b) =
-      (simulateQ (revealImpl impl counted inputSide outHit keyOf point s) (k ((stored key).getD (s key)))).run
-        (σ₀, Function.update stored key (some ((stored key).getD (s key))), b) := by
-  rw [revealImpl_query_bind_run]
-  simp only [revealImpl, StateT.run_mk, pure_bind]
 
 omit [DecidableEq T] in
 /-- Averaging at a reveal. A quantity that does not read the secret of `key` and is bounded for

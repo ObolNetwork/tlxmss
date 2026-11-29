@@ -6,7 +6,7 @@ import ThresholdLeanXmssSecurity.Proof.SigningStronglyUnforgeable
 
 /-! # The proofs of the signing claims and of the correctness and the completeness of the setup
 
-This library proves four fields of the bundle `Theorems` (`ThresholdLeanXmss/Statement/Theorems.lean`).
+This library proves four fields of the bundle `Theorems` (`ThresholdLeanXmss/Statement.lean`).
 
 * `SigningStronglyUnforgeable.stronglyUnforgeable` (`Proof/SigningStronglyUnforgeable.lean`) gives
   the field `stronglyUnforgeable`, `ThresholdLeanXmssStronglyUnforgeable prims C`.
@@ -20,7 +20,7 @@ This library proves four fields of the bundle `Theorems` (`ThresholdLeanXmss/Sta
 The folder `Base/` holds the definitions that the proofs use and that the statement layer does not
 hold. The proofs follow PRAWNS for the signing and reuse leanVM `formal/lean_xmss` for the hash
 layer. The proof of the completeness of the setup joins four hops on the honest run, and it uses
-the claims of the building blocks and of one tree in `Proof/Tree.lean` and `Proof/Dealer.lean`. The
+the lemmas of the building blocks and of one tree in `Proof/Tree.lean` and `Proof/Dealer.lean`. The
 proof of the correctness of the setup follows the game with hops. It cuts a run of a bottom tree into
 two ceremonies, bounds the bad events of one ceremony, and pays the PRSS setups with a hybrid over the
 setup slots. `Proof/DkgSecurity/ReductionCost.lean` proves the cost bound of the field `dkgSecurityPreservation`.

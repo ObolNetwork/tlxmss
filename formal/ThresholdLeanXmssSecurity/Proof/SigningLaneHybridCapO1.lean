@@ -7,9 +7,6 @@ the prospective release threshold. A successful round 2 sweeps all chains of its
 key before recording the signer, including chains skipped at digit 3. Corruption
 sweeps keys whose recorded signer count crosses the threshold.
 
-`CompilerCouplingO1` compares the original real guarded event with this fixed
-source and the unchanged capped backend. `laneTraceCap_of_compilerO1` derives the
-original cap from this coupling and the unchanged local potential step.
 -/
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss ENNReal
@@ -152,47 +149,4 @@ def compilerRunO1 (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C) (q : 
     (deferredInputSide x.1) deferredCounted (deferredKey x.1) (deferredPoint x.1) q s)
     (sourceProgramO1 prims A x)).run ((compilerInit, 0), fun _ => none, false)
 
-/-- The left side is A100:1167–1171 verbatim; only the compiler run changes. -/
-def CompilerCouplingO1 (prims : Primitives) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ) (x : Keys3 C),
-    x ∈ support (TprfSecurityProof.keyGen3 (C := C)) →
-    ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2 →
-    (∀ r ∈ support (runSigningWorld prims (gameAfter A x)), r.2 ≤ q) → q < 2 ^ 127 →
-    Pr{let z ←
-      SigningLaneUnionProof.traceRun prims A x}[SigningLaneUnionProof.NoFlag (SigningLaneUnionProof.observed z) ∧
-      SigningLaneUnionProof.NotChargedLogged prims x (SigningLaneUnionProof.observed z) ∧
-      (SigningLaneUnionProof.LoggedInputHit prims x (SigningLaneUnionProof.observed z) ∨
-        SigningLaneUnionProof.StaleBaseAt z ∨ SigningLaneUnionProof.GhostAt x z)] ≤
-        Pr{let r ← compilerRunO1 prims A x q}[r.2.2.2 = true ∨ compilerEvent x.1 q r.2.1]
-
-theorem laneTraceCap_of_compilerO1 (prims : Primitives)
-    (hstep : CompilerPotentialStep (C := C)) (hcouple : CompilerCouplingO1 (C := C) prims) :
-    SigningLaneUnionProof.LaneTraceCap (C := C) prims := by
-  intro A q x hx hkeys hq hsmall
-  exact SigningCappedExpectProof.probEvent_le_of_capped_expect
-    (impl := compilerImpl x.1 x.2.1) (inputSide := deferredInputSide x.1) (p := deferredCounted)
-    (run := SigningLaneUnionProof.traceRun prims A x)
-    (event := fun z => SigningLaneUnionProof.NoFlag (SigningLaneUnionProof.observed z) ∧
-      SigningLaneUnionProof.NotChargedLogged prims x (SigningLaneUnionProof.observed z) ∧
-      (SigningLaneUnionProof.LoggedInputHit prims x (SigningLaneUnionProof.observed z) ∨
-        SigningLaneUnionProof.StaleBaseAt z ∨ SigningLaneUnionProof.GhostAt x z))
-    (keyOf := deferredKey x.1) (point := deferredPoint x.1) (q := q)
-    (Inv := CompilerReachable x.1 x.2.1) (f := compilerPotential x.1 q)
-    (hinv := fun t st hs r hr => CompilerReachable.step t st r hs hr)
-    (hstep := fun t st hs => by
-      cases hb : st.1.trace.2 with
-      | false => exact hstep x q hsmall t st hs hb
-      | true => exact compilerPotential_step_stale x.1 x.2.1 q t st hb)
-    (E := compilerEvent x.1 q)
-    (hE := compilerEvent_le_potential x.1 q) (oa := sourceProgramO1 prims A x)
-    (σ₀ := compilerInit) (hσ₀ := CompilerReachable.initial)
-    (hf₀ := compilerPotential_initial x.1 q)
-    (hcouple := hcouple A q x hx hkeys hq hsmall)
-
 end ThresholdLeanXmssSecurity.SigningLaneHybridCapO1Proof
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapO1Proof.laneTraceCap_of_compilerO1' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms ThresholdLeanXmssSecurity.SigningLaneHybridCapO1Proof.laneTraceCap_of_compilerO1

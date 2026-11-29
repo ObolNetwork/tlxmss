@@ -4,7 +4,7 @@ import ThresholdLeanXmssSecurity.Proof.SigningOwnBudget
 /-! # The signing claim in the form of leanXMSS
 
 `stronglyUnforgeable` gives `ThresholdLeanXmssStronglyUnforgeable`
-(`ThresholdLeanXmss/Statement/Signing.lean`) from `SigningOwnBudget.signingOwnBudget`.
+(`ThresholdLeanXmss/Sign.lean`) from `SigningOwnBudget.signingOwnBudget`.
 `stronglyUnforgeable_iff` states that the two claims are equivalent. They differ in the form of the
 budget, a cost function or a predicate, and in the form of the bound.
 -/

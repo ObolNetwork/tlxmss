@@ -391,13 +391,6 @@ theorem worldRoles_honest_map {γ δ : Type} (g : γ → δ) (oa : OracleComp (L
     (worldRoles (C := C)).honest (g <$> oa) = g <$> (worldRoles (C := C)).honest oa := by
   simp only [worldRoles, map_eq_bind_pure_comp, free_bind, Function.comp_def, free_pure]
 
-/-- The honest role of the observed run commutes with a map. -/
-theorem observedRoles_honest_map {γ δ : Type} (g : γ → δ) (oa : OracleComp (LocalSpec C) γ) :
-    (observedRoles (C := C)).honest (g <$> oa) = g <$> (observedRoles (C := C)).honest oa := by
-  simp only [observedRoles, map_eq_bind_pure_comp, free_bind, Function.comp_def, free_pure]
-  apply WriterT.ext
-  simp [WriterT.run_liftM]
-
 end Map
 
 /-! ## The lazy random oracle
@@ -953,50 +946,6 @@ theorem realExecution_honest {Ih Oh Lh Rh : Type} (Fh : Functionality C Ih Oh Lh
   simp only [free_bind, map_bind]
   exact (pure_bind _ _).trans (bind_congr fun steps => executeRounds_honest Fh replyH () fuel steps)
 
-/-- The ideal execution with no corrupt operator and the honest simulator. -/
-theorem idealExecution_honest (F : Functionality C I O L R) (reply : L → R) (x : C.Party → I) :
-    idealExecution (fun oa => oa) noCoalition F (honestSimulator (S := WorldSpec C) reply) x [] =
-      (fun o => ((), o)) <$> free (simulateQ (replyImpl reply) (F.run noCoalition fun i => some (x i))) := by
-  unfold idealExecution
-  simp only [noCoalition_val, Finset.notMem_empty, ite_false]
-  erw [pure_bind]
-  erw [simulateQ_run_of_reply reply _ _ ?_ ?_]
-  · simp only [map_eq_bind_pure_comp, bind_assoc, Function.comp, pure_bind]
-    exact bind_congr fun o => pure_bind _ _
-  · intro t
-    exact (map_eq_bind_pure_comp (m := OracleComp (WorldSpec C)) _ _).symm
-  · intro l
-    rfl
-
-/-- The honest outputs of a computation on the free copy, from the empty cache. -/
-theorem snd_map_runWorld_free {σ' β : Type} (g : β → σ' × (C.Party → Option O)) (prims : Primitives)
-    (oa : OracleComp (LocalSpec C) β) :
-    (fun r => r.1.2) <$> runWorld prims (g <$> free oa) =
-      (fun b => (g b).2) <$> (simulateQ (localAnswer prims) oa).run' ∅ := by
-  calc (fun r => r.1.2) <$> runWorld prims (g <$> free oa)
-      = Prod.snd <$> ((fun r => r.1) <$> runWorld prims (g <$> free oa)) := by rw [Functor.map_map]
-    _ = _ := by
-      rw [fst_map_runWorld, simulateQ_map, simulateQ_free]
-      simp [StateT.run'_eq, Functor.map_map]
-
-/-- The two sides of `Completes` as runs in the local oracles from the empty cache. -/
-theorem completes_iff {Ih Oh Lh Rh : Type} (prims : Primitives)
-    (program : C.Party → I → PartyM C E (CallSpec Ih Oh) O) (fuel : ℕ) (Fh : Functionality C Ih Oh Lh Rh)
-    (replyH : Lh → Rh) (F : Functionality C I O L R) (reply : L → R)
-    (valid : C.Coalition → (C.Party → I) → Prop) (ε : ℝ) :
-    Completes prims program fuel Fh replyH F reply valid ε ↔
-      ∀ x : C.Party → I, valid noCoalition x →
-        letI : MeasurableSpace (C.Party → Option O) := ⊤
-        measureTVDist ((simulateQ (localAnswer prims)
-            (honestStart (fun i => program i (x i)) >>= honestRounds Fh replyH fuel)).run' ∅)
-          ((simulateQ (localAnswer prims)
-            (simulateQ (replyImpl reply) (F.run noCoalition fun i => some (x i)))).run' ∅) ≤ ε := by
-  unfold Completes
-  refine forall_congr' fun x => imp_congr_right fun _ => ?_
-  rw [realExecution_honest, idealExecution_honest, snd_map_runWorld_free]
-  erw [snd_map_runWorld_free]
-  simp
-
 /-- With no call, an honest step is one round, and each waiting operator reads what the others
 deliver. -/
 theorem honestStep_of_no_call (F : Functionality C I O L R) (reply : L → R)
@@ -1399,12 +1348,6 @@ theorem CostLe.pure {α : Type} (a : α) : CostLe prims (C := C) (pure a) 0 := f
 theorem CostLe.of_counted {α : Type} (oa : OracleComp (LocalSpec C) α) (n : ℕ) (h : IsQueryBoundP oa Counted n) :
     CostLe prims (counted (liftComp oa (SimulatorSpec C))) n := cost_counted prims oa n h
 
-theorem CostLe.free_sample {α : Type} (p : ProbComp α) : CostLe prims (free (C := C) (liftComp p (LocalSpec C))) 0 :=
-  fun s r hr => by
-    rw [world_free_liftComp] at hr
-    simp only [support_map, Set.mem_image] at hr
-    obtain ⟨a, -, rfl⟩ := hr; simp
-
 theorem hasHashQueryBound_of_costLe {α : Type} {oa : OracleComp (WorldSpec C) α} {n : ℕ} (h : CostLe prims oa n) :
     HasHashQueryBound (runWorld prims oa) n := fun r hr => by
   unfold runWorld at hr
@@ -1588,14 +1531,6 @@ theorem evalDist_uniform_bind_const {α β : Type} [SampleableType α] (mx : Pro
     ($ᵗ α >>= fun _ => mx : ProbComp β) =ᵈ mx :=
   OracleComp.EvalDistEq.bind_const _ _
 
-theorem firstInput_some {α : Type} [Inhabited α] (x : C.Party → α) :
-    firstInput (fun i => some (x i)) = default ∨ ∃ p, firstInput (fun i => some (x i)) = x p := by
-  unfold firstInput
-  generalize C.parties = l
-  cases l with
-  | nil => exact Or.inl rfl
-  | cons a l => exact Or.inr ⟨a, by simp⟩
-
 /-- A bind meets `q` only after a prefix that meets `p`, and then with probability at most `ε`. -/
 theorem probEvent_bind_le_mul {α β : Type} {mx : ProbComp α} {my : α → ProbComp β} {p : α → Prop}
     {q : β → Prop} [DecidablePred p] {ε : ℝ≥0∞} (h : ∀ x ∈ support mx, Pr{let z ← my x}[q z] ≤ if p x then ε else 0) :
@@ -1607,26 +1542,6 @@ theorem probEvent_bind_le_mul {α β : Type} {mx : ProbComp α} {my : α → Pro
   · refine (mul_le_mul' le_rfl (h x hx)).trans ?_
     split_ifs <;> simp
   · simp [prEvent_eq_zero_of_not_mem_support _ hx]
-
-theorem simulateQ_replyImpl_liftComp_prob {L R α : Type} (reply : L → R) (oa : ProbComp α) :
-    simulateQ (replyImpl (C := C) reply) (liftComp oa (LocalSpec C + (L →ₒ R))) = liftComp oa (LocalSpec C) := by
-  induction oa using OracleComp.inductionOn with
-  | pure a => simp
-  | query_bind t k ih =>
-    rw [liftComp_bind, simulateQ_bind, liftComp_bind]
-    simp only [ih]
-    congr 1
-
-theorem simulateQ_replyImpl_leak (reply : L → R) (l : L) :
-    simulateQ (replyImpl (C := C) reply) (leak l) = pure (reply l) := by
-  unfold leak
-  rw [simulateQ_query]
-  rfl
-
-theorem simulateQ_replyImpl_sample (reply : L → R) (β : Type) [SampleableType β] :
-    simulateQ (replyImpl (C := C) reply) (sample β) = liftComp ($ᵗ β) (LocalSpec C) := by
-  unfold sample
-  exact simulateQ_replyImpl_liftComp_prob reply _
 
 theorem exists_holder (T : C.Term) : ∃ i, i ∈ C.holders T := by
   have hcard : (C.holders T).card = C.t := by
@@ -1655,10 +1570,6 @@ theorem pairOf_comm (i j : C.Party) (h : i ≠ j) : C.pairOf i j h = C.pairOf j 
 /-- The keys of the chain rows of bottom tree `b`, in job order. -/
 abbrev bottomKeys (b : Fin (2 ^ layerHeight)) : List (KeyIndex × ChainIndex) :=
   (List.finRange (2 ^ layerHeight)).flatMap fun k => (List.finRange chainCount).map fun l => (bottomKey b k, l)
-
-theorem run'_lift_bind {α β : Type} (c : PartyM C E G α) (f : α → RunM C E G β) (st : RunState C) :
-    (StateT.lift c >>= f).run' st = c >>= fun r => (f r).run' st := by
-  simp [StateT.run'_eq, StateT.run_bind, StateT.run_lift]
 
 end Shared
 

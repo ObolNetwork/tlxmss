@@ -13,24 +13,26 @@
 
 use std::array::from_fn;
 
-pub use lean_xmss::internals::{
+pub use ::lean_xmss::internals::{
     CHAIN_LEN, Digest, LAYER_HEIGHT, TWEAK_CHAIN, V, address, chain, layer_hi, layer_index, tweak,
 };
-use lean_xmss::internals::{RANDOMIZER_LEN, TWEAK_MSG, codeword, hasher, message_digest, sig_bottom};
-use lean_xmss::{LeafIndex, LeanXmssPublicKey, LeanXmssSignature, SIG_SIZE};
+use ::lean_xmss::internals::{RANDOMIZER_LEN, TWEAK_MSG, codeword, hasher, message_digest, sig_bottom};
+use ::lean_xmss::{LeafIndex, LeanXmssPublicKey, LeanXmssSignature, SIG_SIZE};
 use tracing::instrument;
 
-pub(crate) use crate::lean_xmss::{TWEAK_PRF, TWEAK_RANDOMIZER, wots_leaf_hash};
-use crate::lean_xmss::{least_trial, node, th_digests};
-use crate::mpc::{Tag, tagged_hash};
+pub(crate) use self::lean_xmss::{TWEAK_PRF, TWEAK_RANDOMIZER, wots_leaf_hash};
+use self::lean_xmss::{least_trial, node, th_digests};
+
+mod lean_xmss;
 
 pub const KEYS: usize = 1 << LAYER_HEIGHT;
 /// One layer signature, the half of a leanXMSS signature after the leaf index.
 pub const LAYER_SIG_SIZE: usize = (SIG_SIZE - size_of::<LeafIndex>()) / 2;
-
-pub fn truncated_hash(tag: &Tag, parts: &[&[u8]]) -> Digest {
-    tagged_hash(tag, parts)[..16].try_into().unwrap()
-}
+/// The tweak kind of a surrogate node. It is `TWEAK_SURROGATE` of the pruned keys of leanSPHINCS in [`hash.rs`], and
+/// no leanXMSS hash uses it.
+///
+/// [`hash.rs`]: https://github.com/leanEthereum/leanVM/blob/1acdff19dffcaaf1642e88a9e9b522b415425168/crates/signatures/src/lean_sphincs/hash.rs
+pub const TWEAK_SURROGATE: u8 = 13;
 
 pub fn xor(a: Digest, b: Digest) -> Digest {
     from_fn(|i| a[i] ^ b[i])
@@ -63,7 +65,7 @@ pub fn layer_root(pp: &Digest, layer: Layer, e: u32, message: &[u8], signature: 
     let mut bytes = [0; SIG_SIZE];
     bytes[size_of::<LeafIndex>()..][..LAYER_SIG_SIZE].copy_from_slice(signature);
     let signature = LeanXmssSignature::from_bytes(&bytes);
-    lean_xmss::internals::layer_root(pp, layer as usize, e, message, sig_bottom(&signature), |_| {})
+    ::lean_xmss::internals::layer_root(pp, layer as usize, e, message, sig_bottom(&signature), |_| {})
         .map(|(_, root)| root)
 }
 
@@ -78,14 +80,8 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
         LeanXmssPublicKey::from_bytes(public_key),
         LeanXmssSignature::from_bytes(signature),
     );
-    lean_xmss::verify(&public_key, message, &signature)
+    ::lean_xmss::verify(&public_key, message, &signature)
 }
-
-/// The tweak kind of a surrogate node. It is `TWEAK_SURROGATE` of the pruned keys of leanSPHINCS in [`hash.rs`], and
-/// no leanXMSS hash uses it.
-///
-/// [`hash.rs`]: https://github.com/leanEthereum/leanVM/blob/1acdff19dffcaaf1642e88a9e9b522b415425168/crates/signatures/src/lean_sphincs/hash.rs
-pub const TWEAK_SURROGATE: u8 = 13;
 
 /// The surrogate of node `j` at `level`, which takes the place of a subtree with no keys.
 ///
@@ -169,8 +165,8 @@ fn no_codeword() -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use ::lean_xmss::internals::{TWEAK_LEAF, TWEAK_NODE};
     use keccak256::path_fold;
-    use lean_xmss::internals::{TWEAK_LEAF, TWEAK_NODE};
 
     use crate::wots::*;
 
@@ -179,7 +175,7 @@ pub mod tests {
         path_fold(leaf, e as usize, path.as_chunks().0, |_| {}, node)
     }
 
-    /// The tag blocks of `mpc::tag` rely on this layout of leanVM.
+    /// The tag blocks of `prawns::tag` rely on this layout of leanVM.
     #[test]
     fn the_last_8_bytes_of_an_address_are_zero_for_each_tweak_kind() {
         let kinds = [

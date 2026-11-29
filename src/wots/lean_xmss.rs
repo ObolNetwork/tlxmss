@@ -1,14 +1,10 @@
-//! This module holds verbatim copies of the leanXMSS items of leanVM that the code needs and that are not public at the
-//! pinned revision. Each item keeps its upstream name. A comment names its source file, which is [`hash.rs`],
-//! [`lib.rs`], [`tree.rs`] or [`wots.rs`].
+//! This module holds verbatim copies of the leanXMSS items of leanVM [`lean_xmss`] that the code needs and that are not
+//! public at the pinned revision. Each item keeps its upstream name, and a comment names its source file.
 //!
 //! These copies are a deviation from the rule to never duplicate leanVM code. They hold only the items that no public
 //! leanVM item replaces.
 //!
-//! [`hash.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/hash.rs
-//! [`lib.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/lib.rs
-//! [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/tree.rs
-//! [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/wots.rs
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss
 
 use keccak256::RATE;
 use lean_xmss::internals::*;
@@ -18,15 +14,19 @@ use tracing::instrument;
 pub(crate) const TWEAK_PRF: u8 = 0;
 pub(crate) const TWEAK_RANDOMIZER: u8 = 7;
 
+// Copied from `lib.rs`.
+/// Randomizers tried per layer signature.
+pub(crate) const MAX_RANDOMIZER_TRIALS: u64 = 1 << 32;
+
+// Copied from `wots.rs`.
+/// Trials hashed at once.
+const GRIND_BATCH: usize = 64;
+
 // Copied from `hash.rs`.
 /// `Th` over a concatenation of digests: a Merkle node or a leaf.
 pub(crate) fn th_digests(pp: &PublicParam, tw: &Tweak, values: &[Digest]) -> Digest {
     th(pp, tw, values.as_flattened())
 }
-
-// Copied from `lib.rs`.
-/// Randomizers tried per layer signature.
-pub(crate) const MAX_RANDOMIZER_TRIALS: u64 = 1 << 32;
 
 // Copied from `wots.rs`.
 /// The Merkle leaf of a one-time key: `Th` over its `v` chain ends.
@@ -44,10 +44,6 @@ fn is_codeword(d: u128) -> bool {
     const LOW: u128 = u128::MAX / 3;
     d >> (W * V) == 0 && (d & LOW).count_ones() + 2 * (d & !LOW).count_ones() == TARGET_SUM as u32
 }
-
-// Copied from `wots.rs`.
-/// Trials hashed at once.
-const GRIND_BATCH: usize = 64;
 
 // Copied from `wots.rs`.
 /// The least `c` below `MAX_RANDOMIZER_TRIALS` whose randomizer `base + c`, as the last

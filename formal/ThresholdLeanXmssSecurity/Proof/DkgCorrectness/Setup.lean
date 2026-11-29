@@ -3,8 +3,7 @@ import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.Walk
 /-!
 # The agreement of the setups
 
-`SetupAgree.setupPhaseAgree` states that the honest operators of one PRSS setup on the network agree on
-the PRSS keys, or two echo hashes collide. `SetupParameter.seedParameterAgree_any` states that two
+`SetupParameter.seedParameterAgree_any` states that two
 honest operators that end the seed generation with an output hold the same parameter, for each
 implementation of the world oracles. The argument reads only the steps of the honest operators and the
 echo check, so each answer of a local query is possible. `SetupParameter.seedParameterAgree` is the case
@@ -29,27 +28,6 @@ attribute [local instance] Classical.propDecidable
 variable {C : Committee} {E : Type}
 
 /-! ## The two statements -/
-
-section Statements
-
-variable (prims : Primitives) (D : C.Coalition)
-
-/-- One PRSS setup of the honest operators in `live` on the network, answered by `streamWorld`
-from each state of the adversary and each world. An honest operator outside `live` aborts at once.
-Two honest operators with an output hold the same pair key and the same key of each term that both
-hold, or two echo hashes of the end cache collide. -/
-def SetupPhaseAgree : Prop :=
-  ∀ (net : Adversary C E Unit PEmpty PEmpty) (st : net.State) (live : C.Party → Prop) (w : StreamState C),
-    ∀ y ∈ support ((simulateQ (streamWorld prims D) (executePhase worldRoles D net noFunctionality setupRounds st
-        (fun i => if live i then (prssSetup i : PartyM C E RealSpec (PrssKeys C)) else failure))).run w),
-    ∀ i j Pi Pj, i ∉ D.1 → j ∉ D.1 → i ≠ j → y.1.2 i = some Pi → y.1.2 j = some Pj →
-      Pi.pair j = Pj.pair i ∧
-        ((∀ T, i ∈ C.holders T → j ∈ C.holders T → Pi.term T = Pj.term T) ∨ DomainCollision EchoDomain y.2.1)
-
-variable [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] (K : Constants C E) (circuits : Circuits)
-  (settings : Settings) (budget : StartBudget)
-
-end Statements
 
 /-! ## Local work in `streamWorld` read from the cache -/
 
@@ -195,104 +173,6 @@ attribute [local instance] Set.monad
 def prssOf (keys : HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput)) : PrssKeys C :=
   ⟨keys.2.1, keys.2.2⟩
 
-/-- The step of a setup after the reveal round, with the derived keys and the echo hashes. -/
-def echoStep (i : C.Party) (keys : HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput))
-    (shared : List HashOutput) : Step C E RealSpec (PrssKeys C) :=
-  .wait (echoOutbox .prss i keys shared) (exchangeResume fun received =>
-    require (echoCheck .prss i keys shared received) >>= fun _ => pure (prssOf keys))
-
-/-- The step of a setup after the commit round. -/
-def revealStep (i : C.Party) (own : Parts C) (committed : Mail C E) : Step C E RealSpec (PrssKeys C) :=
-  .wait (revealOutbox .prss i own) (exchangeResume fun revealed =>
-    setupRest .prss i own committed revealed >>= fun keys => pure (prssOf keys))
-
-/-- The first step of a setup. -/
-def commitStep (i : C.Party) (own : Parts C) (commitments : List HashOutput) : Step C E RealSpec (PrssKeys C) :=
-  .wait (commitOutbox i commitments) (exchangeResume fun committed =>
-    exchange (revealOutbox .prss i own) >>= fun revealed =>
-      setupRest .prss i own committed revealed >>= fun keys => pure (prssOf keys))
-
-theorem advance_prssSetup (i : C.Party) :
-    advance (prssSetup i : PartyM C E RealSpec (PrssKeys C)).run =
-      liftComp sampleParts (LocalSpec C) >>= fun own =>
-        liftComp (commitQueries .prss i own) (LocalSpec C) >>= fun commitments =>
-          pure (commitStep i own commitments) := by
-  have h : (prssSetup i : PartyM C E RealSpec (PrssKeys C)) = localStep (liftComp sampleParts _) >>= fun own =>
-      commitRevealEcho .prss i own >>= fun keys => pure (prssOf keys) := rfl
-  rw [h, advance_localStep_bind]
-  refine bind_congr fun own => ?_
-  rw [advance_setup_start]
-  rfl
-
-theorem start_step (s : HashCache C) (i : C.Party) (step : Step C E RealSpec (PrssKeys C))
-    (h : step ∈ simulateQ (cacheAnswer s) (advance (prssSetup i : PartyM C E RealSpec (PrssKeys C)).run)) :
-    ∃ own commitments, step = commitStep i own commitments := by
-  rw [advance_prssSetup] at h
-  simp only [simulateQ_bind, simulateQ_pure] at h
-  obtain ⟨own, -, h⟩ := mem_setBind.1 h
-  obtain ⟨commitments, -, h⟩ := mem_setBind.1 h
-  rw [Set.pure_def, Set.mem_singleton_iff] at h
-  exact ⟨own, commitments, h⟩
-
-theorem commit_next (s : HashCache C) (inbox : Mail C E) (i : C.Party) (own : Parts C)
-    (commitments : List HashOutput) (next : Step C E RealSpec (PrssKeys C))
-    (h : StepNext s inbox (commitStep i own commitments) next) :
-    next = .done none ∨ next = revealStep i own inbox := by
-  change next ∈ simulateQ (cacheAnswer s) (advance (exchangeResume _ inbox)) at h
-  unfold exchangeResume at h
-  split_ifs at h
-  · left
-    simpa only [advance_pure, simulateQ_pure, Set.pure_def, Set.mem_singleton_iff] using h
-  · right
-    rw [advance_exchange_bind, simulateQ_pure, Set.pure_def, Set.mem_singleton_iff] at h
-    exact h
-
-theorem reveal_next (s : HashCache C) (inbox : Mail C E) (i : C.Party) (own : Parts C)
-    (committed : Mail C E) (next : Step C E RealSpec (PrssKeys C))
-    (h : StepNext s inbox (revealStep i own committed) next) :
-    next = .done none ∨ ∃ keys shared,
-      keys ∈ simulateQ (cacheAnswer s) (liftComp (deriveKeys .prss i (setupView .prss i own inbox)) (LocalSpec C)) ∧
-      shared ∈ simulateQ (cacheAnswer s) (liftComp (sharedQueries .prss i keys) (LocalSpec C)) ∧
-      next = echoStep i keys shared := by
-  change next ∈ simulateQ (cacheAnswer s) (advance (exchangeResume _ inbox)) at h
-  unfold exchangeResume at h
-  split_ifs at h
-  · left
-    simpa only [advance_pure, simulateQ_pure, Set.pure_def, Set.mem_singleton_iff] using h
-  · rw [advance_setupRest] at h
-    simp only [simulateQ_bind] at h
-    obtain ⟨opens, -, h⟩ := mem_setBind.1 h
-    split_ifs at h
-    · right
-      simp only [simulateQ_bind, simulateQ_pure] at h
-      obtain ⟨keys, hkeys, h⟩ := mem_setBind.1 h
-      obtain ⟨shared, hshared, h⟩ := mem_setBind.1 h
-      rw [Set.pure_def, Set.mem_singleton_iff] at h
-      exact ⟨keys, shared, hkeys, hshared, h⟩
-    · left
-      simpa [Set.pure_def] using h
-
-theorem echo_next (s : HashCache C) (inbox : Mail C E) (i : C.Party)
-    (keys : HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput)) (shared : List HashOutput)
-    (next : Step C E RealSpec (PrssKeys C)) (h : StepNext s inbox (echoStep i keys shared) next)
-    (P : PrssKeys C) (hout : next.output = some P) :
-    echoCheck .prss i keys shared inbox ∧ P = prssOf keys := by
-  change next ∈ simulateQ (cacheAnswer s) (advance (exchangeResume _ inbox)) at h
-  unfold exchangeResume at h
-  split_ifs at h with ha
-  · simp only [advance_pure, simulateQ_pure, Set.pure_def, Set.mem_singleton_iff] at h
-    subst h
-    cases hout
-  · rw [advance_require_bind] at h
-    split_ifs at h with hc
-    · simp only [advance_run_pure, simulateQ_pure, Set.pure_def, Set.mem_singleton_iff] at h
-      subst h
-      simp only [Step.output, Option.some.injEq] at hout
-      exact ⟨hc, hout.symm⟩
-    · simp only [simulateQ_pure, Set.pure_def, Set.mem_singleton_iff] at h
-      subst h
-      cases hout
-
 theorem mapM_getD {β γ : Type} {s : HashCache C} (f : γ → OracleComp (RoSpec C) β) (l : List γ) (r : List β)
     (hr : r ∈ simulateQ (cacheAnswer s) (liftComp (l.mapM f) (LocalSpec C))) (n : ℕ) (hn : n < l.length) (d : β) :
     r.getD n d ∈ simulateQ (cacheAnswer s) (liftComp (f l[n]) (LocalSpec C)) := by
@@ -306,15 +186,6 @@ theorem parties_getElem (j : C.Party) : C.parties[j.val]'(by simp [Committee.par
 
 theorem parties_length : C.parties.length = C.n := by
   simp [Committee.parties]
-
-/-- The echo hash of `i` to `j` is the cached hash of the shared keys. -/
-theorem shared_cached {s : HashCache C} (i : C.Party) (keys : HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput))
-    (shared : List HashOutput)
-    (h : shared ∈ simulateQ (cacheAnswer s) (liftComp (sharedQueries .prss i keys) (LocalSpec C))) (j : C.Party) :
-    s (.sharedKeys .prss ((sharedTerms i j).map keys.2.1)) = some (shared.getD j.val 0) := by
-  have hj := mapM_getD _ C.parties shared h j.val (by rw [parties_length]; exact j.2) 0
-  rw [parties_getElem] at hj
-  exact (mem_hashQuery hj).resolve_left fun ⟨_, hq, _⟩ => by cases hq
 
 /-- The pair key of `i` with `j` is the cached derived key of the two parts of the pair in the view
 of `i`. -/
@@ -345,218 +216,9 @@ theorem setupView_pair (i j : C.Party) (hij : i ≠ j) (own own' : Parts C) (inb
   rw [List.getD_eq_getElem _ _ (by simp), List.getElem_append_right (by simp)]
   simp
 
-/-- Both ends of a pair derive the pair key from the same two parts, so the pair keys agree. The echo
-of `j` to `i` matches the echo of `i`, so the two cached echo hashes are equal. Then the shared term
-keys agree, or the echo domain of the cache collides. -/
-theorem agree_of_traces {s : HashCache C} (i j : C.Party) (hij : i ≠ j) (own own' : Parts C)
-    (inbox inbox' echoInbox : Mail C E) (keys keys' : HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput))
-    (shared shared' : List HashOutput)
-    (hkeys : keys ∈ simulateQ (cacheAnswer s) (liftComp (deriveKeys .prss i (setupView .prss i own inbox)) (LocalSpec C)))
-    (hkeys' : keys' ∈ simulateQ (cacheAnswer s) (liftComp (deriveKeys .prss j (setupView .prss j own' inbox')) (LocalSpec C)))
-    (hshared : shared ∈ simulateQ (cacheAnswer s) (liftComp (sharedQueries .prss i keys) (LocalSpec C)))
-    (hshared' : shared' ∈ simulateQ (cacheAnswer s) (liftComp (sharedQueries .prss j keys') (LocalSpec C)))
-    (hrev : inbox j = revealOutbox .prss j own' i) (hrev' : inbox' i = revealOutbox .prss i own j)
-    (hecho : echoInbox j = echoOutbox .prss j keys' shared' i) (hcheck : echoCheck .prss i keys shared echoInbox) :
-    (prssOf keys).pair j = (prssOf keys').pair i ∧
-      ((∀ T, i ∈ C.holders T → j ∈ C.holders T → (prssOf keys).term T = (prssOf keys').term T) ∨
-        DomainCollision EchoDomain s) := by
-  have hji : j ≠ i := Ne.symm hij
-  constructor
-  · have h₁ := pair_cached i _ keys hkeys j hji
-    have h₂ := pair_cached j _ keys' hkeys' i hij
-    have hA : (setupView .prss i own inbox i).pair j = (setupView .prss j own' inbox' i).pair j := by
-      rw [setupView_pair j i hji own' own inbox' hrev' j]
-      simp [setupView]
-    have hB : (setupView .prss i own inbox j).pair i = (setupView .prss j own' inbox' j).pair i := by
-      rw [setupView_pair i j hij own own' inbox hrev i]
-      simp [setupView]
-    rw [← pairOf_comm i j hij] at h₂
-    have hends : (C.pairOf i j hij).1.1 = i ∧ (C.pairOf i j hij).1.2 = j ∨
-        (C.pairOf i j hij).1.1 = j ∧ (C.pairOf i j hij).1.2 = i := by
-      unfold Committee.pairOf
-      split_ifs <;> simp
-    rcases hends with ⟨h1, h2⟩ | ⟨h1, h2⟩
-    · rw [h1, h2] at h₁ h₂
-      rw [hA, hB, h₂] at h₁
-      exact (Option.some.inj h₁).symm
-    · rw [h1, h2] at h₁ h₂
-      rw [hA, hB, h₂] at h₁
-      exact (Option.some.inj h₁).symm
-  · have hs₁ := shared_cached i keys shared hshared j
-    have hs₂ := shared_cached j keys' shared' hshared' i
-    have hcj := hcheck j hji
-    rw [hecho] at hcj
-    simp only [echoOutbox, hij, ↓reduceIte, Msg.hashesOf, echoOf, reduceCtorEq, List.nil_append,
-      List.cons.injEq, and_true] at hcj
-    rw [hcj] at hs₂
-    by_cases hq : Query.sharedKeys (C := C) .prss ((sharedTerms i j).map keys.2.1) =
-        Query.sharedKeys .prss ((sharedTerms j i).map keys'.2.1)
-    · left
-      have hlists := (Query.sharedKeys.inj hq).2
-      rw [sharedTerms_comm j i] at hlists
-      intro T hi hj
-      apply List.map_eq_map_iff.mp hlists T
-      simp [sharedTerms, Committee.terms, hi, hj]
-    · right
-      refine ⟨_, _, shared.getD j.val 0, shared.getD j.val 0, hq, ?_, ?_, HEq.rfl⟩
-      · simp only [splitRegionCache, QueryCache.ofFn_apply, EchoDomain, ↓reduceIte]
-        exact hs₁
-      · simp only [splitRegionCache, QueryCache.ofFn_apply, EchoDomain, ↓reduceIte]
-        exact hs₂
-
-/-- The steps of one operator through the three rounds of a setup that ends with an output. -/
-theorem party_trace (s : HashCache C) (k : C.Party) (step0 step1 step2 step3 : Step C E RealSpec (PrssKeys C))
-    (inbox1 inbox2 inbox3 : Mail C E)
-    (h0 : step0 = .done none ∨ ∃ own commitments, step0 = commitStep k own commitments)
-    (h1 : StepNext s inbox1 step0 step1) (h2 : StepNext s inbox2 step1 step2) (h3 : StepNext s inbox3 step2 step3)
-    (P : PrssKeys C) (hout : step3.output = some P) :
-    ∃ own keys shared, step1 = revealStep k own inbox1 ∧ step2 = echoStep k keys shared ∧
-      keys ∈ simulateQ (cacheAnswer s) (liftComp (deriveKeys .prss k (setupView .prss k own inbox2)) (LocalSpec C)) ∧
-      shared ∈ simulateQ (cacheAnswer s) (liftComp (sharedQueries .prss k keys) (LocalSpec C)) ∧
-      echoCheck .prss k keys shared inbox3 ∧ P = prssOf keys := by
-  have hdead : ∀ (a b : Step C E RealSpec (PrssKeys C)) (m : Mail C E), a = .done none → StepNext s m a b →
-      b = .done none := by
-    intro a b m ha hb
-    subst ha
-    exact hb
-  rcases h0 with h0 | ⟨own, commitments, rfl⟩
-  · have := hdead _ _ _ (hdead _ _ _ (hdead _ _ _ h0 h1) h2) h3
-    subst this
-    cases hout
-  rcases commit_next s inbox1 k own commitments step1 h1 with h1' | rfl
-  · have := hdead _ _ _ (hdead _ _ _ h1' h2) h3
-    subst this
-    cases hout
-  rcases reveal_next s inbox2 k own inbox1 step2 h2 with h2' | ⟨keys, shared, hkeys, hshared, rfl⟩
-  · have := hdead _ _ _ h2' h3
-    subst this
-    cases hout
-  obtain ⟨hcheck, rfl⟩ := echo_next s inbox3 k keys shared step3 h3 P hout
-  exact ⟨own, keys, shared, rfl, rfl, hkeys, hshared, hcheck, rfl⟩
-
-theorem output_none_one (s : HashCache C) (k : C.Party) (step0 step1 : Step C E RealSpec (PrssKeys C))
-    (inbox1 : Mail C E) (h0 : step0 = .done none ∨ ∃ own commitments, step0 = commitStep k own commitments)
-    (h1 : StepNext s inbox1 step0 step1) : step1.output = none := by
-  rcases h0 with rfl | ⟨own, commitments, rfl⟩
-  · rw [show step1 = .done none from h1]
-    rfl
-  · rcases commit_next s inbox1 k own commitments step1 h1 with rfl | rfl <;> rfl
-
-theorem output_none_two (s : HashCache C) (k : C.Party) (step0 step1 step2 : Step C E RealSpec (PrssKeys C))
-    (inbox1 inbox2 : Mail C E) (h0 : step0 = .done none ∨ ∃ own commitments, step0 = commitStep k own commitments)
-    (h1 : StepNext s inbox1 step0 step1) (h2 : StepNext s inbox2 step1 step2) : step2.output = none := by
-  rcases h0 with rfl | ⟨own, commitments, rfl⟩
-  · have e1 : step1 = .done none := h1
-    subst e1
-    rw [show step2 = .done none from h2]
-    rfl
-  · rcases commit_next s inbox1 k own commitments step1 h1 with rfl | rfl
-    · rw [show step2 = .done none from h2]
-      rfl
-    · rcases reveal_next s inbox2 k own inbox1 step2 h2 with rfl | ⟨keys, shared, -, -, rfl⟩ <;> rfl
-
 end Steps
 
 /-! ## The setup on the network -/
-
-section Network
-
-attribute [local instance] Set.monad
-
-variable (prims : Primitives) (D : C.Coalition)
-
-theorem executeRounds_succ_support {α : Type} (A : Adversary C E Unit PEmpty PEmpty) (n : ℕ) (st : A.State)
-    (steps : C.Party → Step C E RealSpec α) (w : StreamState C) (y : (A.State × (C.Party → Option α)) × StreamState C)
-    (hy : y ∈ support ((simulateQ (streamWorld prims D)
-      (executeRounds worldRoles D A noFunctionality (n + 1) st steps)).run w)) :
-    y.1.2 = (fun k => (steps k).output) ∨
-      ∃ q ∈ support ((simulateQ (streamWorld prims D) (stepRound worldRoles D A noFunctionality st steps)).run w),
-        y ∈ support ((simulateQ (streamWorld prims D)
-          (executeRounds worldRoles D A noFunctionality n q.1.1 q.1.2.1)).run q.2) := by
-  rw [executeRounds] at hy
-  split_ifs at hy
-  · simp only [simulateQ_pure, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hy
-    subst hy
-    exact Or.inl rfl
-  · simp only [simulateQ_bind, StateT.run_bind, mem_support_bind_iff] at hy
-    obtain ⟨q, hq, hy⟩ := hy
-    exact Or.inr ⟨q, hq, hy⟩
-
-theorem executeRounds_zero_support {α : Type} (A : Adversary C E Unit PEmpty PEmpty) (st : A.State)
-    (steps : C.Party → Step C E RealSpec α) (w : StreamState C) (y : (A.State × (C.Party → Option α)) × StreamState C)
-    (hy : y ∈ support ((simulateQ (streamWorld prims D)
-      (executeRounds worldRoles D A noFunctionality 0 st steps)).run w)) :
-    y.1.2 = (fun k => (steps k).output) ∧ y.2 = w := by
-  simp only [executeRounds, simulateQ_pure, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hy
-  subst hy
-  exact ⟨rfl, rfl⟩
-
-/-- The first steps of a setup phase. An honest operator waits at the commit round of its setup, or
-it aborted. -/
-theorem startSteps_setup (live : C.Party → Prop) (w : StreamState C)
-    (a : (C.Party → Step C E RealSpec (PrssKeys C)) × StreamState C)
-    (ha : a ∈ support ((simulateQ (streamWorld prims D) (startSteps worldRoles D
-      (fun i => if live i then (prssSetup i : PartyM C E RealSpec (PrssKeys C)) else failure))).run w)) :
-    w.1 ≤ a.2.1 ∧ ∀ k, k ∉ D.1 → a.1 k = .done none ∨ ∃ own commitments, a.1 k = commitStep k own commitments := by
-  unfold startSteps at ha
-  refine ⟨streamWorld_run_mono prims D _ w a ha, ?_⟩
-  refine sequenceFin_streamWorld prims D (fun k v _ => k ∉ D.1 → v = (Step.done none : Step C E RealSpec (PrssKeys C)) ∨
-      ∃ own commitments, v = commitStep k own commitments) _ (fun _ _ _ _ h _ => h) (fun k w' u hu hk => ?_) w a ha
-  simp only [hk, ↓reduceIte, worldRoles] at hu
-  by_cases hl : live k
-  · simp only [hl, ↓reduceIte] at hu
-    exact Or.inr (start_step u.2.1 k u.1 ((free_cache prims D _ w' u hu).2 u.2.1 le_rfl))
-  · simp only [hl, ↓reduceIte, advance_run_failure] at hu
-    simp only [free, simulateQ_pure, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hu
-    subst hu
-    exact Or.inl rfl
-
-/-- One PRSS setup on the network in `streamWorld` from each state of the adversary and each world.
-Two honest operators with an output agree on their pair key, and on each shared term key unless two
-cached echo hashes collide. -/
-theorem setupPhaseAgree : SetupPhaseAgree (E := E) prims D := by
-  intro net st live w y hy i j Pi Pj hi hj hij hPi hPj
-  unfold executePhase at hy
-  rw [simulateQ_bind, StateT.run_bind, mem_support_bind_iff] at hy
-  obtain ⟨a0, ha0, hy⟩ := hy
-  obtain ⟨-, h0⟩ := startSteps_setup prims D live w a0 ha0
-  rcases executeRounds_succ_support prims D net 2 st a0.1 a0.2 y hy with hout | ⟨q1, hq1, hy⟩
-  · exfalso
-    rcases h0 i hi with h | ⟨own, commitments, h⟩ <;>
-      simp [hout, h, Step.output, commitStep] at hPi
-  obtain ⟨hle1, hn1⟩ := stepRound_cache prims D net st a0.1 a0.2 q1 hq1
-  rcases executeRounds_succ_support prims D net 1 q1.1.1 q1.1.2.1 q1.2 y hy with hout | ⟨q2, hq2, hy⟩
-  · exfalso
-    simp [hout, output_none_one q1.2.1 i _ _ _ (h0 i hi) (hn1 i hi q1.2.1 le_rfl)] at hPi
-  obtain ⟨hle2, hn2⟩ := stepRound_cache prims D net q1.1.1 q1.1.2.1 q1.2 q2 hq2
-  rcases executeRounds_succ_support prims D net 0 q2.1.1 q2.1.2.1 q2.2 y hy with hout | ⟨q3, hq3, hy⟩
-  · exfalso
-    simp [hout, output_none_two q2.2.1 i _ _ _ _ _ (h0 i hi) (hn1 i hi q2.2.1 hle2) (hn2 i hi q2.2.1 le_rfl)] at hPi
-  obtain ⟨hle3, hn3⟩ := stepRound_cache prims D net q2.1.1 q2.1.2.1 q2.2 q3 hq3
-  obtain ⟨hout, hw⟩ := executeRounds_zero_support prims D net q3.1.1 q3.1.2.1 q3.2 y hy
-  have hs3 : q3.2.1 ≤ y.2.1 := by rw [hw]
-  have hs2 : q2.2.1 ≤ y.2.1 := hle3.trans hs3
-  have hs1 : q1.2.1 ≤ y.2.1 := hle2.trans hs2
-  have htrace : ∀ k, k ∉ D.1 → ∀ P, y.1.2 k = some P →
-      ∃ own keys shared, q1.1.2.1 k = revealStep k own (roundInbox D q1.1.2.2 a0.1 k) ∧
-        q2.1.2.1 k = echoStep k keys shared ∧
-        keys ∈ simulateQ (cacheAnswer y.2.1) (liftComp (deriveKeys .prss k
-          (setupView .prss k own (roundInbox D q2.1.2.2 q1.1.2.1 k))) (LocalSpec C)) ∧
-        shared ∈ simulateQ (cacheAnswer y.2.1) (liftComp (sharedQueries .prss k keys) (LocalSpec C)) ∧
-        echoCheck .prss k keys shared (roundInbox D q3.1.2.2 q2.1.2.1 k) ∧ P = prssOf keys := by
-    intro k hk P hP
-    rw [hout] at hP
-    exact party_trace y.2.1 k _ _ _ _ _ _ _ (h0 k hk) (hn1 k hk y.2.1 hs1) (hn2 k hk y.2.1 hs2)
-      (hn3 k hk y.2.1 hs3) P hP
-  obtain ⟨own, keys, shared, hr, he, hkeys, hshared, hcheck, rfl⟩ := htrace i hi Pi hPi
-  obtain ⟨own', keys', shared', hr', he', hkeys', hshared', -, rfl⟩ := htrace j hj Pj hPj
-  refine agree_of_traces i j hij own own' _ _ _ keys keys' shared shared' hkeys hkeys' hshared hshared'
-    ?_ ?_ ?_ hcheck
-  · simp [roundInbox, hj, hr', revealStep]
-  · simp [roundInbox, hi, hr, revealStep]
-  · simp [roundInbox, hj, he', echoStep]
-
-end Network
 
 /-! ## The assembly -/
 
@@ -937,10 +599,6 @@ end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 end
 
 end
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.SetupAgree.setupPhaseAgree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.SetupAgree.setupPhaseAgree
 
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.SetupParameter.seedParameterAgree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

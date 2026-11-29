@@ -6,9 +6,7 @@ import ThresholdLeanXmssSecurity.Proof.Pilot.Final
 
 `blockOutputs_agree_of_cache` states that two honest operators with the same copies in the cache open
 the same outputs of a block. The section `PassedShares` gives the histories of the honest operators
-on a recorded run (`Histories`, `histories_recRun`). `streamWorld_free_jobInputs` states that the
-input shares of a job are the PRF cells of the seeds in the cache, and `jobInputs_eq_batchInputs`
-gives the same for the jobs of a batch.
+on a recorded run (`Histories`, `histories_recRun`).
 -/
 
 section
@@ -435,40 +433,9 @@ theorem histories_recRun (i : C.Party) (keys : Keys C) (jobs : List Job) :
     closed_batched (m := StateT (ℕ × ℕ) (RecM C E)) (fun x => Histories K x) (histories_pure K) (histories_bind K) _ _
       (fun js => fun ⟨L, k⟩ z hz => recBatch_history K circuits settings _ _ js L k z hz) jobs
 
-theorem histories_ceremonyOutput (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    Histories K
-      (ceremonyOutput (m := StateT (ℕ × ℕ) (RecM C E)) (fun oa => RecM.liftS (StateT.lift (oracleStep (tweakable oa))))
-        keys.parameter (recRun K circuits settings i keys) top tree) :=
-  closed_ceremonyOutput (m := StateT (ℕ × ℕ) (RecM C E)) (fun x => Histories K x) (histories_pure K) (histories_bind K) _
-    (fun _ => histories_liftS K _) _ (histories_recRun K circuits settings i keys) _ top tree
-
-theorem histories_of_silent {β γ : Type} (x : RecM C E β) (f : β → RecM C E γ)
-    (hf : ∀ b, ∀ w ∈ support (f b).run.run, w.2 = []) (z : Option γ × List (RecEvent C E))
-    (hz : z ∈ support (x >>= f).run.run) (hx : ∀ z₁ ∈ support x.run.run, ∀ b ∈ startsOf z₁.2, StartHistory K b) :
-    ∀ b ∈ startsOf z.2, StartHistory K b := by
-  obtain ⟨z₁, h₁, hlog⟩ := BatchCounters.record_of_bind_silent _ _ hf z hz
-  rw [hlog]
-  exact hx z₁ h₁
-
 end Walk
 
 /-! ## The history on the ghost run -/
-
-section Ghost
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E]
-
-attribute [local instance] inhabitedField
-
-variable (K : Constants C E) (circuits : Circuits) (settings : Settings) (prims : Primitives)
-  (budget : StartBudget)
-
-omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
-/-- The first ceremony of `firstBatches` is the first ceremony of `BatchCounters`. -/
-theorem firstJobs_eq (tree : Tree) : CheckTiming.firstJobs tree = BatchCounters.firstJobs tree := by
-  cases tree <;> rfl
-
-end Ghost
 
 /-! ## The agreement of the shares after `Rerand` -/
 
@@ -520,27 +487,9 @@ attribute [local instance] Classical.propDecidable
 
 variable {C : Committee} (prims : Primitives) (D : C.Coalition)
 
-/-- The PRF value `F(seed, x)` in the cell `.prf seed x` of a hash cache. -/
-def prfCell (cache : HashCache C) (seed : HashOutput) (x : Point) : Digest :=
-  truncateHash ((cache (.prf seed x)).getD 0)
-
-/-- The bits of the PRF values of `seed` at `points` in a hash cache. -/
-def prfBits (cache : HashCache C) (seed : HashOutput) (points : List Point) : List Bit :=
-  points.flatMap fun x => bitsOfDigest (prfCell cache seed x)
-
 /-- The cells `.prf seed x` of the points are in a hash cache. -/
 def PrfCached (cache : HashCache C) (seed : HashOutput) (points : List Point) : Prop :=
   ∀ x ∈ points, (cache (.prf seed x)).isSome
-
-theorem prfCell_of_le {c c' : HashCache C} (hle : c ≤ c') {seed : HashOutput} {x : Point}
-    (hx : (c (.prf seed x)).isSome) : prfCell c' seed x = prfCell c seed x := by
-  obtain ⟨u, hu⟩ := Option.isSome_iff_exists.1 hx
-  simp only [prfCell, hu, hle hu]
-
-theorem prfBits_of_le {c c' : HashCache C} (hle : c ≤ c') {seed : HashOutput} {points : List Point}
-    (h : PrfCached c seed points) : prfBits c' seed points = prfBits c seed points := by
-  unfold prfBits
-  exact List.flatMap_congr fun x hx => by rw [prfCell_of_le hle (h x hx)]
 
 theorem PrfCached.mono {c c' : HashCache C} (hle : c ≤ c') {seed : HashOutput} {points : List Point}
     (h : PrfCached c seed points) : PrfCached c' seed points := fun x hx => by
@@ -550,170 +499,6 @@ theorem PrfCached.mono {c c' : HashCache C} (hle : c ≤ c') {seed : HashOutput}
 theorem free_map {α β : Type} (f : α → β) (oa : OracleComp (LocalSpec C) α) :
     free (f <$> oa) = f <$> free oa :=
   simulateQ_map _ _ _
-
-/-- A free call of `H` on an input that the MPC does not evaluate leaves its answer in the hash cache. -/
-theorem streamWorld_free_hash {q : Query C} (hq : ¬ IsFixed q) (s : HashCache C × HiddenCache C) :
-    ∀ z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (hashQuery q) (LocalSpec C)))).run s),
-      s ≤ z.2 ∧ z.2.1 q = some z.1 := by
-  intro z hz
-  refine ⟨streamWorld_le prims D _ s z hz, ?_⟩
-  obtain ⟨h, hc⟩ := s
-  rw [show free (liftComp (hashQuery q) (LocalSpec C)) =
-      (liftM ((WorldSpec C).query (.inr (.inr (.inl q)))) : OracleComp (WorldSpec C) _) from rfl,
-    simulateQ_query, streamWorld_apply_of_not prims D _ (by simp [FreeHiddenStream])] at hz
-  simp only [OracleQuery.cont_query, OracleQuery.input_query, id_map, onHash_run, support_map,
-    Set.mem_image] at hz
-  obtain ⟨r, hr, rfl⟩ := hz
-  exact hashAnswer_cached prims hq h r hr
-
-/-- A free call of `F(seed, x)` leaves its cell in the hash cache and returns `prfCell` of it. -/
-theorem streamWorld_free_prf (seed : HashOutput) (x : Point) (s : HashCache C × HiddenCache C) :
-    ∀ z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (prf (C := C) seed x) (LocalSpec C)))).run s),
-      s ≤ z.2 ∧ (z.2.1 (.prf seed x)).isSome ∧ z.1 = prfCell z.2.1 seed x := by
-  intro z hz
-  simp only [prf, liftComp_map, free, simulateQ_map, StateT.run_map, support_map, Set.mem_image] at hz
-  obtain ⟨r, hr, rfl⟩ := hz
-  obtain ⟨hle, hr⟩ := streamWorld_free_hash prims D (q := .prf seed x) (by rintro ⟨_, h, _⟩; cases h) s r hr
-  exact ⟨hle, by simp [hr], by simp [prfCell, hr]⟩
-
-/-- A free call of the bits of `F(seed, x)` at the points leaves their cells in the hash cache and
-returns `prfBits` of them. -/
-theorem streamWorld_free_prfBits (seed : HashOutput) :
-    ∀ (points : List Point) (s : HashCache C × HiddenCache C),
-      ∀ z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp
-          (points.flatMapM fun x => bitsOfDigest <$> prf (C := C) seed x) (LocalSpec C)))).run s),
-        s ≤ z.2 ∧ PrfCached z.2.1 seed points ∧ z.1 = prfBits z.2.1 seed points
-  | [], s, z, hz => by
-    simp only [List.flatMapM_nil, liftComp_pure, free_pure, simulateQ_pure, StateT.run_pure, support_pure,
-      Set.mem_singleton_iff] at hz
-    subst hz
-    exact ⟨le_rfl, fun x hx => by simp at hx, rfl⟩
-  | x :: points, s, z, hz => by
-    simp only [List.flatMapM_cons, liftComp_bind, liftComp_pure, free_bind, free_pure, simulateQ_bind,
-      simulateQ_pure, StateT.run_bind, StateT.run_pure, mem_support_bind_iff, support_pure,
-      Set.mem_singleton_iff] at hz
-    obtain ⟨a, ha, b, hb, rfl⟩ := hz
-    rw [liftComp_map, free_map, simulateQ_map, StateT.run_map, support_map] at ha
-    obtain ⟨a, ha, rfl⟩ := ha
-    obtain ⟨hle₁, hcell, ha⟩ := streamWorld_free_prf prims D seed x s a ha
-    obtain ⟨hle₂, hcached, hb⟩ := streamWorld_free_prfBits seed points a.2 b hb
-    refine ⟨hle₁.trans hle₂, ?_, ?_⟩
-    · intro y hy
-      rcases List.mem_cons.1 hy with rfl | hy
-      · exact (PrfCached.mono hle₂.1 (points := [y]) fun _ h => by
-          rw [List.mem_singleton.1 h]; exact hcell) y (List.mem_singleton_self y)
-      · exact hcached y hy
-    · simp only [prfBits, List.flatMap_cons] at hb ⊢
-      rw [hb, ha, prfCell_of_le hle₂.1 hcell]
-
-/-- The shares of an operator of the terms of a list, as `inputQuery` computes them. -/
-theorem streamWorld_free_termShares (ctx : Context C) (job : Job) :
-    ∀ (terms : List C.Term) (s : HashCache C × HiddenCache C),
-      ∀ z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (terms.mapM fun T =>
-          if ctx.self ∈ C.holders T then job.points.flatMapM fun x => bitsOfDigest <$> prf (C := C) (ctx.keys.seed T) x
-          else pure []) (LocalSpec C)))).run s),
-        s ≤ z.2 ∧ (∀ T ∈ terms, ctx.self ∈ C.holders T → PrfCached z.2.1 (ctx.keys.seed T) job.points) ∧
-          z.1 = terms.map fun T => if ctx.self ∈ C.holders T then prfBits z.2.1 (ctx.keys.seed T) job.points else []
-  | [], s, z, hz => by
-    simp only [List.mapM_nil, liftComp_pure, free_pure, simulateQ_pure, StateT.run_pure, support_pure,
-      Set.mem_singleton_iff] at hz
-    subst hz
-    exact ⟨le_rfl, fun T hT => by simp at hT, rfl⟩
-  | T :: terms, s, z, hz => by
-    simp only [List.mapM_cons, liftComp_bind, liftComp_pure, free_bind, free_pure, simulateQ_bind,
-      simulateQ_pure, StateT.run_bind, StateT.run_pure, mem_support_bind_iff, support_pure,
-      Set.mem_singleton_iff] at hz
-    obtain ⟨a, ha, b, hb, rfl⟩ := hz
-    obtain ⟨hle₂, hcached, hb⟩ := streamWorld_free_termShares ctx job terms a.2 b hb
-    have hhead : s ≤ a.2 ∧ (ctx.self ∈ C.holders T → PrfCached a.2.1 (ctx.keys.seed T) job.points) ∧
-        a.1 = if ctx.self ∈ C.holders T then prfBits a.2.1 (ctx.keys.seed T) job.points else [] := by
-      by_cases hT : ctx.self ∈ C.holders T
-      · simp only [hT, ↓reduceIte] at ha ⊢
-        obtain ⟨hle, hc, he⟩ := streamWorld_free_prfBits prims D _ _ s a ha
-        exact ⟨hle, fun _ => hc, he⟩
-      · simp only [hT, ↓reduceIte, liftComp_pure, free_pure, simulateQ_pure, StateT.run_pure, support_pure,
-          Set.mem_singleton_iff] at ha ⊢
-        subst ha
-        exact ⟨le_rfl, fun h => h.elim, rfl⟩
-    obtain ⟨hle₁, hc₁, he₁⟩ := hhead
-    refine ⟨hle₁.trans hle₂, ?_, ?_⟩
-    · intro T' hT' hself
-      rcases List.mem_cons.1 hT' with rfl | hT'
-      · exact (hc₁ hself).mono hle₂.1
-      · exact hcached T' hT' hself
-    · simp only [List.map_cons, hb, he₁]
-      congr 1
-      split_ifs with hT
-      · exact (prfBits_of_le hle₂.1 (hc₁ hT)).symm
-      · rfl
-
-/-- The input shares of a job at an operator, by the free calls of `inputQuery`. Each held term is
-`prfBits` on the seed of the operator in the cache after the call, and these cells are in the cache. -/
-theorem streamWorld_free_inputQuery (ctx : Context C) (job : Job) (s : HashCache C × HiddenCache C) :
-    ∀ z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (inputQuery ctx job) (LocalSpec C)))).run s),
-      s ≤ z.2 ∧ ∀ T, (ctx.self ∈ C.holders T → PrfCached z.2.1 (ctx.keys.seed T) job.points) ∧
-        z.1 T = if ctx.self ∈ C.holders T then prfBits z.2.1 (ctx.keys.seed T) job.points else [] := by
-  intro z hz
-  simp only [inputQuery, liftComp_bind, liftComp_pure, free_bind, free_pure, simulateQ_bind, simulateQ_pure,
-    StateT.run_bind, StateT.run_pure, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hz
-  obtain ⟨a, ha, rfl⟩ := hz
-  obtain ⟨hle, hc, he⟩ := streamWorld_free_termShares prims D ctx job C.terms s a ha
-  refine ⟨hle, fun T => ⟨hc T (mem_terms T), ?_⟩⟩
-  simp only [he]
-  exact getD_terms_idxOf _ _ T
-
-/-- The input shares of a list of jobs at an operator, by the free calls of `inputQuery`. -/
-theorem streamWorld_free_jobInputs (ctx : Context C) :
-    ∀ (jobs : List Job) (s : HashCache C × HiddenCache C),
-      ∀ z ∈ support ((simulateQ (streamWorld prims D)
-          (free (liftComp (jobs.mapM (inputQuery ctx)) (LocalSpec C)))).run s),
-        s ≤ z.2 ∧ (∀ job ∈ jobs, ∀ T, ctx.self ∈ C.holders T → PrfCached z.2.1 (ctx.keys.seed T) job.points) ∧
-          z.1 = jobs.map fun job T =>
-            if ctx.self ∈ C.holders T then prfBits z.2.1 (ctx.keys.seed T) job.points else []
-  | [], s, z, hz => by
-    simp only [List.mapM_nil, liftComp_pure, free_pure, simulateQ_pure, StateT.run_pure, support_pure,
-      Set.mem_singleton_iff] at hz
-    subst hz
-    exact ⟨le_rfl, fun job hjob => by simp at hjob, rfl⟩
-  | job :: jobs, s, z, hz => by
-    simp only [List.mapM_cons, liftComp_bind, liftComp_pure, free_bind, free_pure, simulateQ_bind,
-      simulateQ_pure, StateT.run_bind, StateT.run_pure, mem_support_bind_iff, support_pure,
-      Set.mem_singleton_iff] at hz
-    obtain ⟨a, ha, b, hb, rfl⟩ := hz
-    obtain ⟨hle₁, ha⟩ := streamWorld_free_inputQuery prims D ctx job s a ha
-    obtain ⟨hle₂, hcached, hb⟩ := streamWorld_free_jobInputs ctx jobs a.2 b hb
-    refine ⟨hle₁.trans hle₂, ?_, ?_⟩
-    · intro job' hjob' T hT
-      rcases List.mem_cons.1 hjob' with rfl | hjob'
-      · exact ((ha T).1 hT).mono hle₂.1
-      · exact hcached job' hjob' T hT
-    · simp only [List.map_cons, hb]
-      congr 1
-      funext T
-      rw [(ha T).2]
-      split_ifs with hT
-      · exact (prfBits_of_le hle₂.1 ((ha T).1 hT)).symm
-      · rfl
-
-/-- The input shares of a list of jobs at an honest operator, in a cache `c` after the call. When the
-seeds do not differ, they are `batchInputs` on the table of `c` and the seeds of the game. So the
-honest inputs of a batch are the inputs of `batchInputs_main`, which have `MainInputs`. -/
-theorem jobInputs_eq_batchInputs (keys : C.Party → Option (Keys C)) (hsame : seedsDiffer D keys = false)
-    (ctx : Context C) (hi : ctx.self ∉ D.1) (hkeys : keys ctx.self = some ctx.keys) (jobs : List Job)
-    (s : HashCache C × HiddenCache C) (z : List (C.Term → List Bit) × (HashCache C × HiddenCache C))
-    (hz : z ∈ support ((simulateQ (streamWorld prims D)
-      (free (liftComp (jobs.mapM (inputQuery ctx)) (LocalSpec C)))).run s))
-    (c : HashCache C) (hc : z.2.1 ≤ c) :
-    z.1 = batchInputs (fun q => (c q).getD 0) (gameSeeds D keys) jobs ctx.self := by
-  obtain ⟨-, hcached, he⟩ := streamWorld_free_jobInputs prims D ctx jobs s z hz
-  rw [he]
-  unfold batchInputs
-  refine List.map_congr_left fun job hjob => ?_
-  funext T
-  split_ifs with hT
-  · rw [← prfBits_of_le hc (hcached job hjob T hT), seed_eq_gameSeeds D keys hsame _ hi _ hkeys T hT]
-    rfl
-  · rfl
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 
@@ -725,10 +510,3 @@ end
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.OpenedAgreement.blockOutputs_agree_of_cache
 
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.jobInputs_eq_batchInputs' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.jobInputs_eq_batchInputs
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.streamWorld_free_jobInputs' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.streamWorld_free_jobInputs

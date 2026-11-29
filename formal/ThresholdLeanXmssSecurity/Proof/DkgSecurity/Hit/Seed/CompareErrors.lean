@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Statement.Theorems
+import ThresholdLeanXmss.Statement
 
 /-!
 # The two errors of the comparison game

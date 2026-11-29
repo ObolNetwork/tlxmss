@@ -3,34 +3,13 @@ import ThresholdLeanXmssSecurity.Proof.SigningSecurity
 /-!
 # The core of the signing security
 
-`SigningCoreBound` of `Proof/SigningSecurity.lean`, a win with distinct keys and `q < 2 ^ 127`
-(steps 1 to 6 of the signing plan in the module docstring of `ThresholdLeanXmssSecurity.lean`,
-without the collision of the keys).
-
-The component lemmas:
+The flagged game of the signing core.
 
 * `flaggedRun` runs the game of `keyedRun` with a flag. The flag records a call of the forger on a
   key that the corrupt operators do not hold at the time of the call, namely `H16(seed_T ‖ x)` for a
   hidden term `T` or `H16(K_ij ‖ x ‖ m ‖ J)` for a hidden pair (`hiddenHit`). The flag changes nothing
   else (`keyedRun_eq_flaggedRun`).
-* A win with distinct keys either sets the flag or wins without it (`core_split`).
-* The core over the keys of `KeyGen'` follows from the core for each fixed key with no collision
-  (`hiddenCoreBound_of_at`).
-* The first obligation of step 3 with a fixed `H`: an honest signer that accepts `ρ ≠ ρ_e` meets a
-  hit on `c_e` (`opened_randomizer_hit`, with `commitmentInput_injective`).
-
-The hypotheses of `signingCoreBound`:
-
-* `SeedHitBound`: the flag costs `seedHitError` (step 1, the cost of the hop to the slots of the
-  hidden keys, as `real_sym_hop` and the presampling of `Proof/Tprf.lean`).
-* `HiddenCoreAt`: for fixed distinct keys, a win without the flag costs `signingHashError q`
-  (steps 2 to 6: the positions, the descent of leanVM over two layers, the hit on `c_e` above, the
-  partner bound of a digest call with `ρ_e` opened in round 1, and the two lanes).
-
-Without the flag, the run is the run of the symbolic game, so the hop costs nothing there. A
-symbolic game alone is not a valid target for fixed keys: a forger that knows the keys can set the
-flag on purpose, see the answers of the symbolic game disagree after a corruption, and then spend
-more calls than the budget of the real game allows. So `HiddenCoreAt` keeps the flag.
+* `commitmentInput_injective` states that the input of the commitment hash is injective.
 -/
 
 open OracleComp OracleSpec HashSig LeanXmss ENNReal
@@ -164,17 +143,6 @@ theorem keyedRun_eq_flaggedRun (A : TsigAdversary C) :
   rw [← flaggedAfter_forget, runSigningWorld_map, Functor.map_map, Functor.map_map]
   rfl
 
-/-- A win with distinct keys sets the flag or wins without it. -/
-theorem core_split (A : TsigAdversary C) :
-    Pr{let z ← keyedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1 = true] ≤
-      Pr{let z ← flaggedRun prims A}[z.2.1.2 = true] +
-        Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = false ∧ z.2.1.1 = true] := by
-  rw [keyedRun_eq_flaggedRun, prEvent_map]
-  refine le_trans (prEvent_mono _ _ _ fun z h => ?_) (prEvent_or_le _ _ _)
-  by_cases hz : z.2.1.2 = true
-  · exact Or.inl hz
-  · exact Or.inr ⟨h.1, by simpa using hz, h.2⟩
-
 /-! ## The opened randomizer (step 3 of the plan, the first obligation) -/
 
 /-- `bytesLE_injective` of leanVM (`LeanXmss/Bytes.lean`). The package builds only `LeanXmss.Scheme`
@@ -206,88 +174,10 @@ theorem commitmentInput_injective (P : PublicParameter) (e : KeyIndex) :
     (bytesLE_len 16 (ρ' : BitVec (8 * 16))).symm)
   exact bytesLE_inj h
 
-/-- The first obligation of step 3 with a fixed `H`. An honest signer that accepts an opened value
-`ρ ≠ ρ_e` against the commitment `c_e = Th(P, A_rnd(e, 1), ρ_e ‖ 0)` meets a hit on `c_e`: another
-input at the position of `c_e` gives the output `c_e`. -/
-theorem opened_randomizer_hit {h : Query C → HashOutput} (P : PublicParameter) (commitment : Digest)
-    (e : KeyIndex) (message : Message) (ρ ρe : Digest)
-    (hc : commitment = truncateHash (h (.hash (commitmentInput P e ρe)))) (hne : ρ ≠ ρe)
-    (hs : D prims h (signCodeword P commitment e message ρ) ≠ none) :
-    commitmentInput P e ρ ≠ commitmentInput P e ρe ∧
-      truncateHash (h (.hash (commitmentInput P e ρ))) = truncateHash (h (.hash (commitmentInput P e ρe))) := by
-  refine ⟨fun heq => hne (commitmentInput_injective P e heq), ?_⟩
-  by_contra hne'
-  apply hs
-  unfold signCodeword
-  change E prims h _ = none
-  rw [E_bind, E_oracleHash, ite_eq_left (by rw [hc]; exact hne'), E_pure]
-
 /-! ## The stage interfaces -/
-
-/-- Step 1 of the plan, the cost of the hidden keys. A call of the forger on a key that the corrupt
-operators do not hold at that time costs `seedHitError`. The proof follows `real_sym_hop` and the
-presampling of `Proof/Tprf.lean` for the signing oracles: until the flag, the hidden keys enter the
-view only through their slots, so each call names a hidden key with probability at most
-`(C(n, t - 1) + n²) / 2^256`. -/
-def SeedHitBound (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ), HasSigningQueryBound prims (tsigGame A) q →
-    (Pr{let z ← flaggedRun prims A}[z.2.1.2 = true]).toReal ≤ seedHitError C q
-
-/-- Steps 2 to 6 of the plan. A win with distinct keys and no call on a hidden key costs
-`signingHashError q`: the hop to the slots of the hidden keys (free without the flag), the positions
-of the inputs of `Th`, the descent of leanVM over two layers, the two obligations (a `ρ' ≠ ρ_e` that
-opens `c_e` is a hit on `c_e`, and the partner of a digest call with `ρ_e` opened in round 1), and the
-two lanes of leanVM with the calls of `KeyGen` as the slack. -/
-def HiddenCoreBound (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ), HasSigningQueryBound prims (tsigGame A) q → q < 2 ^ 127 →
-    (Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = false ∧ z.2.1.1 = true]).toReal ≤
-      signingHashError q
 
 /-! ## The core for fixed keys -/
 
-/-- `HiddenCoreBound` for fixed distinct keys. Without a call on a hidden key, the values of the
-keys do not matter, only their distinctness, so the bound holds for each key of `KeyGen'` with its
-own budget. -/
-def HiddenCoreAt (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ) (x : Keys3 C), x ∈ support (keyGen3 (C := C)) →
-    ¬KeyCollision x.2.1 x.2.2 → (∀ r ∈ support (runSigningWorld prims (gameAfter A x)), r.2 ≤ q) →
-    q < 2 ^ 127 →
-    Pr{let r ← runSigningWorld prims (flaggedAfter A x)}[r.1.2 = false ∧ r.1.1 = true] ≤
-      ENNReal.ofReal (signingHashError q)
-
-/-- The core over the keys of `KeyGen'` from the core for each key. -/
-theorem hiddenCoreBound_of_at (h : HiddenCoreAt prims C) : HiddenCoreBound prims C := by
-  intro A q hq hsmall
-  have hε : 0 ≤ signingHashError q := by unfold signingHashError; positivity
-  refine ENNReal.toReal_le_of_le_ofReal hε ?_
-  unfold flaggedRun
-  refine prEvent_bind_le_of_forall_le_of_support _ _ _ fun x hx => ?_
-  rw [prEvent_map]
-  by_cases hc : KeyCollision x.2.1 x.2.2
-  · simp [hc]
-  · simp only [hc, not_false_eq_true, true_and]
-    exact h A q x hx hc (queryBound_gameAfter prims A q hq x hx) hsmall
-
 end SigningCoreProof
-
-open SigningCoreProof in
-/-- `SigningCoreBound` from the two open stages `SeedHitBound` and `HiddenCoreAt`. -/
-theorem signingCoreBound (prims : Primitives) (C : Committee) (seedHit : SeedHitBound prims C)
-    (hiddenCoreAt : HiddenCoreAt prims C) : SigningCoreBound prims C := by
-  intro A q hq hsmall
-  have hiddenCore := hiddenCoreBound_of_at prims hiddenCoreAt
-  calc (Pr{let z ← keyedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1 = true]).toReal
-      ≤ (Pr{let z ← flaggedRun prims A}[z.2.1.2 = true] +
-          Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = false ∧ z.2.1.1 = true]).toReal :=
-        ENNReal.toReal_mono (ENNReal.add_ne_top.mpr ⟨prEvent_ne_top _, prEvent_ne_top _⟩) (core_split prims A)
-    _ = (Pr{let z ← flaggedRun prims A}[z.2.1.2 = true]).toReal +
-          (Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = false ∧ z.2.1.1 = true]).toReal :=
-        ENNReal.toReal_add (prEvent_ne_top _) (prEvent_ne_top _)
-    _ ≤ seedHitError C q + signingHashError q := add_le_add (seedHit A q hq) (hiddenCore A q hq hsmall)
-    _ = _ := by ring
-
-/-- info: 'ThresholdLeanXmssSecurity.signingCoreBound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms signingCoreBound
 
 end ThresholdLeanXmssSecurity

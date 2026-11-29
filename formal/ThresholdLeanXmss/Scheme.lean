@@ -14,34 +14,9 @@ public import VCVio.EvalDist.MeasureTVDist.Basic
 /-!
 # Threshold leanXMSS
 
-The key generation of `doc/dkg.md` and the signing of `doc/sign.md`, as programs of one operator, at
-the level of GS20 and PRAWNS. The end of the file holds the oracles of the world, the execution
-model, the programs in the hybrid models of GS20, and the honest runs that the claims compare.
-`Statement/RandomOracle.lean` holds the counted world, and `Statement/Execution.lean` holds the
-execution of a protocol on the network.
-
-* An operator program is an `OracleComp` with private sampling, the oracle `H` and one query
-  `exchange` for each synchronous round. A program that returns `none` aborts.
-* A program in a hybrid model also has a query `call` to the functionality (GS20, Section 3.1).
-* Each constructor of `Query` is its own domain of `H`. In the implementation, a tag of 32 bytes
-  separates each use except `Th` (`doc/dkg.md` 1.1.4). No theorem connects the bytes of a hash call
-  to its input in this model (`statement.tex`, Section 5).
-* The domain `hash` is the tweakable hash `Th` of leanXMSS. In the claims of the key generation, it
-  is one fixed function on the inputs that the MPC evaluates, namely a chain step and the commitment
-  `c_e`. Every other input of `Th`, namely a leaf, a node and a message digest, and every other
-  domain are a random oracle. In the signing claim, every input of `H` is a random oracle
-  (`signingLocalAnswer`).
-* `PRG(key, ρ, idx)` is AES-128 under `H(key)` truncated to 128 bits, as in the implementation.
-* Messages carry values, not bytes. The model assumes that every encoding of the implementation is
-  injective, so that it does not change a view.
-* A run splits its jobs into batches of `batchSize` jobs. Each batch is one run of the protocol of
-  GS20, Protocol 19, with its own check and fresh running digests.
-* The AND gates reshare in peer mode or in collector mode. `Rerand` and the check use peer mode.
-* The digests travel in their own round before the last coin. The implementation sends them with
-  that coin, which saves one round and changes no message.
-* The first round of the PRSS setup of the implementation also carries the reshare mode and the
-  batch size, and an operator aborts unless both equal its own. The model takes them as public
-  settings. Fresh PRSS parts in each ceremony separate the sessions.
+The key generation of `doc/dkg.md` and the signing of `doc/sign.md` as programs of one operator, at
+the level of GS20 and PRAWNS, with the oracles, the network and the trusted dealer. An operator
+program has private sampling, the oracle `H` and one query `exchange` for each synchronous round.
 -/
 
 set_option autoImplicit false
@@ -129,18 +104,11 @@ structure Constants (C : Committee) (E : Type) [Field E] [Algebra Bit E] where
   owner_held : ∀ T, owner T ∈ C.holders T
   /-- The term that holds the public part `c` of a replicated sharing. -/
   publicTerm : C.Term
-  /-- The weight of bit `q` of a word in the check. The implementation uses `x^q`, and the claims
-  need only linear independence over `F_2`. -/
+  /-- The weight of bit `q` of a word in the check, linearly independent over `F_2`. -/
   weight : Fin (2 ^ wordBits) → E
   weight_independent : LinearIndependent Bit weight
   /-- The bits of an element of `E`. -/
   encode : E ≃ (Fin elementBits → Bit)
-
-/-- A field with a value of `Constants` has `2 ^ 128` elements. -/
-theorem Constants.card {C : Committee} {E : Type} [Field E] [Algebra Bit E] (K : Constants C E) :
-    Nat.card E = 2 ^ elementBits := by
-  rw [Nat.card_congr K.encode, Nat.card_fun]
-  simp
 
 /-- The reshare of the AND gates. -/
 inductive ReshareMode
@@ -173,65 +141,55 @@ inductive Phase
   | prss
 deriving DecidableEq
 
-/-- The kind of a key that a setup derives. The derivation hashes only the tag of the phase and the
-kind, and the parts. -/
+/-- The kind of a key that a setup derives. -/
 inductive KeyKind
   | parameter
   | term
   | pair
 deriving DecidableEq
 
-/-- A key that a setup derives, namely `P`, the key of a term, or the key of a pair. The name only
-keeps track of a key, and no hash takes it. -/
+/-- The name of a key that a setup derives, namely `P`, the key of a term, or the key of a pair. No
+hash takes the name. -/
 inductive KeyName (C : Committee)
   | parameter
   | term (T : C.Term)
   | pair (p : C.Pair)
 deriving DecidableEq
 
-/-- An input of `H`. Each constructor is one domain of `H`. In the implementation, each use
-except `Th` hashes its own tag of 32 bytes first, and no `Th` input of the protocol starts with a
-tag (`doc/dkg.md` 1.1.4). The formulas of the PRF and of the masks below omit these tags. The
-constructor `hash` takes every byte list, and no theorem connects such a call to the
-implementation (`statement.tex`, Section 5). -/
+/-- An input of `H`. Each constructor is one domain of `H`. -/
 inductive Query (C : Committee)
   /-- The tweakable hash `Th` of leanXMSS, on the bytes of leanVM. -/
   | hash (input : HashInput)
-  /-- `H16(seed_T ‖ x)`, the PRF of a term. The note defines it with no tag, and the implementation
-  adds the tag `thlxmss-prf`. -/
+  /-- `H16(seed_T ‖ x)`, the PRF of a term. -/
   | prf (seed : HashOutput) (x : Point)
-  /-- `H16(K_ij ‖ x ‖ m ‖ J)`, a mask of `Eval`. The note defines it with no tag, and the
-  implementation adds the tag `thlxmss-mask`. -/
+  /-- `H16(K_ij ‖ x ‖ m ‖ J)`, a mask of `Eval`. -/
   | mask (key : HashOutput) (x : Point) (message : Message) (J : C.Quorum)
-  /-- `com_{i → j}`, which names its sender and its receiver. The tag is `thlxmss-commit` in the
-  seed generation and `thlxmss-prss-commit` in the PRSS setup. -/
+  /-- `com_{i → j}`, which names its sender and its receiver. -/
   | commit (phase : Phase) (sender receiver : C.Party) (reveal : List HashOutput)
-  /-- A key from its parts. The tags are `thlxmss-keygen-parameter`, `thlxmss-keygen-term`,
-  `thlxmss-keygen-pair`, `thlxmss-prss-term` and `thlxmss-prss-pair`. -/
+  /-- A key from its parts. -/
   | derive (phase : Phase) (kind : KeyKind) (parts : List HashOutput)
-  /-- The hash of the keys of the terms that two operators share, which the echo of a setup carries.
-  The tag is `thlxmss-keygen-echo` or `thlxmss-prss-echo`. -/
+  /-- The hash of the keys of the terms that two operators share, which the echo of a setup carries. -/
   | sharedKeys (phase : Phase) (keys : List HashOutput)
-  /-- The hash of a copy in `OpenRep`, with the tag `thlxmss-copy`. -/
+  /-- The hash of a copy in `OpenRep`. -/
   | copy (values : List Bit)
-  /-- The running hash `h_T` of the values that a term records, with the tag `thlxmss-history`. -/
+  /-- The running hash `h_T` of the values that a term records. -/
   | history (values : List Bit)
-  /-- The salted digest `d_T = H(s_T ‖ h_T)`, with the tag `thlxmss-digest`. -/
+  /-- The salted digest `d_T = H(s_T ‖ h_T)`. -/
   | digest (salt : List Bit) (history : HashOutput)
-  /-- `H(key)`, whose first 128 bits key the AES-128 of a stream, with the label `rss-prss`. -/
+  /-- `H(key)`, whose first 128 bits key the AES-128 of a stream. -/
   | streamKey (key : HashOutput)
-  /-- `H` of the tag of the batch, the round label `ρ` of the `Rand(ρ, 1)` of a coin, and its two
-  opened values, the key of its expansion, with the tag `thlxmss-coin`. -/
+  /-- The key of the expansion of a coin, from the tag of the batch, the label `ρ` of its
+  `Rand(ρ, 1)` and its two opened values. -/
   | coinKey (tag ρ : ℕ) (value : List Bit)
-  /-- Value `index` of the expansion of a coin key, with the tag `thlxmss-expand`. -/
+  /-- Value `index` of the expansion of a coin key. -/
   | expand (key : HashOutput) (index : ℕ)
-  /-- `H` of the kind of a setup ceremony, the index of its tree and the bits of its public result,
-  the vote at its end, with the tag `thlxmss-vote`. -/
+  /-- The vote at the end of a setup ceremony, from its kind, the index of its tree and the bits of
+  its public result. -/
   | vote (kind index : ℕ) (result : List (List Bit))
 deriving DecidableEq
 
-/-- An input `(name, key, ρ, idx, position)` of `PRG`. The name of the key is not an input of AES.
-It only marks the key for the AES term of the claims. -/
+/-- An input `(name, key, ρ, idx, position)` of `PRG`. The name is no input of AES. It marks the key
+for the AES term of the claims. -/
 abbrev PrgInput (C : Committee) := KeyName C × HashOutput × ℕ × ℕ × ℕ
 
 /-- `H` gives 32 bytes, and `PRG` gives one bit. -/
@@ -262,7 +220,7 @@ def prf (seed : HashOutput) (x : Point) : OracleComp (RoSpec C) Digest :=
 /-! ## Messages and programs -/
 
 /-- A message of one round from one operator to another. An operator that aborts sends `abort` to
-every operator in each later round (`src/net.rs`). -/
+every operator in each later round. -/
 inductive Msg (E : Type) where
   | bits (values : List Bit)
   | elements (values : List E)
@@ -333,10 +291,6 @@ def exchange (outbox : Mail C E) : PartyM C E G (Mail C E) := do
   let inbox : Mail C E ← OptionT.lift (OracleComp.lift (OracleSpec.query (spec := PartySpec C E G) (Sum.inl (Sum.inr outbox))))
   if C.parties.any fun j => Msg.isAbort (inbox j) then failure else pure inbox
 
-/-- A call to the functionality of the hybrid model. -/
-def call (input : ι) : PartyM C E G (G input) :=
-  OptionT.lift (OracleComp.lift (OracleSpec.query (spec := PartySpec C E G) (Sum.inr input)))
-
 def localStep {α : Type} (oa : OracleComp (LocalSpec C) α) : PartyM C E G α :=
   OptionT.lift (liftComp oa _)
 
@@ -356,8 +310,7 @@ structure Keys (C : Committee) where
   /-- `K_ij` for each other operator `j`. -/
   pairKey : C.Party → HashOutput
 
-/-- The PRSS keys of one operator in one ceremony (CDI05). Only the streams of the ceremony use them,
-and the operator erases them at its end. -/
+/-- The PRSS keys of one operator in one ceremony (CDI05). -/
 structure PrssKeys (C : Committee) where
   term : C.Term → HashOutput
   pair : C.Party → HashOutput
@@ -367,9 +320,6 @@ structure Context (C : Committee) where
   self : C.Party
   keys : Keys C
   prss : PrssKeys C
-
-/-- Operator `i` with no keys, for the building blocks that read only `self`. -/
-def localContext (i : C.Party) : Context C := ⟨i, ⟨0, fun _ => 0, fun _ => 0⟩, ⟨fun _ => 0, fun _ => 0⟩⟩
 
 /-! ## Sharings -/
 
@@ -404,25 +354,6 @@ structure Codec (C : Committee) (E R : Type) where
 
 /-- The PRSS outputs of one round, namely the terms `r_T` of `Rand` and the pair streams `Z_ij`. -/
 abbrev PrssOutput (C : Committee) (R : Type) := Shares C R × (C.Party → ℕ → R)
-
-/-- One call of `Rand` with the stream index `idx`, for `count` elements of the check field or for
-`count` bits. -/
-inductive RandCall
-  | elements (idx count : ℕ)
-  | bits (idx count : ℕ)
-
-/-- The input of `F_rand` over `E` or over bits for a call. -/
-def RandCall.input : RandCall → ℕ ⊕ ℕ
-  | .elements _ count => .inl count
-  | .bits _ count => .inr count
-
-/-- The stream bits of one key that a call reads. -/
-def RandCall.streamBits : RandCall → ℕ
-  | .elements _ count => elementBits * count
-  | .bits _ count => count
-
-/-- The output of one call, over `E` or over bits. -/
-abbrev RandOutput (C : Committee) (E : Type) := PrssOutput C E ⊕ PrssOutput C Bit
 
 /-- An inner product that the check reshares. -/
 inductive Product (C : Committee) (E : Type)
@@ -468,17 +399,6 @@ def prssRandomness {R : Type} [Zero R] (codec : Codec C E R) (idx count : ℕ) :
     if h : j = ctx.self then pure fun _ => 0
     else codec.draw (.pair (C.pairOf ctx.self j (Ne.symm h))) (ctx.prss.pair j) ρ idx count))
   pure (fun T => r.getD (C.terms.idxOf T) fun _ => 0, fun j => Z.getD j.val fun _ => 0)
-
-/-- The `count` positions of a PRSS output, and zero at every other position. -/
-def clipOutput {R : Type} [Zero R] (count : ℕ) (o : PrssOutput C R) : PrssOutput C R :=
-  (fun T g => if g < count then o.1 T g else 0, fun j g => if g < count then o.2 j g else 0)
-
-/-- One call of `Rand` from the PRSS keys of `ctx`, with a fresh round label. -/
-def randCall : RandCall → RunM C E G (RandOutput C E)
-  | .elements idx count => do
-      pure (.inl (clipOutput count (← prssRandomness ctx (elementCodec K) idx count)))
-  | .bits idx count => do
-      pure (.inr (clipOutput count (← prssRandomness ctx bitCodec idx count)))
 
 /-- `MulRep`, the additive share of the products of two replicated sharings. -/
 def mulRep {R : Type} [CommRing R] (x y : Shares C R) : ℕ → R := fun g =>
@@ -528,8 +448,7 @@ def record {R : Type} (codec : Codec C E R) (mode : ReshareMode) (z : Shares C R
       (codec.toBits ∘ z T) else s.history T, s.label, s.tag⟩
 
 /-- `Reshare` of an additive sharing in one round, with the PRSS outputs `randomness`. Operator `i`
-sends `u_i` to the other holders of `T_i`, and each holder of a filled term records it in `h_T`. The
-output is zero outside the held terms and the `count` positions. -/
+sends `u_i` to the other holders of `T_i`, and each holder of a filled term records it in `h_T`. -/
 def reshare {R : Type} [Field R] (codec : Codec C E R) (randomness : PrssOutput C R) (v : ℕ → R)
     (count : ℕ) : RunM C E G (Shares C R) := do
   let i := ctx.self
@@ -641,8 +560,8 @@ end BuildingBlocks
 
 /-! ## The check
 
-The check of GS20, Section 5, with compression parameter `k = 2`, in the layout of the
-implementation (`src/check.rs`). Tuple `k` is bit `q` of word `w` of slice `h`. -/
+The check of GS20, Section 5, with compression parameter `k = 2`. Tuple `k` is bit `q` of word `w`
+of slice `h`. -/
 
 /-- A multiplication tuple `([[x]], [[y]], [[z]])` of bit vectors of length `count`, from a reshare
 in `mode`. -/
@@ -653,7 +572,7 @@ structure Tuple (C : Committee) where
   count : ℕ
   mode : ReshareMode
 
-/-- The words of a slice of `count` tuples, a multiple of 8 (`slice_length` of the implementation). -/
+/-- The words of a slice of `count` tuples, a multiple of 8. -/
 def sliceLength (count : ℕ) : ℕ :=
   (((count + 2 ^ wordBits - 1) / 2 ^ wordBits + 2 ^ sliceBits - 1) / 2 ^ sliceBits + 7) / 8 * 8
 
@@ -705,12 +624,8 @@ def coinProduct (τ : List E) (offset width a : ℕ) : E :=
 /-- An element of `E` from the first bits of a hash output. -/
 def elementOfHash (h : HashOutput) : E := K.encode.symm fun b => if h.getLsbD b.val then 1 else 0
 
-/-- The key of a coin, `H` of the tag of the batch, the label `ρ` of its `Rand(ρ, 1)`, which is the
-label before the coin, and its two opened values (`doc/dkg.md` 1.9). The two values are two calls of
-`Coin` of GS20, Protocol 6, in one round. `Fcoin` gives two independent uniform elements, so a guess
-of the key input before they open needs `2 * elementBits` bits in the `Fcoin`-hybrid model. The model
-counts the labels over the ceremonies of a tree, and the implementation counts the rounds of each
-batch. -/
+/-- The key of a coin, `H` of the tag of the batch, the label `ρ` of its `Rand(ρ, 1)` and its two
+opened values, which are two calls of `Coin` of GS20, Protocol 6, in one round. -/
 def coinKey : RunM C E G HashOutput := do
   let state ← get
   let values ← buildingBlocks.coin 2
@@ -736,8 +651,7 @@ def challenge : RunM C E G E := do
   let some r ← StateT.lift (oracleStep (findChallenge K key challengeTries 0)) | StateT.lift failure
   pure r
 
-/-- The check of the tuples (GS20, Protocols 13 to 15, in the layout of `src/check.rs`). A check of
-no tuple accepts at once. -/
+/-- The check of the tuples (GS20, Protocols 13 to 15). A check of no tuple accepts at once. -/
 def check (tuples : List (Tuple C)) : RunM C E G Unit := do
   let lift := fun (part : Tuple C → Shares C Bit) (T : C.Term) =>
     tuples.flatMap fun τ => vector τ.count fun g => algebraMap Bit E (part τ T g)
@@ -770,7 +684,7 @@ def check (tuples : List (Tuple C)) : RunM C E G Unit := do
     let t₁ := (D + t₀) / τ.getD (s - 1 - j) 0
     let fold := fun (v : Shares C E) T k => v T k + r * (v T k + v T (k + half))
     pure (fold xs, fold ys, (1 + r) * t₀ + r * t₁ + r * (1 + r) * tInf)
-  -- Dimension-Reduction with `k = 2` (GS20, Protocol 14). The high half reads the padding as zeros.
+  -- Dimension-Reduction with `k = 2` (GS20, Protocol 14).
   let (A, B, D) ← (List.range (m - s)).foldlM (init := (conv K ctx xs, conv K ctx ys, D))
     fun (A, B, D) j => do
       let length := halvedLength^[j] width
@@ -828,9 +742,6 @@ def Circuit.eval (c : Circuit) (x : List Bit) : List Bit :=
   let w := c.layers.foldl (fun w layer => w ++ layer.map fun ab => ab.1.eval w * ab.2.eval w) x
   c.outputs.map (·.eval w)
 
-/-- The identity on `width` input bits. -/
-def Circuit.identity (width : ℕ) : Circuit := ⟨[], (List.range width).map fun k => ⟨[k], 0⟩⟩
-
 /-- What a job computes from the threshold PRF values of its points (`doc/dkg.md` 3.1). -/
 inductive JobKind
   /-- `y_3` from `F(x_0)` on chain `l` of top key `e`. -/
@@ -875,9 +786,7 @@ def tupleCount (jobs : List Circuit) : ℕ :=
   ((List.range (depth jobs)).map fun layer => (jobs.map fun job => (job.layers.getD layer []).length).sum).sum +
     (jobs.map (·.outputs.length)).sum
 
-/-- The rounds of a run of `jobs`. Each AND layer takes one reshare, `Rerand` one round and each coin
-one round. Each halving step takes two rounds, the randomization with its digests four, and
-`OpenRep` one. -/
+/-- The rounds of a run of `jobs`. -/
 def runRounds (mode : ReshareMode) (jobs : List Circuit) : ℕ :=
   depth jobs * mode.rounds + 1 + 1 + 2 * halvings (tupleCount jobs) + 4 + 1
 
@@ -897,9 +806,8 @@ def inputShares (job : Job) : PartyM C E G (C.Term → List Bit) := do
     else pure [])
   pure fun T => terms.getD (C.terms.idxOf T) []
 
-/-- A run of the circuits of some jobs on their input sharings (GS20, Protocol 19). The AND gates of
-one layer of all jobs take one call of `mult`. Then `rerand` re-randomizes the outputs, `verify`
-checks every tuple, and `output` opens the outputs (BBY23, Section 4.3, and MPClan, App. B). -/
+/-- A run of the circuits of some jobs on their input sharings (GS20, Protocol 19), with `mult` for
+each AND layer, then `rerand`, `verify` and `output` (BBY23, Section 4.3, and MPClan, App. B). -/
 def runJobs (buildingBlocks : RunBuildingBlocks C E G) (jobs : List Circuit)
     (inputs : List (C.Term → List Bit)) :
     RunM C E G (List (List Bit)) := do
@@ -967,8 +875,8 @@ def readReveal (phase : Phase) (reveal : List HashOutput) (i j : C.Party) : Part
     term := fun T => reveal.getD (offset + (sharedTerms j i).idxOf T) 0
     pair := fun _ => reveal.getD (offset + (sharedTerms j i).length) 0 }
 
-/-- The keys that operator `i` derives from the parts `view j` of each operator `j`. Holders and
-pair members are in increasing order. Only the seed generation derives `P`. -/
+/-- The keys that operator `i` derives from the parts `view j` of each operator `j`. Only the seed
+generation derives `P`. -/
 def deriveKeys (phase : Phase) (i : C.Party) (view : C.Party → Parts C) :
     OracleComp (RoSpec C) (HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput)) := do
   let parameter ← if phase = .seedGen then
@@ -981,11 +889,8 @@ def deriveKeys (phase : Phase) (i : C.Party) (view : C.Party → Parts C) :
     hashQuery (.derive phase .pair [(view p.1.1).pair p.1.2, (view p.1.2).pair p.1.1])
   pure (parameter, fun T => term.getD (C.terms.idxOf T) 0, fun j => pair.getD j.val 0)
 
-/-- A setup with commit, reveal and echo (the note, Section 2.1). Operator `i` commits to each reveal
-with a commitment that names its sender and its receiver (CF01, Section 2.2.1). The seed generation echo carries the hash of
-all parts of `P`, which is `P` before truncation, and the hash of the shared seeds. The PRSS echo
-carries only the hash of the shared keys. Each operator aborts unless each reveal opens its
-commitment and each hash of each echo matches. -/
+/-- A setup with commit, reveal and echo (the note, Section 2.1). Each commitment names its sender
+and its receiver (CF01, Section 2.2.1). An operator aborts unless each reveal and each echo matches. -/
 def commitRevealEcho (phase : Phase) (i : C.Party) (own : Parts C) :
     PartyM C E G (HashOutput × (C.Term → HashOutput) × (C.Party → HashOutput)) := do
   let commitments ← oracleStep (C.parties.mapM fun j => hashQuery (.commit phase i j (revealTo phase own i j)))
@@ -1074,8 +979,7 @@ inductive TreeOutput
 
 section Trees
 
-/-- Node `idx` at `level` of a layer, from the chain ends of its keys. Indices are global. leanVM
-builds a tree only from a seed, so this is the one tree routine of the model. -/
+/-- Node `idx` at `level` of a layer, from the chain ends of its keys. Indices are global. -/
 def merkleNode (parameter : PublicParameter) (lay : Layer) (chainEnd : KeyIndex → ChainIndex → Digest) :
     ℕ → ℕ → OracleComp HashSpec Digest
   | 0, idx => do
@@ -1139,11 +1043,8 @@ def batched {m : Type → Type} [Monad m] (size : ℕ) (run : List Job → m (Op
 
 variable {m : Type → Type} [Monad m] (lift : ∀ {α : Type}, OracleComp HashSpec α → m α)
 
-/-- The public outputs of a tree. `run` evaluates the jobs of one ceremony, by MPC for the operators
-or in the clear for the dealer. The top tree has one ceremony. A bottom tree has two. The first gives
-`cpk`, the commitments and the randomizer value of its top key. Each operator then finds the
-codeword of the root by the randomizer search, with no message. The second ceremony gives the chain
-values of the top signature, which must lead to the root of the top tree (`src/dkg.rs`). -/
+/-- The public outputs of a tree. `run` evaluates one ceremony, by MPC or in the clear. A bottom tree
+has two ceremonies, with the local randomizer search of its root between them. -/
 def ceremonyOutput (parameter : PublicParameter) (run : List Job → m (Option (List (List Bit))))
     (top : TopTree) : Tree → m (Option TreeOutput)
   | .top => do
@@ -1207,10 +1108,8 @@ section Ceremony
 
 variable [Field E] [Algebra Bit E] (K : Constants C E)
 
-/-- One ceremony at operator `i`, as a program on the counters. It runs one PRSS setup and then
-each batch of `jobs`, with the building blocks `buildingBlocks ctx k jobs` of batch `k`.
-The counters are the next round label and the tag `k` of the next batch. Each batch starts with empty
-running digests and continues the round labels. The real protocol uses `realRunBuildingBlocks`. -/
+/-- One ceremony at operator `i`. It runs one PRSS setup and then each batch `k` of `jobs` with
+`buildingBlocks ctx k`, on the counters of the next round label and the next batch tag. -/
 def ceremonyRun (circuits : Circuits) (settings : Settings)
     (buildingBlocks : Context C → ℕ → List Job → RunBuildingBlocks C E G) (i : C.Party) (keys : Keys C)
     (jobs : List Job) : StateT (ℕ × ℕ) (PartyM C E G) (Option (List (List Bit))) := do
@@ -1224,26 +1123,8 @@ def ceremonyRun (circuits : Circuits) (settings : Settings)
     set (state.label, k + 1)
     pure (some outputs)) jobs
 
-/-- One ceremony of the public job list `jobs` from the public counters `counters`, with the building blocks
-`buildingBlocks`. It gives the opened output of each job. -/
-def ceremonyWith (circuits : Circuits) (settings : Settings)
-    (buildingBlocks : Context C → ℕ → List Job → RunBuildingBlocks C E G) (i : C.Party) (keys : Keys C)
-    (counters : ℕ × ℕ) (jobs : List Job) : PartyM C E G (List (List Bit)) := do
-  let some outputs ← (ceremonyRun K circuits settings buildingBlocks i keys jobs).run' counters | failure
-  pure outputs
-
-/-- The real ceremony. It is one protocol with three uses, namely `topJobs` for the top tree,
-`bottomJobs b` for bottom tree `b`, and `signJobs b encoding` for the signature of the root of
-bottom tree `b` by its top key. -/
-def ceremony (circuits : Circuits) (settings : Settings) (i : C.Party) (keys : Keys C)
-    (counters : ℕ × ℕ) (jobs : List Job) : PartyM C E G (List (List Bit)) :=
-  ceremonyWith K circuits settings (fun ctx _ _ => realRunBuildingBlocks K ctx settings.mode)
-    i keys counters jobs
-
-/-- The ceremonies of a tree at operator `i`, with the local steps of `ceremonyOutput` between them
-(`new_top_tree` and `new_bottom_tree` of `src/dkg.rs`). Each ceremony has its own PRSS setup. The
-first ceremony starts at the counters `(0, 0)`, and the signature ceremony of a bottom tree starts
-at the counters that the first one leaves. -/
+/-- The ceremonies of a tree at operator `i`, each with its own PRSS setup, with the local steps of
+`ceremonyOutput` between them. -/
 def newTree (circuits : Circuits) (settings : Settings) (i : C.Party) (keys : Keys C) (top : TopTree)
     (tree : Tree) : PartyM C E G TreeOutput := do
   let some output ← (ceremonyOutput (m := StateT (ℕ × ℕ) (PartyM C E G))
@@ -1295,11 +1176,6 @@ def eval (keys : Keys C) (i : C.Party) (J : C.Quorum) (x : Point) (message : Mes
 def combine (J : C.Quorum) (parts : C.Party → Digest) : Digest :=
   (C.parties.filter (· ∈ J.1)).foldl (fun acc j => acc ^^^ parts j) 0
 
-/-- Round 1 of signer `i` computes its part of `F(A_rnd(e))`. -/
-def signRound1 (keys : Keys C) (i : C.Party) (J : C.Quorum) (e : KeyIndex) (message : Message) :
-    OracleComp (RoSpec C) Digest :=
-  eval keys i J (.randomizer bottomLayer e) message
-
 /-- The codeword of a signature at key `e` from the opened randomizer value, or `none` if it does
 not match the commitment `c_e` or the search fails. -/
 def signCodeword (parameter : PublicParameter) (commitment : Digest) (e : KeyIndex) (message : Message)
@@ -1321,11 +1197,6 @@ def signRound2With {m : Type → Type} [Monad m] (lift : ∀ {α : Type}, Oracle
     if (encoding l).val < chainLength - 1 then some <$> part (.chain bottomLayer e l (encoding l))
     else pure none
   pure (some values)
-
-/-- Round 2 of signer `i` with its keys. -/
-def signRound2 (keys : Keys C) (i : C.Party) (J : C.Quorum) (commitment : Digest) (e : KeyIndex)
-    (message : Message) (parts : C.Party → Digest) : OracleComp (RoSpec C) (Option (ChainIndex → Option Digest)) :=
-  signRound2With (fun oa => oa) (fun x => eval keys i J x message) keys.parameter J commitment e message parts
 
 /-- The leanXMSS signature of a quorum at bottom key `e`, from the parts of both rounds. Each signer
 checks that every chain value leads to its chain end. -/
@@ -1409,21 +1280,39 @@ random oracle. -/
 def signingLocalAnswer : QueryImpl (LocalSpec C) (StateT (HashCache C) ProbComp) :=
   unifFwdImpl (Query C →ₒ HashOutput) + ((Query C →ₒ HashOutput).randomOracle + prgAnswer (C := C) prims)
 
-/-- A programming query on the local random oracle. It sets `H` at a random-oracle input that has no
-value, and returns `true`. At a set point or at an input that the MPC evaluates with `Th`, it
-changes nothing and returns `false`. CDG+18 does not define this query or its result. `G_rpRO` of CDG+18, Fig. 10,
-accepts a call on a set point with the same value, and this query rejects each set point. -/
+/-- A programming query. It sets `H` at a random-oracle input with no value and returns `true`, and
+else it returns `false`. `G_rpRO` of CDG+18, Figure 10, also accepts a set point with the same value. -/
 def programAnswer (x : Query C × HashOutput) : StateT (HashCache C) ProbComp Bool := do
   let cache ← get
   if (∃ input, x.1 = .hash input ∧ MpcInput input) ∨ (cache x.1).isSome then pure false else do
     set (cache.cacheQuery x.1 x.2)
     pure true
 
+/-! ## The keys that a coalition lacks -/
+
+/-- A term that some operator of `D` holds. -/
+def KnownTo (D : Finset C.Party) (T : C.Term) : Prop := ∃ j ∈ D, j ∈ C.holders T
+
+/-- The first term that no operator of `D` holds. It exists when `D` is a coalition. -/
+def lackedTerm (D : Finset C.Party) : Option C.Term := C.terms.find? fun T => ¬ KnownTo D T
+
+/-- A PRSS key that the coalition does not know, namely the key of a term with no corrupt holder or
+of a pair of honest operators. -/
+def Hidden (D : C.Coalition) : KeyName C → Prop
+  | .parameter => False
+  | .term T => ¬ KnownTo D.1 T
+  | .pair p => p.1.1 ∉ D.1 ∧ p.1.2 ∉ D.1
+
+instance : Fintype (KeyName C) :=
+  Fintype.ofEquiv (Unit ⊕ C.Term ⊕ C.Pair)
+    ⟨fun | .inl () => .parameter | .inr (.inl T) => .term T | .inr (.inr p) => .pair p,
+     fun | .parameter => .inl () | .term T => .inr (.inl T) | .pair p => .inr (.inr p),
+     fun x => by rcases x with u | T | p <;> rfl, fun x => by cases x <;> rfl⟩
+
 /-! ## The network -/
 
 /-- An ideal functionality. It knows the fixed coalition, reads the input of each honest operator,
-talks to the adversary by leak and reply, and gives each honest operator an output or an abort. The
-execution runs it only when every honest operator has an input. -/
+talks to the adversary by leak and reply, and gives each honest operator an output or an abort. -/
 structure Functionality (C : Committee) (I O L R : Type) where
   run : C.Coalition → (C.Party → Option I) → OracleComp (LocalSpec C + (L →ₒ R)) (C.Party → Option O)
 
@@ -1438,9 +1327,8 @@ def noFunctionality : Functionality C PEmpty PEmpty PEmpty PEmpty := ⟨fun _ _ 
 /-- The auxiliary input `z` of the adversary and of the simulator (Canetti 2000). -/
 abbrev Aux := List Bool
 
-/-- A rushing adversary. It starts from the inputs of the corrupt operators and the auxiliary input.
-Each round it reads the messages to the corrupt operators, then it sends the messages of the corrupt
-operators. It also answers the functionality of the hybrid model. -/
+/-- A rushing adversary. Each round it reads the messages to the corrupt operators and then sends
+their messages. It also answers the functionality of the hybrid model. -/
 structure Adversary (C : Committee) (E I L R : Type) where
   State : Type
   start : (C.Party → Option I) → Aux → OracleComp (LocalSpec C) State
@@ -1492,9 +1380,8 @@ section Execution
 
 variable {m : Type → Type} [Monad m] {I O L R α Ia : Type}
 
-/-- The functionality of the hybrid model on the inputs of the honest operators, with the adversary
-on its interface. If an honest operator has no input, because it aborted, every honest operator
-aborts and nothing leaks. -/
+/-- The functionality of the hybrid model on the inputs of the honest operators. If an honest
+operator has no input, every honest operator aborts and nothing leaks. -/
 def runFunctionality (Ro : Roles C m) (D : C.Coalition) (A : Adversary C E Ia L R) (F : Functionality C I O L R)
     (state : A.State) (inputs : C.Party → Option I) : m (A.State × (C.Party → Option O)) := do
   if ¬ ∀ i, i ∉ D.1 → (inputs i).isSome then return (state, fun _ => none)
@@ -1549,171 +1436,6 @@ def executePhase (Ro : Roles C m) (D : C.Coalition) (A : Adversary C E Ia L R) (
 
 end Execution
 
-/-! ## Secure computation -/
-
-/-- A simulator with the oracles `S`. It starts from the inputs of the corrupt operators and the
-auxiliary input, answers the leaks of a functionality, and ends with an output of the type of the
-state of the adversary. -/
-structure Simulator {κ : Type} (S : OracleSpec κ) (I L R σ : Type) where
-  State : Type
-  start : (C.Party → Option I) → Aux → OracleComp S State
-  answer : State → L → OracleComp S (State × R)
-  output : State → OracleComp S σ
-
-/-! ## Programs in the hybrid models of GS20 -/
-
-section Hybrid
-
-variable [Field E] [Algebra Bit E] (K : Constants C E)
-
-def startRun : RunState C := ⟨fun _ => [], 0, 0⟩
-
-/-- The PRSS of CDI05, Section 4, in the `F_prssKeys`-hybrid model. Operator `i` gets its PRSS keys
-from the dealer and computes the calls in order, from the round label `label`. It sends no message.
-An operator with no keys aborts. -/
-def prssRandProtocol (label : ℕ) (calls : List RandCall) (i : C.Party) (_ : Unit) :
-    PartyM C E (CallSpec Unit (PrssKeys C)) (List (RandOutput C E)) := do
-  let some prss ← call () | failure
-  (calls.mapM (randCall K { localContext i with prss := prss })).run' ⟨fun _ => [], label, 0⟩
-
-/-- One PRSS setup and then the public list `calls` of `Rand` from its keys, on the real network. -/
-def prssRealRandProtocol (label : ℕ) (calls : List RandCall) (i : C.Party) (_ : Unit) :
-    PartyM C E RealSpec (List (RandOutput C E)) := do
-  let prss ← prssSetup i
-  (calls.mapM (randCall K { localContext i with prss := prss })).run' ⟨fun _ => [], label, 0⟩
-
-/-- The steps of the protocol, one call of the dealer. -/
-def prssRandRounds : ℕ := 1
-
-/-- `Coin` in the `F_rand`-hybrid model (GS20, Protocol 6). -/
-def coinProtocol (i : C.Party) (count : ℕ) : PartyM C E (CallSpec ℕ (PrssOutput C E)) (List E) := do
-  let some randomness ← call count | failure
-  (coinWith K (localContext i) randomness count).run' startRun
-
-/-- The steps of `Coin`, one call of `F_rand` and one round. -/
-def coinRounds : ℕ := 2
-
-/-- `MulRep` and `Reshare` in `mode` in the `F_rand`-hybrid model (GS20, Protocol 8). -/
-def multProtocol (mode : ReshareMode) (i : C.Party) (input : Shares C Bit × Shares C Bit × ℕ) :
-    PartyM C E (CallSpec ℕ (PrssOutput C Bit)) (Shares C Bit) := do
-  let (x, y, count) := input
-  let some randomness ← call count | failure
-  (reshareWith K (localContext i) mode randomness (mulRep K (localContext i) x y) count).run' startRun
-
-/-- The steps of `MulRep` and `Reshare` in `mode`, one call of `F_rand` and the rounds of the
-reshare. -/
-def multRounds (mode : ReshareMode) : ℕ := 1 + mode.rounds
-
-/-- `MulRep` or `MulSh` and `Reshare` in the `F_rand`-hybrid model (GS20, Protocol 10). -/
-def extendMultProtocol (i : C.Party) (products : List (Product C E)) :
-    PartyM C E (CallSpec ℕ (PrssOutput C E)) (Shares C E) := do
-  let some randomness ← call products.length | failure
-  let ctx := localContext i
-  (reshare K ctx (elementCodec K) randomness
-    (fun g => match products[g]? with | some p => productShare K ctx p | none => 0)
-    products.length).run' startRun
-
-/-- The steps of `MulRep` or `MulSh` and `Reshare`, one call of `F_rand` and one round. -/
-def extendMultRounds : ℕ := 2
-
-/-- The functionalities of the check, namely `F_coin`, `F_extendMult`, and `F_rand` over `E` and over
-bits. -/
-abbrev CheckSpec (C : Committee) (E : Type) :=
-  CallSpec ((ℕ ⊕ List (Product C E)) ⊕ (ℕ ⊕ ℕ)) ((List E ⊕ Shares C E) ⊕ (PrssOutput C E ⊕ PrssOutput C Bit))
-
-/-- The building blocks of the check as calls.
-Each call takes one round label, as each real building block does. -/
-def hybridCheckBuildingBlocks (i : C.Party) : CheckBuildingBlocks C E (CheckSpec C E) where
-  coin count := do
-    let _ ← freshLabel
-    let some (.inl (.inl values)) ← StateT.lift (call (.inl (.inl count))) | StateT.lift failure
-    pure values
-  extendMult products := do
-    let _ ← freshLabel
-    let some (.inl (.inr z)) ← StateT.lift (call (.inl (.inr products))) | StateT.lift failure
-    record K (localContext i) (elementCodec K) .peer z products.length
-    pure z
-  randElements count := do
-    let _ ← freshLabel
-    let some (.inr (.inl randomness)) ← StateT.lift (call (.inr (.inl count))) | StateT.lift failure
-    pure randomness
-  randBits count := do
-    let _ ← freshLabel
-    let some (.inr (.inr randomness)) ← StateT.lift (call (.inr (.inr count))) | StateT.lift failure
-    pure randomness
-
-/-- The values that the reshares of the tuples fill, which start the running values of the check. -/
-def filledHistory (i : C.Party) (tuples : List (Tuple C)) (T : C.Term) : List Bit :=
-  if i ∈ C.holders T then tuples.flatMap fun τ =>
-    ((List.range τ.count).filter fun g => (filler K τ.mode T g).isSome).map (τ.z T)
-  else []
-
-/-- The check in the `{F_coin, F_extendMult, F_rand}`-hybrid model (GS20, Protocol 17). -/
-def checkProtocol (i : C.Party) (tuples : List (Tuple C)) : PartyM C E (CheckSpec C E) Unit :=
-  (check K (localContext i) (hybridCheckBuildingBlocks K i) tuples).run' ⟨filledHistory K i tuples, 0, 0⟩
-
-/-- The steps of the check of `count` tuple bits. -/
-def checkRounds (count : ℕ) : ℕ := 2 * halvings count + 8
-
-/-- The functionalities of a run, namely `F_mult` of the AND gates, `F_mult` in peer mode for
-`Rerand`, and `F_multVerify`. -/
-abbrev MainSpec (C : Committee) :=
-  CallSpec (((Shares C Bit × Shares C Bit × ℕ) ⊕ (Shares C Bit × Shares C Bit × ℕ)) ⊕ List (Tuple C))
-    ((Shares C Bit ⊕ Shares C Bit) ⊕ Unit)
-
-/-- The building blocks of a run as calls, with `Rerand` as a product with `[[1]]` (GS20, Protocol 19). -/
-def hybridRunBuildingBlocks (mode : ReshareMode) (i : C.Party) : RunBuildingBlocks C E (MainSpec C) where
-  mode := mode
-  mult x y count := do
-    let some (.inl (.inl z)) ← StateT.lift (call (.inl (.inl (x, y, count)))) | StateT.lift failure
-    pure z
-  rerand v count := do
-    let some (.inl (.inr z)) ← StateT.lift (call (.inl (.inr (v, one K, count)))) | StateT.lift failure
-    pure z
-  verify tuples := do
-    let some (.inr ()) ← StateT.lift (call (.inr tuples)) | StateT.lift failure
-  output v count := StateT.lift (openRep K (localContext i) v count)
-
-/-- A run in the `{F_mult, F_multVerify}`-hybrid model (GS20, Protocol 19). -/
-def mainProtocol (mode : ReshareMode) (jobs : List Circuit) (i : C.Party) (inputs : List (C.Term → List Bit)) :
-    PartyM C E (MainSpec C) (List (List Bit)) :=
-  (runJobs K (hybridRunBuildingBlocks K mode i) jobs inputs).run' startRun
-
-/-- The steps of a run of `jobs`, one call of `F_mult` for each AND layer and for `Rerand`, one call
-of `F_multVerify` and one round for `OpenRep`. -/
-def mainRounds (jobs : List Circuit) : ℕ := depth jobs + 3
-
-/-- One ceremony in the `{F_mult, F_multVerify}`-hybrid model, as a program on the counters. It has
-no PRSS setup, because the functionalities give the random values. -/
-def ceremonyHybridRun (circuits : Circuits) (settings : Settings) (i : C.Party) (keys : Keys C)
-    (jobs : List Job) : StateT (ℕ × ℕ) (PartyM C E (MainSpec C)) (Option (List (List Bit))) :=
-  let ctx : Context C := ⟨i, keys, ⟨fun _ => 0, fun _ => 0⟩⟩
-  batched settings.batchSize (fun batch => do
-    let (label, k) ← get
-    let inputs ← StateT.lift (batch.mapM (inputShares ctx))
-    let (outputs, state) ← StateT.lift ((runJobs K (hybridRunBuildingBlocks K settings.mode i)
-      (batch.map (circuits keys.parameter ·.kind)) inputs).run ⟨fun _ => [], label, k⟩)
-    set (state.label, k + 1)
-    pure (some outputs)) jobs
-
-/-- One ceremony in the `{F_mult, F_multVerify}`-hybrid model from the public counters `counters`.
-It gives the opened output of each job. -/
-def ceremonyHybrid (circuits : Circuits) (settings : Settings) (i : C.Party) (keys : Keys C)
-    (counters : ℕ × ℕ) (jobs : List Job) : PartyM C E (MainSpec C) (List (List Bit)) := do
-  let some outputs ← (ceremonyHybridRun K circuits settings i keys jobs).run' counters | failure
-  pure outputs
-
-/-- The ceremonies of a tree in the `{F_mult, F_multVerify}`-hybrid model, with the local steps of
-`ceremonyOutput` between them. It is `newTree` with the hybrid ceremony. -/
-def newTreeHybrid (circuits : Circuits) (settings : Settings) (i : C.Party) (keys : Keys C)
-    (top : TopTree) (tree : Tree) : PartyM C E (MainSpec C) TreeOutput := do
-  let some output ← (ceremonyOutput (m := StateT (ℕ × ℕ) (PartyM C E (MainSpec C)))
-      (fun oa => StateT.lift (oracleStep (tweakable oa))) keys.parameter
-      (ceremonyHybridRun K circuits settings i keys) top tree).run' (0, 0) | failure
-  pure output
-
-end Hybrid
-
 /-! ## Honest runs -/
 
 /-- The empty top tree, which the top tree takes. -/
@@ -1739,11 +1461,9 @@ def maxBatch (circuits : Circuits) (settings : Settings) (measure : List Circuit
     (([topJobs, bottomJobs x.2.1, signJobs x.2.1 x.2.2].flatMap (chunks settings.batchSize)).map
       fun jobs => measure (runCircuits circuits x.1 jobs)).foldl max 0
 
-/-- The rounds of a PRSS setup and of the batches of a tree. They bound the rounds of one
-ceremony. A bottom tree has one more PRSS setup. -/
+/-- The rounds of a PRSS setup and of the batches of a tree, a bound on the rounds of one ceremony. -/
 def ceremonyFuel (circuits : Circuits) (settings : Settings) : ℕ :=
   setupRounds + ceremonyBatches settings * maxBatch circuits settings (runRounds settings.mode)
-
 
 /-- `KeyGen` of PRAWNS, Section 3.1, for leanXMSS, as the signing game needs it. `part` gives the
 part of operator `i` of `F(x)` for quorum `J` and message `m`, and `value` gives `F(x)`. -/
@@ -1805,13 +1525,6 @@ end Dealer
 /-- `KeyGen` on the free copy. -/
 def dealerKeyGen : OracleComp (WorldSpec C) (Option (Dealt C (OracleComp (WorldSpec C)))) :=
   dealerKeyGenWith (fun oa => free (liftComp oa _)) (fun oa => free (liftComp oa _))
-
-/-- `Combine'` of the parts of a quorum and `F(msk, x)` under `KeyGen'`. -/
-def tprfCorrectnessRun (J : C.Quorum) (x : Point) (ec : Message) : OracleComp (WorldSpec C) Bool := free do
-  let (_, seeds, keys) ← liftComp prawnsKeyGen _
-  let parts ← liftComp (OverPermutation.sequenceFin fun i => eval (keys i) i J x ec) _
-  let value ← liftComp (prfValue seeds x) _
-  pure (decide (combine J parts = value))
 
 /-- An honest quorum signs `m` at key `e` with `KeyGen`. The result is `none` if `KeyGen` or a
 randomizer search fails, and otherwise tells whether the signature verifies. -/

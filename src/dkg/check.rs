@@ -1,69 +1,27 @@
-//! This module implements `mult_verification`, the check of the AND tuples of one batch, after [`verify.rs`] of the
-//! leanSPHINCS prototype. That check is the sublinear check of [Goyal and Song] with the compression factor 2.
+//! This module implements `mult_verification`, the sublinear check of the AND tuples of [Goyal and Song] (Protocols 13,
+//! 14, 15 and 17) with the compression factor 2. It follows `verify.rs` of the leanSPHINCS [prototype].
 //!
-//! - The semi-honest gate is secure up to an additive attack. The check rejects a wrong tuple, except with a negligible
-//!   probability, before any output opens.
-//! - A coin is a random sharing from the PRSS keys. Each operator converts it to a Shamir share, and the shares open
-//!   robustly.
-//! - `de_linearization` is Protocol 13 of the paper. A coin gives the coins `tau`, and their tensor `beta` weights the
-//!   tuples.
-//! - The claim is the inner-product tuple `(x, y, z)` with `x = beta x^(i)`, `y = y^(i)` and `z = sum beta z^(i)` for
-//!   the tuples `(x^(i), y^(i), z^(i))`.
-//! - Each operator converts its replicated terms to a Shamir share, as Cramer, Damgard and Ishai do.
-//! - The local inner product of an operator times `lambda` is an additive share of the inner product.
-//! - `dimension_reduction` is Protocol 14 for each of the `R` halving steps.
-//!   - A step splits `x` into `a^(1)`, `a^(2)` and `y` into `b^(1)`, `b^(2)`.
-//!   - It reshares `c^(1) = <a^(1), b^(1)>` and `p_2 = <a^(1) + a^(2), b^(1) + b^(2)>` in peer mode.
-//!   - A coin then gives a challenge `r` outside `{0, 1}`. The operators fold `x` and `y` at `r`, and the claim becomes
-//!     `c^(1) + (z + p_2) r + p_2 r^2`.
-//! - `randomization` is Protocol 15.
-//!   - It reshares `c^(0) = a^(0) b^(0)` and `q_2 = (a^(0) + a^(1)) (b^(0) + b^(1))`.
-//!   - Here `a^(0)` and `b^(0)` are random, and `a^(1)` and `b^(1)` are the last elements of `x` and `y`.
-//!   - Its coin carries the salted digests of all held terms to every operator.
-//!   - An operator aborts unless all holders of each term send the same digest.
-//!   - Then `a = a^(0) + r (a^(0) + a^(1))`, `b = b^(0) + r (b^(0) + b^(1))` and `c = c^(0) + (z + c^(0) + q_2) r + q_2
-//!     r^2` open robustly, and each operator accepts if `a b = c`.
-//! - A wrong tuple passes with a probability of at most `(d + 2 (R + 1)) / (2^128 - 2)` for `d` coins and `R` halving
-//!   steps.
-//!   - A batch of 128 chains has `d = 18` and `R = 24`, so the bound is below `2^-121`.
-//!   - The advantages against AES-128 and Keccak-256 add to the bound.
-//! - The code writes `a^(0)`, `a^(1)`, `b^(0)` and `b^(1)` of the paper as `a_0`, `a_1`, `b_0` and `b_1`.
-//! - The code writes `c^(0)` and `c^(1)` of the paper as `c_0` and `c_1`.
-//! - `F64` and `F128` are binary fields, so `+` also subtracts.
+//! - The semi-honest gate is secure up to an additive attack. The check rejects a wrong tuple before any output opens.
+//! - `de_linearization` joins all tuples into one inner-product tuple with the coins `tau`. `dimension_reduction`
+//!   halves this tuple `R` times, and `randomization` masks and opens the last tuple.
+//! - A step reshares two additive values in peer mode, applies `conv`, and takes its challenge from a coin.
+//! - With ideal coins, a wrong tuple passes with a probability of at most `(d + 2 (R + 1)) / (2^128 - 2)` for `d` coins
+//!   and `R` halving steps. `doc/dkg.md`, Section 3.3, adds the advantages against AES-128 and Keccak-256.
 //!
 //! The module differs from the prototype in these points.
 //!
-//! - The field is GF(2^128) as the leanVM field `F128 = F64[y]/(y^2 + x y + 1)`.
-//! - Bit `q` of a tuple word has the weight `x^q` in place of a coin.
-//!   - This fixes the six bit coins to `x, x^2, ..., x^32`, the partially deterministic challenge of [Dao and Thaler]
-//!     (Claim 1) with the geometric weights of [Flock] (Section 4.3).
-//!   - The lift of a word to `F64` is injective, so a wrong tuple still gives a nonzero multilinear polynomial in the
-//!     coins.
-//! - The first seven halving steps fold the 128 slices of the tuple words with the small-value optimization of [Bagad,
-//!   Dao, Domb and Thaler].
-//!   - Each operator adds the products of its pairs of terms into a table `T` at the 2187 points of `{0, 1, INF}^7`.
-//!   - As [Gruen] does, step `j` keeps the slice coin `c_j` out of `x`, so `x` and `y` fold with the same weights.
-//!   - The step reshares `t_j(0)` and `t_j(INF)`, and the claim `t_j(0) + c_j t_j(1)` gives `t_j(1)`.
-//! - The padding differs from the prototype, which pads to powers of two.
-//!   - A slice has a multiple of 8 words.
-//!   - A halving step pads a vector of more than 16 elements to a multiple of 16, and a shorter vector to an even
-//!     length.
-//! - The callers derive the input terms from seeds whose holders compare hashes at the setup, so the check does not
-//!   hash the input terms.
-//! - The reshare pads a short message with zeros and truncates a long message, which gives an additive error. The
-//!   prototype aborts.
-//! - The prototype reshares each value of the check to the holders of the term number `j mod K`.
-//!   - Here every reshare of the check is the peer reshare of the AND gates, in both modes.
-//! - The prototype compares the digests of a term only among its holders.
-//!   - Here every operator compares them, so a split copy stops every honest operator before `a`, `b` and `c` open.
-//! - The prototype ends the check with a vote. Here each operator decides alone, as in step 8 of Protocol 15.
+//! - Bit `q` of a tuple word has the fixed weight `x^q` in place of a coin, as in Dao and Thaler (ePrint 2024/1038,
+//!   Claim 1) with the geometric weights of Flock (ePrint 2026/1329, Section 4.3).
+//! - The first seven halving steps fold the 128 slices of the tuple words with the small-value optimization of Bagad,
+//!   Dao, Domb and Thaler (ePrint 2025/1117). As Gruen (ePrint 2024/108) does, a step keeps its slice coin out of `x`.
+//! - A slice pads to a multiple of 8 words and a long vector to a multiple of 16 elements, and not to powers of two.
+//! - The check does not hash the input terms, because the holders of their seeds compare hashes at the setup.
+//! - Every reshare of the check is the peer reshare, and not a reshare to the holders of the term number `j mod K`.
+//! - Every operator receives the digests of every term, and each operator then decides alone, as in step 8 of Protocol
+//!   15. In the prototype only the holders of a term compare its digests, and a vote ends the check.
 //!
-//! [`verify.rs`]: https://github.com/TomWambsgans/sphincs.art/blob/df77d5671f70ba4959264183296777bdddec778d/crates/rss/src/verify.rs
 //! [Goyal and Song]: https://eprint.iacr.org/2020/134
-//! [Dao and Thaler]: https://eprint.iacr.org/2024/1038
-//! [Flock]: https://eprint.iacr.org/2026/1329
-//! [Bagad, Dao, Domb and Thaler]: https://eprint.iacr.org/2025/1117
-//! [Gruen]: https://eprint.iacr.org/2024/108
+//! [prototype]: https://github.com/TomWambsgans/sphincs.art/tree/df77d5671f70ba4959264183296777bdddec778d/crates/rss
 
 use std::array::from_fn;
 use std::mem;
@@ -77,8 +35,10 @@ use primitives::field::{
 use primitives::hash::Hasher;
 use primitives::multilinear::eq_table;
 
-use crate::mpc::{Additive, Key, Party, Reshare, Shamir, Tuples, xor_into};
-use crate::net::Channel;
+use crate::dkg::mpc::reshare::Reshare;
+use crate::dkg::mpc::{Additive, Party, Shamir, Tuples, xor_into};
+use crate::node::net::Channel;
+use crate::prawns::Key;
 
 pub const SLICES: usize = 128;
 /// The words of a block in `accumulate`. Its table of 2187 points and its rows of the slices stay
@@ -186,7 +146,8 @@ fn eights(vector: &[F128]) -> &[[F128; 8]] {
 }
 
 /// Pads `x` and `y`, and returns in one pass the two local inner products of a halving step, of
-/// `c^(1) = <a^(1), b^(1)>` and `p_2 = <a^(1) + a^(2), b^(1) + b^(2)>`.
+/// `c^(1) = <a^(1), b^(1)>` and `p_2 = <a^(1) + a^(2), b^(1) + b^(2)>`. A vector of more than 16 elements pads to a
+/// multiple of 16, and a shorter vector to an even length.
 fn sums(x: &mut Vec<Shamir>, y: &mut Vec<Shamir>) -> [F128; 2] {
     let length = x.len().next_multiple_of(if x.len() > 16 { 16 } else { 2 });
     x.resize(length, F128::ZERO);
@@ -315,7 +276,8 @@ impl Slices {
 
     /// Lifts the tuple words to a Shamir vector and folds the 128 slices with `slice_weights`.
     /// Element `64 w + q` is bit `q` of word `w`, and `weighted` multiplies it by `beta_word[w]
-    /// x^q`.
+    /// x^q`. The lift of a word to `F64` is injective, so a wrong tuple still gives a nonzero multilinear polynomial in
+    /// the coins.
     fn lift(&self, party: &Party, copies: &[Vec<u64>], slice_weights: &[F128], weighted: bool) -> Vec<Shamir> {
         let folds: Vec<BitFold> = party.group.phi[party.id]
             .iter()
@@ -426,8 +388,8 @@ async fn dimension_reduction(
 }
 
 /// `Randomization` (Protocol 15). Random `a^(0)` and `b^(0)` mask the last elements `a^(1)` and
-/// `b^(1)` of `x` and `y`. The coin of `r` carries the digests, so a split term stops every
-/// operator before `a`, `b` and `c` open.
+/// `b^(1)` of `x` and `y`. The coin of `r` carries the digests, so honest holders with different copies of a term stop
+/// every operator before `a`, `b` and `c` open.
 async fn randomization(
     party: &Party,
     channel: &mut Channel,
@@ -465,10 +427,11 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    use crate::check::*;
-    use crate::circuit::{Keccak, evaluate};
-    use crate::mpc::tests::local_parties;
-    use crate::mpc::{Group, Replicated, Reshare, Tamper, Word};
+    use crate::dkg::check::*;
+    use crate::dkg::circuit::{Keccak, evaluate};
+    use crate::dkg::mpc::tests::local_parties;
+    use crate::dkg::mpc::{MpcGroup, Replicated, Tamper, Word};
+    use crate::prawns::Group;
 
     async fn evaluated(party: &Party, channel: &mut Channel) -> (Tuples, Replicated<25>) {
         let mut blocks = Replicated::new(party, 1);
@@ -607,7 +570,7 @@ mod tests {
         // The holders of `T_0` hold different copies, so every operator sees their digests differ
         // at the coin of `r`.
         let differ = |t: usize| {
-            let term = Group::new(t).peer_terms[0];
+            let term = MpcGroup::new(Group::new(t)).peer_terms[0];
             vec![Err(format!("the holders of term {term} send different digests")); 2 * t - 1]
         };
         for t in [2, 3] {
@@ -636,7 +599,7 @@ mod tests {
         for (t, mode) in [3, 4].into_iter().flat_map(|t| modes.map(|mode| (t, mode))) {
             // Operators 0 to `t - 2` ignore the digests. In peer mode the honest operator `t - 1`
             // is a member of `T_0`, so it holds no copy.
-            let (group, stars) = (Group::new(t), &Group::new(t).collectors);
+            let (group, stars) = (MpcGroup::new(Group::new(t)), &MpcGroup::new(Group::new(t)).collectors);
             let (send, term): (Tamper, usize) = match mode {
                 Reshare::Peer => (flip_to_one_co_holder, group.peer_terms[0]),
                 Reshare::Collector => {

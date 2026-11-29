@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Statement.RandomOracle
+import ThresholdLeanXmss.Games
 
 /-! # Query budgets with unit cost on a predicate -/
 

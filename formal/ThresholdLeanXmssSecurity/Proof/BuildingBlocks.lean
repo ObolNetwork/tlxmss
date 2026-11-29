@@ -117,16 +117,6 @@ theorem world_run_bind {α β : Type} (oa : OracleComp (WorldSpec C) α) (k : α
   refine bind_congr' _ fun p => ?_
   rw [StateT.run_map]
 
-theorem WEq.bind_left {α β : Type} {oa ob : OracleComp (WorldSpec C) α} (h : WEq prims oa ob)
-    (k : α → OracleComp (WorldSpec C) β) : WEq prims (oa >>= k) (ob >>= k) := fun s => by
-  rw [world_run_bind, world_run_bind]
-  exact (h s).bind_left _
-
-theorem WEq.bind_right {α β : Type} (oa : OracleComp (WorldSpec C) α) {k k' : α → OracleComp (WorldSpec C) β}
-    (h : ∀ a, WEq prims (k a) (k' a)) : WEq prims (oa >>= k) (oa >>= k') := fun s => by
-  rw [world_run_bind, world_run_bind]
-  exact EvalDistEq.bind_right _ fun p => (h p.1.1 p.2).map _
-
 theorem world_run_free_bind {α β : Type} (p : ProbComp α) (k : α → OracleComp (WorldSpec C) β) (s : HashCache C) :
     (simulateQ (world prims) (free (liftComp p (LocalSpec C)) >>= k)).run.run s =
       p >>= fun a => (simulateQ (world prims) (k a)).run.run s := by

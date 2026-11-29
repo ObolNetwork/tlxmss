@@ -6,8 +6,8 @@ import ThresholdLeanXmssSecurity.Proof.Pilot.Join
 /-!
 # The split of the check before the salts, and the pilot with split copies
 
-The check cuts into its head `checkHeadOf` and its rest `checkRestOf`. `PilotSplit` is the case of the
-pilot where the honest copies of the tuples disagree. This file gives it from the trace facts
+The check cuts into its head `checkHeadOf` and its rest `checkRestOf`. The split case of the
+pilot is the case where the honest copies of the tuples disagree. This file gives it from the trace facts
 `SplitAcceptEvidence` of an accepted check.
 -/
 
@@ -430,310 +430,7 @@ lemma streamRegion_local_step (prims : Primitives) (P : Query C → Prop) (u : (
             (by simpa [hq] using hsk))
       simpa [hq] using h
 
-/-- The bound of `streamRegion_birthday_aux` at a local call on the hash cache, from the bound of
-each continuation. -/
-lemma streamRegion_local_case (prims : Primitives) (D : C.Coalition) (P : Query C → Prop) {α : Type}
-    (u : (LocalSpec C).Domain) (f : (LocalSpec C).Range u → OracleComp (WorldSpec C) α) (n k : ℕ)
-    (hn : ¬ SplitRegionCounted P u ∨ 0 < n)
-    (hf : ∀ r, IsQueryBoundP (f r) (WorldRegionCounted P) (if SplitRegionCounted P u then n - 1 else n))
-    (hp : ∀ r, IsQueryBoundP (f r) WorldProgramQuery 0)
-    (ih : ∀ r (n k : ℕ), IsQueryBoundP (f r) (WorldRegionCounted P) n →
-      IsQueryBoundP (f r) WorldProgramQuery 0 →
-      ∀ (cache : HashCache C) (hidden : HiddenCache C), ¬ CacheHasCollision (splitRegionCache P cache) →
-      SplitCacheBound (splitRegionCache P cache) k →
-      Pr{let z ← (simulateQ (streamWorld prims D) (f r)).run (cache, hidden)}[
-        CacheHasCollision (splitRegionCache P z.2.1)] ≤
-        ∑ j ∈ Finset.range n, ((k + j : ℕ) : ℝ≥0∞) / 2 ^ 256)
-    (cache : HashCache C) (hidden : HiddenCache C)
-    (hno : ¬ CacheHasCollision (splitRegionCache P cache))
-    (hk : SplitCacheBound (splitRegionCache P cache) k) :
-    Pr{let z ← (onHash (localAnswer prims u) >>= fun r =>
-      simulateQ (streamWorld prims D) (f r)).run (cache, hidden)}[
-      CacheHasCollision (splitRegionCache P z.2.1)] ≤
-      ∑ j ∈ Finset.range n, ((k + j : ℕ) : ℝ≥0∞) / 2 ^ 256 := by
-  apply streamRegion_local_step prims P u _ n k hn cache hidden hno hk
-  intro n' k' h1 h2 r s hs hsk
-  by_cases hc : SplitRegionCounted P u
-  · obtain ⟨rfl, rfl⟩ := h1 hc
-    exact ih r _ _ (by simpa [hc] using hf r) (hp r) s hidden hs hsk
-  · obtain ⟨rfl, rfl⟩ := h2 hc
-    exact ih r _ _ (by simpa [hc] using hf r) (hp r) s hidden hs hsk
-
-/-- The birthday bound of the history and digest cells in `streamWorld`. A run with at most `n`
-calls on the cells of `P` and no programming call adds a collision of these cells to a cache with
-at most `k` such cells with probability at most `∑ j < n, (k + j) / 2^256`. -/
-theorem streamRegion_birthday_aux (prims : Primitives) (D : C.Coalition) (P : Query C → Prop)
-    {α : Type} (oa : OracleComp (WorldSpec C) α) : ∀ (n k : ℕ),
-    IsQueryBoundP oa (WorldRegionCounted P) n → IsQueryBoundP oa WorldProgramQuery 0 →
-    ∀ (cache : HashCache C) (hidden : HiddenCache C), ¬ CacheHasCollision (splitRegionCache P cache) →
-    SplitCacheBound (splitRegionCache P cache) k →
-    Pr{let z ← (simulateQ (streamWorld prims D) oa).run (cache, hidden)}[
-      CacheHasCollision (splitRegionCache P z.2.1)] ≤
-      ∑ j ∈ Finset.range n, ((k + j : ℕ) : ℝ≥0∞) / 2 ^ 256 := by
-  induction oa using OracleComp.inductionOn with
-  | pure a =>
-    intro n k _ _ cache hidden hno _
-    simp [hno]
-  | query_bind t f ih =>
-    intro n k hn hp cache hidden hno hk
-    rw [isQueryBoundP_query_bind_iff] at hn hp
-    change Pr{let z ← (streamWorld prims D t >>= fun u =>
-      simulateQ (streamWorld prims D) (f u)).run (cache, hidden)}[
-        CacheHasCollision (splitRegionCache P z.2.1)] ≤ _
-    have hp' : ∀ r, IsQueryBoundP (f r) WorldProgramQuery 0 := fun r => by
-      simpa using hp.2 r
-    rcases t with (u | p) | (v | q | x)
-    · exact streamRegion_local_case prims D P u f n k hn.1 hn.2 hp' ih cache hidden hno hk
-    · exact absurd hp.1 (by simp [WorldProgramQuery])
-    · exact streamRegion_local_case prims D P (.inl v) f n k hn.1 hn.2 hp' ih cache hidden hno hk
-    · exact streamRegion_local_case prims D P (.inr (.inl q)) f n k hn.1 hn.2 hp' ih cache hidden
-        hno hk
-    · by_cases hx : Hidden D x.1
-      · rw [show streamWorld prims D (Sum.inr (Sum.inr (Sum.inr x))) = _ from ite_eq_left_of_eq_true _ _ (eq_true hx),
-          StateT.run_bind, StateT.run_mk, bind_map_left]
-        apply prEvent_bind_le_of_forall_le_of_support
-        intro r _
-        exact ih r.1 n k ((hn.2 r.1).mono (by split_ifs <;> omega)) (hp' r.1) cache r.2 hno hk
-      · rw [show streamWorld prims D (Sum.inr (Sum.inr (Sum.inr x))) =
-          onHash (localAnswer prims (.inr (.inr x))) from ite_eq_right_of_eq_false _ _ (eq_false hx)]
-        exact streamRegion_local_case prims D P (.inr (.inr x)) f n k hn.1 hn.2 hp' ih cache hidden
-          hno hk
-
-/-- The birthday bound of `streamRegion_birthday_aux` as the real `splitRisk k n`. -/
-theorem streamRegion_birthday_real (prims : Primitives) (D : C.Coalition) {α : Type}
-    (oa : OracleComp (WorldSpec C) α) (n k : ℕ)
-    (hn : IsQueryBoundP oa (WorldRegionCounted SplitHashDomain) n)
-    (hp : IsQueryBoundP oa WorldProgramQuery 0) (cache : HashCache C) (hidden : HiddenCache C)
-    (hno : ¬ CacheHasCollision (splitRegionCache SplitHashDomain cache))
-    (hk : SplitCacheBound (splitRegionCache SplitHashDomain cache) k) :
-    (Pr{let z ← (simulateQ (streamWorld prims D) oa).run (cache, hidden)}[
-      CacheHasCollision (splitRegionCache SplitHashDomain z.2.1)]).toReal ≤ splitRisk k n := by
-  have hfin : ∀ j ∈ Finset.range n, ((k + j : ℕ) : ℝ≥0∞) / 2 ^ 256 ≠ ⊤ := by
-    intros; finiteness
-  have h := ENNReal.toReal_mono (ENNReal.sum_ne_top.mpr hfin)
-    (streamRegion_birthday_aux prims D SplitHashDomain oa n k hn hp cache hidden hno hk)
-  have hs : (∑ j ∈ Finset.range n, ((k + j : ℕ) : ℝ≥0∞) / 2 ^ 256).toReal =
-      (∑ j ∈ Finset.range n, ((k + j : ℕ) : ℝ)) / 2 ^ 256 := by
-    rw [ENNReal.toReal_sum hfin]
-    simp only [ENNReal.toReal_div, ENNReal.toReal_natCast, ENNReal.toReal_pow,
-      ENNReal.toReal_ofNat, Finset.sum_div]
-  rw [hs] at h
-  refine h.trans ?_
-  have hsum : ∀ n : ℕ, 2 * (∑ j ∈ Finset.range n, ((k + j : ℕ) : ℝ)) ≤
-      ((k + n : ℕ) : ℝ) ^ 2 - (k : ℝ) ^ 2 := by
-    intro n
-    induction n with
-    | zero => simp
-    | succ n ih =>
-      rw [Finset.sum_range_succ]
-      simp only [Nat.cast_add, Nat.cast_one] at *
-      nlinarith
-  rw [splitRisk, ← div_div]
-  apply div_le_div_of_nonneg_right _ (by positivity)
-  rw [le_div_iff₀ (by norm_num), mul_comm]
-  exact hsum n
-
 /-! ## The calls of a phase on `worldRoles` in a region -/
-
-section WorldBound
-
-open ThresholdLeanXmssSecurity.RealNetworkALP (PartyCalls)
-open ThresholdLeanXmssSecurity.RealNetworkCLp (LocalStepBound)
-
-variable {E : Type} {ι : Type} {G : OracleSpec ι} {α β : Type} (P : Query C → Prop)
-
-/-- The adversary side spends on the region what its local computation spends. -/
-lemma adversary_regionBound {γ : Type} (oa : OracleComp (LocalSpec C) γ) :
-    ∀ n, IsQueryBoundP oa (SplitRegionCounted P) n →
-      IsQueryBoundP (worldRoles.adversary oa) (WorldRegionCounted P) n := by
-  induction oa using OracleComp.inductionOn with
-  | pure a =>
-    intro n _
-    rw [adversary_pure]
-    exact isQueryBoundP_pure _ _ _
-  | query_bind t k ih =>
-    intro n h
-    have hq : (liftM (OracleSpec.query t) : OracleComp (LocalSpec C) _) =
-        OracleComp.lift (OracleSpec.query t) := rfl
-    rw [isQueryBoundP_query_bind_iff] at h
-    rw [hq, adversary_bind, adversary_query, isQueryBoundP_query_bind_iff]
-    exact ⟨h.1, fun u => ih u _ (h.2 u)⟩
-
-/-- Advancing a party on the free copy spends only its local budget. -/
-theorem free_advance_bind_regionBound (oa : OracleComp (PartySpec C E G) (Option α))
-    (k : Step C E G α → OracleComp (WorldSpec C) β) (extra : ℕ) :
-    ∀ n, IsQueryBoundP oa (PartyCalls (E := E) (G := G) (SplitRegionCounted P)) n →
-      (∀ st b, b ≤ n → LocalStepBound (SplitRegionCounted P) st b →
-        IsQueryBoundP (k st) (WorldRegionCounted P) (extra + b)) →
-      IsQueryBoundP (free (advance oa) >>= k) (WorldRegionCounted P) (extra + n) := by
-  induction oa using OracleComp.inductionOn with
-  | pure a =>
-    intro n _ hk
-    rw [advance_pure, free_pure, pure_bind]
-    exact hk (.done a) n le_rfl trivial
-  | query_bind t f ih =>
-    intro n h hk
-    rw [isQueryBoundP_query_bind_iff] at h
-    rcases t with (q | outbox) | input
-    · have e : free (advance (liftM (OracleSpec.query (Sum.inl (Sum.inl q))) >>= f)) =
-          (liftM ((WorldSpec C).query (.inr q)) : OracleComp (WorldSpec C) _) >>=
-            fun u => free (advance (f u)) := by
-        rw [show (liftM (OracleSpec.query (Sum.inl (Sum.inl q))) : OracleComp (PartySpec C E G) _) =
-          OracleComp.lift (OracleSpec.query (spec := PartySpec C E G) (Sum.inl (Sum.inl q))) from rfl,
-          advance_query_bind, free_bind]
-        rfl
-      rw [e, bind_assoc, isQueryBoundP_query_bind_iff]
-      constructor
-      · by_cases hc : SplitRegionCounted P q
-        · right
-          have hn := h.1.resolve_left (not_not.mpr hc)
-          omega
-        · exact Or.inl hc
-      · intro u
-        have hb : (if PartyCalls (E := E) (G := G) (SplitRegionCounted P) (.inl (.inl q)) then n - 1
-            else n) ≤ n := by
-          split_ifs <;> omega
-        have hi := ih u _ (h.2 u) (fun st b hb' hs => hk st b (hb'.trans hb) hs)
-        apply hi.mono
-        by_cases hc : SplitRegionCounted P q
-        · have hp : PartyCalls (E := E) (G := G) (SplitRegionCounted P) (.inl (.inl q)) := hc
-          have hw : WorldRegionCounted P (.inr q) := hc
-          simp only [hp, hw, ite_true]
-          have hn := h.1.resolve_left (not_not.mpr hp)
-          omega
-        · have hp : ¬ PartyCalls (E := E) (G := G) (SplitRegionCounted P) (.inl (.inl q)) := hc
-          have hw : ¬ WorldRegionCounted P (.inr q) := hc
-          simp only [hp, hw, ite_false]
-          exact le_rfl
-    · change IsQueryBoundP (free (pure (Step.wait outbox f)) >>= k) _ (extra + n)
-      rw [free_pure, pure_bind]
-      apply hk _ n le_rfl
-      simpa [LocalStepBound, PartyCalls] using h.2
-    · change IsQueryBoundP (free (pure (Step.call input f)) >>= k) _ (extra + n)
-      rw [free_pure, pure_bind]
-      apply hk _ n le_rfl
-      simpa [LocalStepBound, PartyCalls] using h.2
-
-/-- Advance the parties on the free copy one by one, with the residual budget of each. -/
-theorem sequenceFin_free_advance_bind_regionBound : ∀ {N : ℕ}
-    (oa : Fin N → OracleComp (PartySpec C E G) (Option α)) (budget : Fin N → ℕ)
-    (_h : ∀ i, IsQueryBoundP (oa i) (PartyCalls (E := E) (G := G) (SplitRegionCounted P)) (budget i))
-    (k : (Fin N → Step C E G α) → OracleComp (WorldSpec C) β) (extra : ℕ),
-    (∀ st (b : Fin N → ℕ), (∀ i, b i ≤ budget i) →
-      (∀ i, LocalStepBound (SplitRegionCounted P) (st i) (b i)) →
-      IsQueryBoundP (k st) (WorldRegionCounted P) (extra + ∑ i, b i)) →
-    IsQueryBoundP ((OverPermutation.sequenceFin fun i => free (advance (oa i))) >>= k)
-      (WorldRegionCounted P) (extra + ∑ i, budget i)
-  | 0, oa, budget, _, k, extra, hk => by
-    simp only [OverPermutation.sequenceFin, pure_bind, Fin.sum_univ_zero, Nat.add_zero]
-    simpa using hk Fin.elim0 Fin.elim0 (fun i => Fin.elim0 i) (fun i => Fin.elim0 i)
-  | N + 1, oa, budget, h, k, extra, hk => by
-    simp only [OverPermutation.sequenceFin, bind_assoc, pure_bind]
-    rw [Fin.sum_univ_succ]
-    have he : extra + (budget 0 + ∑ i : Fin N, budget i.succ) =
-        (extra + ∑ i : Fin N, budget i.succ) + budget 0 := by omega
-    rw [he]
-    refine free_advance_bind_regionBound P (oa 0) _ _ (budget 0) (h 0) (fun st0 b0 hb0 hs0 => ?_)
-    have he' : (extra + ∑ i : Fin N, budget i.succ) + b0 =
-        (extra + b0) + ∑ i : Fin N, budget i.succ := by omega
-    rw [he']
-    refine sequenceFin_free_advance_bind_regionBound (fun i : Fin N => oa i.succ)
-      (fun i => budget i.succ) (fun i => h i.succ) (fun st => k (Fin.cases st0 st)) (extra + b0)
-      (fun st b hb hs => ?_)
-    have hp := hk (Fin.cases st0 st) (Fin.cases b0 b)
-      (fun i => Fin.cases hb0 hb i) (fun i => Fin.cases hs0 hs i)
-    simpa [Fin.sum_univ_succ, Nat.add_assoc] using hp
-
-variable {O Ia : Type} (D : C.Coalition) (A : Adversary C E Ia PEmpty PEmpty)
-    (F : Functionality C PEmpty O PEmpty PEmpty)
-
-lemma stepRound_bind_regionBound (step : ℕ)
-    (hr : ∀ state sent, IsQueryBoundP (A.round state sent) (SplitRegionCounted P) step)
-    (state : A.State) (steps : C.Party → Step C E (CallSpec PEmpty O) α) (budget : C.Party → ℕ)
-    (h : ∀ j, LocalStepBound (SplitRegionCounted P) (steps j) (budget j))
-    (k : (A.State × (C.Party → Step C E (CallSpec PEmpty O) α) × (C.Party → C.Party → Option (Msg E))) →
-      OracleComp (WorldSpec C) β) (extra : ℕ)
-    (hk : ∀ st (b : C.Party → ℕ), (∀ j, b j ≤ budget j) →
-      (∀ j, LocalStepBound (SplitRegionCounted P) (st.2.1 j) (b j)) →
-      IsQueryBoundP (k st) (WorldRegionCounted P) (extra + ∑ j, b j)) :
-    IsQueryBoundP (stepRound worldRoles D A F state steps >>= k) (WorldRegionCounted P)
-      (step + extra + ∑ j, budget j) := by
-  unfold stepRound
-  split_ifs with hcall
-  · obtain ⟨i, -, hi⟩ := hcall.1
-    obtain ⟨e, -⟩ := Option.isSome_iff_exists.mp hi
-    exact e.elim
-  · simp only [bind_assoc, pure_bind]
-    apply (isQueryBoundP_bind (m := extra + ∑ j, budget j)
-      (adversary_regionBound P _ _ (hr _ _)) (fun result _ => ?_)).mono (by omega)
-    have he : (fun j => match steps j with
-        | .done out => pure (Step.done out)
-        | .wait _ resume => if j ∈ D.1 then pure (Step.done none) else
-            worldRoles.honest (advance (resume fun k => if k ∈ D.1 then result.2 k j else
-              (steps k).delivered j))
-        | .call _ _ => pure (Step.done none)) =
-        fun j => free (advance (roundResume D result.2 steps j)) := by
-      funext j
-      cases hs : steps j with
-      | done out => simp only [roundResume, hs]; rfl
-      | call input k => simp only [roundResume, hs]; rfl
-      | wait out k => simp only [roundResume, hs]; split_ifs <;> rfl
-    have hseq := sequenceFin_free_advance_bind_regionBound P
-      (fun j => roundResume D result.2 steps j) budget
-      (ThresholdLeanXmssSecurity.RealNetworkCLp.roundResume_localBound D result.2 steps budget h)
-      (fun st => k (result.1, st, result.2)) extra
-      (fun st b hb hs => hk (result.1, st, result.2) b hb hs)
-    convert (congrArg (fun f : C.Party → OracleComp (WorldSpec C) (Step C E (CallSpec PEmpty O) α) =>
-      IsQueryBoundP (OverPermutation.sequenceFin f >>= fun st => k (result.1, st, result.2))
-        (WorldRegionCounted P) (extra + ∑ j, budget j)) he).mpr hseq using 1
-    congr 2
-    funext j
-    cases steps j <;> rfl
-
-lemma executeRounds_regionBound (step : ℕ)
-    (hr : ∀ state sent, IsQueryBoundP (A.round state sent) (SplitRegionCounted P) step) :
-    ∀ fuel state (steps : C.Party → Step C E (CallSpec PEmpty O) α) (budget : C.Party → ℕ),
-      (∀ j, LocalStepBound (SplitRegionCounted P) (steps j) (budget j)) →
-      IsQueryBoundP (executeRounds worldRoles D A F fuel state steps) (WorldRegionCounted P)
-        (fuel * step + ∑ j, budget j)
-  | 0, state, steps, budget, h => isQueryBoundP_pure _ _ _
-  | fuel + 1, state, steps, budget, h => by
-    unfold executeRounds
-    split_ifs
-    · exact isQueryBoundP_pure _ _ _
-    · refine (stepRound_bind_regionBound P D A F step hr state steps budget h _ (fuel * step)
-        ?_).mono ?_
-      · intro st b hb hs
-        exact executeRounds_regionBound step hr fuel st.1 st.2.1 b hs
-      · simp [Nat.succ_mul, Nat.add_comm, Nat.add_assoc]
-
-/-- A phase on `worldRoles` makes at most `step` calls in the region for each round of the
-adversary, and the calls of the honest programs. -/
-lemma executePhase_regionBound (step : ℕ)
-    (hr : ∀ state sent, IsQueryBoundP (A.round state sent) (SplitRegionCounted P) step)
-    (fuel : ℕ) (state : A.State) (program : C.Party → PartyM C E (CallSpec PEmpty O) α)
-    (budget : C.Party → ℕ)
-    (hp : ∀ j, j ∉ D.1 → IsQueryBoundP (program j).run
-      (PartyCalls (E := E) (G := CallSpec PEmpty O) (SplitRegionCounted P)) (budget j)) :
-    IsQueryBoundP (executePhase worldRoles D A F fuel state program) (WorldRegionCounted P)
-      (fuel * step + ∑ j, budget j) := by
-  unfold executePhase startSteps
-  have he : (fun i => if i ∈ D.1 then pure (Step.done none) else
-      worldRoles.honest (advance (program i).run)) =
-      fun i => free (advance (if i ∈ D.1 then pure none else (program i).run)) := by
-    funext i
-    split_ifs <;> rfl
-  change IsQueryBoundP ((OverPermutation.sequenceFin _) >>= _) _ _
-  rw [he]
-  apply sequenceFin_free_advance_bind_regionBound P _ budget
-  · intro j
-    split_ifs with hj
-    · exact isQueryBoundP_pure _ _ _
-    · exact hp j hj
-  · intro st b hb hs
-    exact executeRounds_regionBound P D A F step hr fuel state st b hs
-
-end WorldBound
 
 /-! ## The premises and the case with split copies -/
 
@@ -744,7 +441,7 @@ attribute [local instance] inhabitedField
 variable (prims : Primitives) (K : Constants C E)
 
 /-- An honest operator accepts the check with split copies only on a collision of the history and
-digest cells. On each outcome of `pilotRun` in `streamWorld` with the premises of `PilotSplit`, an
+digest cells. On each outcome of `pilotRun` in `streamWorld` with the premises of the split case, an
 honest accept implies a collision of these cells in the end cache. -/
 def SplitAcceptCollides : Prop :=
   ∀ (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (step : ℕ),
@@ -761,19 +458,6 @@ def SplitAcceptCollides : Prop :=
         (pilotRun K D net keys prss counts x L tg st)).run (cache, hidden)),
         (∃ i, i ∉ D.1 ∧ z.1.2 i = some ()) → CacheHasCollision (splitRegionCache SplitHashDomain z.2.1)
 
-/-- The calls of `pilotRun` on the history and digest cells. The adversary makes at most `step` of
-them in each of the `checkRounds counts.sum` rounds and the honest operators at most
-`termHashes C`. No call of `pilotRun` programs the hash cache. -/
-def PilotRegionBound : Prop :=
-  ∀ (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (step : ℕ),
-    (∀ st sent, IsQueryBoundP (net.round st sent) Counted step) →
-    ∀ (keys : C.Party → Keys C) (prss : C.Party → PrssKeys C) (counts : List ℕ)
-      (x : C.Party → List (Tuple C)) (L tg : ℕ) (st : net.State),
-      TupleInputs K counts D x →
-      IsQueryBoundP (pilotRun K D net keys prss counts x L tg st) (WorldRegionCounted SplitHashDomain)
-        (checkRounds counts.sum * step + termHashes C) ∧
-      IsQueryBoundP (pilotRun K D net keys prss counts x L tg st) WorldProgramQuery 0
-
 /-- A computation makes no call of a predicate that holds at no call. -/
 lemma isQueryBoundP_zero_of_forall_not {ι' γ : Type} {spec : OracleSpec ι'} (p : ι' → Prop)
     (hp : ∀ t, ¬ p t) (oa : OracleComp spec γ) : IsQueryBoundP oa p 0 := by
@@ -783,39 +467,8 @@ lemma isQueryBoundP_zero_of_forall_not {ι' γ : Type} {spec : OracleSpec ι'} (
     rw [isQueryBoundP_query_bind_iff]
     exact ⟨Or.inl (hp t), fun u => by simpa only [hp t, ite_false] using ih u⟩
 
-omit [Fintype E] [DecidableEq E] in
-/-- `pilotRun` makes at most `step` calls on the history and digest cells in each round of the
-adversary and `2 * C.terms.length` at each honest operator, and no programming call. -/
-theorem pilotRegionBound : PilotRegionBound K := by
-  intro D net step hstep keys prss counts x L tg st _
-  constructor
-  · have hprog : ∀ j, j ∉ D.1 → IsQueryBoundP
-        ((check (G := RealSpec) K (pilotContext keys prss j)
-          (realCheckBuildingBlocks K (pilotContext keys prss j)) (x j)).run' ⟨filledHistory K j (x j), L, tg⟩).run
-        (ThresholdLeanXmssSecurity.RealNetworkALP.PartyCalls (E := E) (G := RealSpec)
-          (SplitRegionCounted SplitHashDomain)) (2 * C.terms.length) := by
-      intro j _
-      have h := ThresholdLeanXmssSecurity.RealNetworkCLp.realCheck_split (G := RealSpec) K
-        (pilotContext keys prss j) (x j) ⟨filledHistory K j (x j), L, tg⟩
-      unfold StateT.run'
-      rw [map_eq_bind_pure_comp]
-      exact (ThresholdLeanXmssSecurity.RealNetworkCLp.SplitPartyBound.bind h (m := 0)
-        (fun _ => isQueryBoundP_pure _ _ _)).mono (by omega)
-    have h := executePhase_regionBound SplitHashDomain D net noFunctionality step
-      (fun s sent => counted_splitRegionBound SplitHashDomain (hstep s sent))
-      (checkRounds counts.sum) st _ (fun _ => 2 * C.terms.length) hprog
-    refine h.mono ?_
-    have hsum : ∑ _j : C.Party, 2 * C.terms.length = termHashes C := by
-      simp only [Finset.sum_const, Finset.card_univ, Fintype.card_fin, smul_eq_mul, termHashes,
-        check_terms_length, termCount]
-      ring
-    omega
-  · exact ThresholdLeanXmssSecurity.executePhase_free WorldProgramQuery (fun _ h => h) D net
-      noFunctionality _ st _ fun i _ => isQueryBoundP_zero_of_forall_not _ (by
-        rintro ((t | t) | t) <;> simp [ThresholdLeanXmssSecurity.PartyFree, WorldProgramQuery]) _
-
 /-- The trace facts of an accepted check. On each outcome of `pilotRun` in `streamWorld` with the
-premises of `PilotSplit` where an honest operator accepts, there are histories `hist` and digest rows
+premises of the split case where an honest operator accepts, there are histories `hist` and digest rows
 `ds` of the honest operators such that
 
 * each history of an honest operator extends its `filledHistory`,
@@ -870,31 +523,6 @@ theorem splitAcceptCollides_of_evidence (he : SplitAcceptEvidence prims K) :
     (by simpa [splitRegionCache, SplitHashDomain] using hda)
     (by simpa [splitRegionCache, SplitHashDomain] using hdb)
 
-omit [Fintype E] [DecidableEq E] in
-/-- The case of the pilot with split copies follows from `SplitAcceptCollides` and
-`PilotRegionBound` by the birthday bound in `streamWorld`. -/
-theorem pilotSplit_of_premises (hc : SplitAcceptCollides prims K) (hb : PilotRegionBound K) :
-    PilotSplit prims K := by
-  intro D net step hstep keys prss counts x L tg st cache hidden seen expansionKeys salts split
-    hx hsplit hagree hfresh hcache
-  obtain ⟨hregion, hprog⟩ := hb D net step hstep keys prss counts x L tg st hx
-  unfold pilotOutputs pilotSplitError
-  rw [StateT.run'_eq, prEvent_map]
-  refine (ENNReal.toReal_mono (prEvent_ne_top _)
-    (prEvent_mono_of_support _ _ _ (hc D net step hstep keys prss counts x L tg st cache hidden
-      seen expansionKeys salts split hx hsplit hagree hfresh hcache))).trans ?_
-  exact streamRegion_birthday_real prims D _ _ _ hregion hprog cache hidden hcache.2.2.2 hcache.2.2.1
-
-omit [Fintype E] [DecidableEq E] in
-/-- The case of the pilot with split copies from `SplitAcceptCollides`, with `pilotRegionBound`. -/
-theorem pilotSplit_of_accept (hc : SplitAcceptCollides prims K) : PilotSplit prims K :=
-  pilotSplit_of_premises prims K hc (pilotRegionBound K)
-
-omit [DecidableEq E] in
-/-- The case of the pilot with split copies from the trace facts `SplitAcceptEvidence`. -/
-theorem pilotSplit_of_evidence (he : SplitAcceptEvidence prims K) : PilotSplit prims K :=
-  pilotSplit_of_accept prims K (splitAcceptCollides_of_evidence prims K he)
-
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 
 end
@@ -905,10 +533,3 @@ end
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotRun_split
 
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSplit_of_premises' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSplit_of_premises
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSplit_of_evidence' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.pilotSplit_of_evidence

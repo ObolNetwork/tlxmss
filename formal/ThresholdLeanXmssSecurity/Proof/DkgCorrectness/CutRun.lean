@@ -193,15 +193,7 @@ def cutRun (k : ℕ) (i : C.Party) (keys : Keys C) (jobs : List Job) : CutM K (O
     if tag = k then cutBatch K circuits settings ctx keys.parameter js
     else CutM.lift (realBatch K circuits settings.mode ctx keys.parameter js)) jobs
 
-/-- The outcome of a program that stops at a check. -/
-abbrev CutOutcome (C : Committee) :=
-  Option TreeOutput ⊕ (CheckPoint C × (RunState C → PartyM C E RealSpec (Option TreeOutput)))
-
 variable (prims : Primitives) (runLimit : ℕ) (budget : StartBudget)
-
-/-- Each honest operator stops at the start of the check in an outcome of the prefix. -/
-def AllStopped (D : C.Coalition) (outcomes : C.Party → Option (CutOutcome (E := E) C)) : Prop :=
-  ∀ i, i ∉ D.1 → ∃ point rest, outcomes i = some (.inr (point, rest))
 
 /-- An accepted check of batch `k` with a wrong tuple or split copies, from a start with fresh
 streams, with no global event at the start of the check and no collision of two history and digest
@@ -211,11 +203,6 @@ def CheckBad (D : C.Coalition) {σ : Type}
   ∃ c out, r = (some c, some out) ∧ (∃ i, i ∉ D.1 ∧ out.1.2 i = some ()) ∧
     (WrongTuple D c.x ∨ ¬ MultVerifyAgree D (honestTuples D c.x)) ∧ StreamsFresh D c.L c.prss c.world.2 ∧
     ¬ GlobalEvent c.world ∧ ¬ DomainCollision SplitHashDomain out.2.1
-
-/-- The error of a run of `tree` whose PRSS setup repeats the derivation input of a hidden key, with
-at most `budget.hiddenKeys` keys under each name at the start of the run. -/
-def freshErrorAt (C : Committee) (tree : Tree) : ℝ :=
-  (treeSetups tree * prssKeyCount C * (budget.hiddenKeys + treeSetups tree) : ℕ) / 2 ^ 256
 
 /-! ## The hops of a run -/
 

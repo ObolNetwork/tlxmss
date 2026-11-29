@@ -14,10 +14,10 @@ import LeanXmss.Bytes
 # The charged output events of the signing core
 
 This module bounds the charged output events of the signing core by expected source costs. It holds
-the charging lemma `probEvent_le_chargedCost`, the domain separation of the hash inputs, the message
+the domain separation of the hash inputs, the message
 ledger and the round-2 receipts of the signing oracles, and the canonical commitments and top trees
-of a run. `SigningCoreProof.HiddenCoreAt` uses two units `2 ^ -128` for each call, and the example
-at the end of the module rules out one.
+of a run. The example at the end of the module rules out a bound of one unit `2 ^ -128` for each
+call.
 -/
 
 set_option pp.deepTerms false
@@ -34,86 +34,8 @@ open ThresholdLeanXmss SigningCostProof
 namespace SigningGuessProof
 attribute [local irreducible] MonadAttach.support
 
-/-- A potential that starts at zero and pays at most `ε * cost` at each query
-bounds the probability of any final event that makes it at least one. -/
-theorem probEvent_le_chargedCost
-    {ι : Type} {spec : OracleSpec ι} {α σ : Type}
-    (impl : QueryImpl spec (StateT σ ProbComp))
-    (Inv : σ → Prop)
-    (hinv : ∀ t s, Inv s → ∀ r ∈ support ((impl t).run s), Inv r.2)
-    (potential : σ → ℝ≥0∞) (bad : σ → Prop)
-    (hbad : ∀ s, bad s → 1 ≤ potential s)
-    (cost : spec.Domain → σ → ℝ≥0∞) (ε : ℝ≥0∞)
-    (hstep : ∀ t s, Inv s →
-      ∑' r, Pr{let z ← (impl t).run s}[z = r] * potential r.2 ≤
-        potential s + ε * cost t s)
-    (oa : OracleComp spec α) (s : σ) (hs : Inv s)
-    (hzero : potential s = 0) :
-    Pr{let r ← (simulateQ impl oa).run s}[bad r.2] ≤
-      ε * XmssSecurity.expectedSimulatedCost impl cost oa s := by
-  refine (le_of_eq_of_le (one_mul _).symm
-    (XmssSecurity.const_mul_probEvent_le_expectedFinal impl potential bad 1 hbad oa s)).trans ?_
-  have h := XmssSecurity.expectedFinal_le impl hinv potential
-    (fun t s => ε * cost t s) hstep oa s hs
-  simpa only [hzero, zero_add, XmssSecurity.expectedSimulatedCost_const_mul] using h
-
 abbrev LoggedState (C : Committee) :=
   (HashCache C × ℕ) × QueryLog (WorldSpec C)
-
-/-- Logging a call increases its accumulated cost by exactly that call's cost. -/
-theorem logged_step_cost {C : Committee} (prims : Primitives)
-    (cost : (WorldSpec C).Domain → ℕ) (t : (WorldSpec C).Domain)
-    (s : LoggedState C) :
-    (∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] *
-      (SigningGuessLaneProof.logCost cost r.2.2 : ℝ≥0∞)) =
-      (SigningGuessLaneProof.logCost cost s.2 : ℝ≥0∞) + cost t := by
-  refine OracleComp.tsum_prEvent_mul_of_const_on_support _ fun r hr => ?_
-  rw [SigningHitLaneProof.loggedImpl_log prims t s r hr]
-  simp [SigningGuessLaneProof.logCost, QueryLog.logQuery, QueryLog.singleton]
-
-/-- Recursive expected query cost is exactly the expectation of the accumulated log cost. -/
-theorem logged_expectedCost_eq {C : Committee} (prims : Primitives) {α : Type}
-    (cost : (WorldSpec C).Domain → ℕ) (oa : OracleComp (WorldSpec C) α)
-    (s : LoggedState C) :
-    (SigningGuessLaneProof.logCost cost s.2 : ℝ≥0∞) +
-      XmssSecurity.expectedSimulatedCost (loggedImpl prims) (fun t _ => cost t) oa s =
-    XmssSecurity.expectedFinal (loggedImpl prims)
-      (fun s => SigningGuessLaneProof.logCost cost s.2) oa s := by
-  apply le_antisymm
-  · exact XmssSecurity.expectedFinal_ge (loggedImpl prims)
-      (Inv := fun _ => True) (fun _ _ _ _ _ => trivial)
-      (fun s => SigningGuessLaneProof.logCost cost s.2) (fun t _ => cost t)
-      (fun t s _ => (logged_step_cost prims cost t s).ge) oa s trivial
-  · exact XmssSecurity.expectedFinal_le (loggedImpl prims)
-      (Inv := fun _ => True) (fun _ _ _ _ _ => trivial)
-      (fun s => SigningGuessLaneProof.logCost cost s.2) (fun t _ => cost t)
-      (fun t s _ => (logged_step_cost prims cost t s).le) oa s trivial
-
-/-- The signing budget bounds the recursive expected cost of the logged run. -/
-theorem loggedRun_expectedCost_le {C : Committee} (prims : Primitives)
-    (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) (q : ℕ)
-    (hq : ∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q) :
-    XmssSecurity.expectedSimulatedCost (loggedImpl prims)
-      (fun t _ => SeedHitProof.signCost t) (SigningDescentProof.finalRun A x)
-      ((∅, 0), []) ≤ q := by
-  have heq := logged_expectedCost_eq prims SeedHitProof.signCost
-    (SigningDescentProof.finalRun A x) ((∅, 0), [])
-  simp only [SigningGuessLaneProof.logCost, List.map_nil, List.sum_nil, Nat.cast_zero,
-    zero_add] at heq
-  rw [heq, XmssSecurity.expectedFinal]
-  change (∑' r, Pr{let z ← loggedRun prims A x}[z = r] *
-    (SigningGuessLaneProof.logCost SeedHitProof.signCost r.2.2 : ℝ≥0∞)) ≤ q
-  calc
-    _ ≤ ∑' r, Pr{let z ← loggedRun prims A x}[z = r] * (q : ℝ≥0∞) := by
-      refine tsum_le_tsum fun r => ?_
-      by_cases hr : r ∈ support (loggedRun prims A x)
-      · refine mul_le_mul_right ?_ _
-        rw [← SigningGuessLaneProof.loggedRun_count_eq prims A x r hr]
-        exact_mod_cast SigningGuessLaneProof.loggedRun_count_le prims A x q hq r hr
-      · simp [prEvent_eq_zero_of_not_mem_support _ hr]
-    _ ≤ q := by
-      rw [ENNReal.tsum_mul_right]
-      exact mul_le_of_le_one_left bot_le (OracleComp.tsum_prEvent_le_one _)
 
 /-- An encoded address can be recovered without inspecting its variable payload. -/
 theorem address_eq_of_input_eq (P : HashSig.PublicParameter)
@@ -501,128 +423,6 @@ theorem signCodeword_some_commitment {C : Committee} (prims : Primitives)
   · simp [E_pure] at hs
   · simpa only [not_not] using ‹¬HashSig.truncateHash
       (h (.hash (commitmentInput P e candidate))) ≠ commitment›
-
-section ShareFibers
-
-open Classical TprfSecurityProof TprfCorrectnessProof
-
-variable {C : Committee}
-  (records : List (EvalRecord C)) (D : Finset C.Party)
-  (hidden : Finset Point) (Tstar : C.Term)
-
-variable (hT : D ⊆ Tstar.1)
-  (hinv : ∀ x ∈ hidden, ∀ message, (D ∪ recordQueriers records x message).card ≤ C.t - 1)
-  (reads : List (Slot C × HashSig.HashOutput))
-  (hreads : ∀ r ∈ reads, Revealed D (slotKey r.1))
-
-include hT hinv hreads
-
-end ShareFibers
-
-section ShareRefresh
-
-open Classical TprfSecurityProof
-
-variable {C : Committee}
-
-/-- Install one prescribed PRF value by shifting its missing term and the
-private masks that preserve previously returned shares. -/
-def refreshShareTable (records : List (EvalRecord C)) (D : Finset C.Party)
-    (Tstar : C.Term) (x : Point) (ω : Slot C → HashSig.HashOutput)
-    (value : TprfCorrectnessProof.XorDigest) : Slot C → HashSig.HashOutput :=
-  shiftTable records D {x} Tstar (fun _ => prfSum ω x + value) ω
-
-/-- The table constraints retained by an adaptive share computation. Released
-values are supplied by a fixed PRF function, jointly with the public forest. -/
-structure ShareViewData (C : Committee) where
-  records : List (EvalRecord C)
-  reads : List (Slot C × HashSig.HashOutput)
-  released : Finset Point
-
-namespace ShareViewData
-
-
-def release (v : ShareViewData C) (x : Point) : ShareViewData C :=
-  { v with released := insert x v.released }
-
-/-- The remaining coordinates are still below threshold. Earlier releases
-need not satisfy a threshold restriction. -/
-structure Safe (v : ShareViewData C) where
-  corrupt : Finset C.Party
-  missing : C.Term
-  subset_missing : corrupt ⊆ missing.1
-  quorum : ∀ x ∉ v.released, ∀ message,
-    (corrupt ∪ recordQueriers v.records x message).card ≤ C.t - 1
-  reads_revealed : ∀ r ∈ v.reads, Revealed corrupt (slotKey r.1)
-
-/-- A release only needs hiding at the coordinate currently installed. -/
-structure ReleaseSafe (v : ShareViewData C) (x : Point) where
-  corrupt : Finset C.Party
-  missing : C.Term
-  subset_missing : corrupt ⊆ missing.1
-  quorum : ∀ message, (corrupt ∪ recordQueriers v.records x message).card ≤ C.t - 1
-  reads_revealed : ∀ r ∈ v.reads, Revealed corrupt (slotKey r.1)
-
-def install (v : ShareViewData C) (x : Point) (h : v.ReleaseSafe x)
-    (ω : Slot C → HashSig.HashOutput) (value : TprfCorrectnessProof.XorDigest) :=
-  refreshShareTable v.records h.corrupt h.missing x ω value
-
-/-- An ordinary observation only adds its answer to the retained share view.
-This condition is independent of the hidden PRF function. -/
-def Observation {β : Type} (v : ShareViewData C) (next : β → ShareViewData C)
-    (g : (Slot C → HashSig.HashOutput) → β) : Prop :=
-  (∀ b, (next b).released = v.released) ∧ ∀ b ω,
-    TprfSecurityProof.Consistent (next b).records (next b).reads ∅ (fun _ => 0) ω ↔
-      TprfSecurityProof.Consistent v.records v.reads ∅ (fun _ => 0) ω ∧ g ω = b
-
-end ShareViewData
-
-/-- A compositional proof interface for adaptive share observations and
-releases. The release operation is internal to the simulation; its permission
-must be established from the signing state when this interface is instantiated. -/
-inductive ShareProgram (C : Committee) (points : Finset Point) : ShareViewData C → Type → Type 1
-  | pure {v : ShareViewData C} {α : Type} (a : α) (safe : v.Safe)
-      (subset : v.released ⊆ points) : ShareProgram C points v α
-  | finish {v : ShareViewData C} {α : Type}
-      (result : (Slot C → HashSig.HashOutput) → α) (released : v.released = points) :
-      ShareProgram C points v α
-  | observe {v : ShareViewData C} {α β : Type} [Fintype β] [DecidableEq β]
-      (g : (Slot C → HashSig.HashOutput) → β) (nextView : β → ShareViewData C)
-      (view : v.Observation nextView g)
-      (next : ∀ b, ShareProgram C points (nextView b) α) : ShareProgram C points v α
-  | release {v : ShareViewData C} {α : Type} (x : Point) (inPoints : x ∈ points)
-      (fresh : x ∉ v.released) (safe : v.ReleaseSafe x)
-      (next : TprfCorrectnessProof.XorDigest → ShareProgram C points (v.release x) α) :
-      ShareProgram C points v α
-  | probe {v : ShareViewData C} {α : Type} (x : Point) (inPoints : x ∈ points)
-      (target : XmssSecurity.Digest)
-      (next : ShareProgram C points v α) : ShareProgram C points v α
-  | encoding {v : ShareViewData C} {α : Type} (key : XmssSecurity.LeafIndex) (sign : Bool)
-      (next : XmssSecurity.HashOutput → ShareProgram C points v α) : ShareProgram C points v α
-  | sample {v : ShareViewData C} {α β : Type} (computation : ProbComp β)
-      (next : β → ShareProgram C points v α) : ShareProgram C points v α
-
-namespace ShareProgram
-
-variable {points : Finset Point} {v : ShareViewData C} {α : Type}
-
-noncomputable def run (simulated : Bool) (values : Point → TprfCorrectnessProof.XorDigest) :
-    {v : ShareViewData C} → ShareProgram C points v α →
-      (Slot C → HashSig.HashOutput) → ProbComp α
-  | _, .pure a _ _, _ => Pure.pure a
-  | _, .finish result _, ω => Pure.pure (result ω)
-  | _, @ShareProgram.observe _ _ _ _ _β _instF _instD g _ _ next, ω =>
-      run simulated values (next (g ω)) ω
-  | v, .release x _ _ h next, ω => run simulated values (next (values x))
-      (if simulated then v.install x h ω (values x) else ω)
-  | _, .probe _ _ _ next, ω => run simulated values next ω
-  | _, .encoding _ _ next, ω =>
-      XmssSecurity.uniformHashOutput >>= fun answer => run simulated values (next answer) ω
-  | _, .sample m next, ω => m >>= fun b => run simulated values (next b) ω
-
-end ShareProgram
-
-end ShareRefresh
 
 section PrivateForest
 
@@ -2637,55 +2437,6 @@ def structuralHitPotential (prims : Primitives) (A : TsigAdversary C)
     (SigningHitProof.ForestExceptionAt prims x b)
     (.inr (.inr (.inl (SigningHitProof.topGateInput x T b)))) s
 
-theorem structuralHitPotential_zero (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) (T : C.Term) :
-    structuralHitPotential prims A x T loggedInit = 0 := by
-  simp [structuralHitPotential, SigningHitProof.completionPotential_empty,
-    SigningHitProof.gatedContinuation, SigningHitProof.GateSeen, loggedInit]
-
-set_option backward.isDefEq.respectTransparency false in
-theorem structuralHitPotential_step (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) (T : C.Term)
-    (hgate : ∀ b s, SigningHitProof.RawReachable prims s →
-      ¬SigningHitProof.GateSeen (.inr (.inr (.inl (SigningHitProof.topGateInput x T b)))) s.2 →
-      (∑' r, Pr{let z ← (loggedImpl prims (.inr (.inr (.inl (SigningHitProof.topGateInput x T b))))).run s}[z = r] *
-        SigningHitProof.continuationReserve prims (SigningDescentProof.finalRun A x)
-          (SigningHitProof.ForestExceptionAt prims x b) r.2) ≤ (2 ^ 128 : ℝ≥0∞)⁻¹)
-    (t : (WorldSpec C).Domain) (s : LoggedState C)
-    (hs : SigningHitProof.RawReachable prims s) (ht : ¬IsProgram t) :
-    ∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] * structuralHitPotential prims A x T r.2 ≤
-      structuralHitPotential prims A x T s +
-        (structuralHitCost x T t : ℝ≥0∞) * (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  let gate : XmssSecurity.TopIndex → (WorldSpec C).Domain :=
-    fun b => .inr (.inr (.inl (SigningHitProof.topGateInput x T b)))
-  have hinj : Function.Injective gate := by
-    intro b c h
-    exact SigningHitProof.topGateInput_injective x T (Sum.inl.inj (Sum.inr.inj (Sum.inr.inj h)))
-  have hc := cachePotential_domain_step prims (SigningHitProof.forestRelevant x.1)
-    (SigningHitProof.completionPotential (SigningHitProof.forestRelevant x.1)
-      (SigningHitProof.forestCompletion x))
-    (SigningHitProof.completionPotential_randomOracle_step _ _
-      (SigningHitProof.forestCompletion_reads x)) t s ht
-  have hg := SigningHitProof.gatedContinuation_sum_step prims
-    (SigningDescentProof.finalRun A x) (SigningHitProof.ForestExceptionAt prims x)
-    gate hinj t s (2 ^ 128 : ℝ≥0∞)⁻¹
-    (fun b hb he => by subst t; exact hgate b s hs hb)
-  by_cases hex : ∃ b, t = gate b
-  · simp only [ite_eq_left hex] at hg
-    dsimp only [gate] at hex hg
-    simp only [structuralHitPotential, mul_add, tsum_add]
-    refine (add_le_add hc hg).trans_eq ?_
-    simp only [structuralHitCost, ite_eq_left hex, Nat.cast_add, Nat.cast_one, add_mul, one_mul]
-    exact add_add_add_comm (SigningHitProof.completionPotential
-      (SigningHitProof.forestRelevant x.1) (SigningHitProof.forestCompletion x) s.1.1) _ _ _
-  · simp only [ite_eq_right hex, add_zero] at hg
-    dsimp only [gate] at hex hg
-    simp only [structuralHitPotential, mul_add, tsum_add]
-    refine (add_le_add hc hg).trans_eq ?_
-    simp only [structuralHitCost, ite_eq_right hex, add_zero]
-    exact add_right_comm (SigningHitProof.completionPotential
-      (SigningHitProof.forestRelevant x.1) (SigningHitProof.forestCompletion x) s.1.1) _ _
-
 theorem structuralHitPotential_terminal (prims : Primitives) (A : TsigAdversary C)
     (x : SigningSecurityProof.Keys3 C) (T : C.Term)
     (z : ((Bool × Bool) × Option (TopTree × TsigState C × LeanXmss.Forgery)) × LoggedState C)
@@ -2735,51 +2486,6 @@ theorem guarded_domain_step (prims : Primitives) (Inv : LoggedState C → Prop)
     gcongr
     simp only [guarded]
     split_ifs <;> simp
-
-/-- A refinement of the closed hit lane under its original hypotheses. The source cost is
-zero on commitment calls and on encoding calls, on both oracle copies. -/
-theorem hit_bound_structural_cost (prims : Primitives) (A : TsigAdversary C)
-    (q : ℕ) (x : SigningSecurityProof.Keys3 C)
-    (hx : x ∈ support (TprfSecurityProof.keyGen3 (C := C)))
-    (hkeys : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
-    (hq : ∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q)
-    (hsmall : q < 2 ^ 127) :
-    ∃ T : C.Term, Pr{let z ← SigningDescentProof.exposedRun prims A x}[WinHit prims x z] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * XmssSecurity.expectedSimulatedCost (loggedImpl prims)
-        (fun t _ => structuralHitCost x T t) (SigningDescentProof.finalRun A x) loggedInit := by
-  obtain ⟨T, hT⟩ := SigningHitProof.keyGateBound prims A q x hx hkeys hq hsmall
-  refine ⟨T, ?_⟩
-  let f := structuralHitPotential prims A x T
-  let Inv : LoggedState C → Prop := fun s => ¬Programmed s.2 → SigningHitProof.RawReachable prims s
-  have hi : Inv loggedInit := fun _ => .initial
-  have hinv : ∀ t s, Inv s → ∀ r ∈ support ((loggedImpl prims t).run s), Inv r.2 := by
-    intro t s hs r hr hn
-    have hn' : ¬Programmed s.2 ∧ ¬IsProgram t := by
-      rw [loggedImpl_log prims t s r hr, programmed_logQuery, not_or] at hn
-      exact hn
-    exact .step t s (hs hn'.1) hn'.2 r hr
-  have hstep := guarded_domain_step prims Inv f
-    (fun t => (2 ^ 128 : ℝ≥0∞)⁻¹ * structuralHitCost x T t)
-    (fun t s hs hn ht => by
-      simpa only [mul_comm] using structuralHitPotential_step prims A x T hT t s (hs hn) ht)
-  have hf := XmssSecurity.expectedFinal_le (loggedImpl prims) hinv (guarded f)
-    (fun t _ => (2 ^ 128 : ℝ≥0∞)⁻¹ * structuralHitCost x T t)
-    (fun t s hs => hstep t s (fun _ => hs)) (SigningDescentProof.finalRun A x) loggedInit hi
-  have hz : guarded f loggedInit = 0 := by
-    rw [guarded, ite_eq_right (show ¬Programmed (loggedInit (C := C)).2 by simp [loggedInit, Programmed])]
-    exact structuralHitPotential_zero prims A x T
-  rw [hz, zero_add, XmssSecurity.expectedSimulatedCost_const_mul] at hf
-  refine le_trans ?_ hf
-  rw [SigningHitLaneProof.winHit_logged, OracleComp.prEvent_eq_tsum_ite, XmssSecurity.expectedFinal]
-  apply tsum_le_tsum
-  intro z
-  by_cases hz : z ∈ support (loggedRun prims A x)
-  · by_cases hw : WinHit prims x (z.1, z.2.1)
-    · simp only [hw, ite_true, guarded, ite_eq_right (noProgramQuery prims C A x z hz)]
-      simpa only [mul_one, loggedRun, loggedInit, f] using mul_le_mul_right
-        (structuralHitPotential_terminal prims A x T z hz hw) (Pr{let y ← loggedRun prims A x}[y = z])
-    · simp [hw]
-  · simp [prEvent_eq_zero_of_not_mem_support _ hz]
 
 theorem commitment_ne_modelHash (P P' : HashSig.PublicParameter) (e : LeanXmss.KeyIndex)
     (candidate : HashSig.Digest) (domain : XmssSecurity.HashDomain) (payload : HashSig.HashInput) :
@@ -2878,32 +2584,6 @@ def sourceExpectedCost (prims : Primitives) (A : TsigAdversary C)
     (x : SigningSecurityProof.Keys3 C) (cost : (WorldSpec C).Domain → ℕ) : ℝ≥0∞ :=
   XmssSecurity.expectedSimulatedCost (loggedImpl prims) (fun t _ => cost t)
     (SigningDescentProof.finalRun A x) loggedInit
-
-theorem sourceExpectedCost_mono (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) (left right : (WorldSpec C).Domain → ℕ)
-    (hle : ∀ t, left t ≤ right t) :
-    sourceExpectedCost prims A x left ≤ sourceExpectedCost prims A x right := by
-  apply XmssSecurity.expectedSimulatedCost_mono
-  intro t s
-  exact_mod_cast hle t
-
-theorem sourceExpectedCost_add (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) (left right : (WorldSpec C).Domain → ℕ) :
-    sourceExpectedCost prims A x (fun t => left t + right t) =
-      sourceExpectedCost prims A x left + sourceExpectedCost prims A x right := by
-  simp only [sourceExpectedCost, Nat.cast_add, XmssSecurity.expectedSimulatedCost_add]
-
-/-- The refined hit lane leaves both commitment and digest charges available,
-with the real game's supported cap and no additional budget assumption. -/
-theorem source_output_costs_le (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) (T : C.Term) (q : ℕ)
-    (hq : ∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q) :
-    sourceExpectedCost prims A x (structuralHitCost x T) +
-      sourceExpectedCost prims A x commitmentCost +
-      sourceExpectedCost prims A x SigningGuessLaneProof.digestCost ≤ q := by
-  rw [← sourceExpectedCost_add, ← sourceExpectedCost_add]
-  exact (sourceExpectedCost_mono prims A x _ _ (structural_commitment_digest_cost_le x T)).trans
-    (loggedRun_expectedCost_le prims A x q hq)
 
 end StructuralCharge
 
@@ -3552,46 +3232,6 @@ theorem topPartnerPotential_terminal (x : SigningSecurityProof.Keys3 C) (cache :
     SigningHitProof.completionPotential (topDigestInput x.1 b) (canonicalTopCompletion x b) cache)
       (fun _ _ => zero_le) (Finset.mem_univ key)
 
-open SigningHitLaneProof in
-/-- A cache potential for a fixed completion can charge its own raw domain in
-the actual signing source. Programming is guarded until the source's proved
-no-programming invariant removes the guard at the end. -/
-theorem cachePotential_bound_source (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) (relevant : Query C → Prop)
-    (f : HashCache C → ℝ≥0∞) (event : HashCache C → Prop)
-    (hzero : f ∅ = 0)
-    (hterminal : ∀ cache, event cache → 1 ≤ f cache)
-    (hhash : ∀ input cache,
-      ∑' r, Pr{let z ← ((Query C →ₒ HashSig.HashOutput).randomOracle input).run cache}[z = r] * f r.2 ≤
-        f cache + if relevant input then (2 ^ 128 : ℝ≥0∞)⁻¹ else 0) :
-    Pr{let r ← SigningDescentProof.exposedRun prims A x}[event r.2.1] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * sourceExpectedCost prims A x (rawDomainCost relevant) := by
-  let potential : LoggedState C → ℝ≥0∞ := fun s => f s.1.1
-  let bad : LoggedState C → Prop := fun s => event s.1.1 ∧ ¬Programmed s.2
-  have hbad : ∀ s, bad s → 1 ≤ guarded potential s := by
-    intro s hs
-    rw [guarded, ite_eq_right hs.2]
-    exact hterminal _ hs.1
-  have hstep : ∀ t s, True →
-      ∑' r, Pr{let z ← (loggedImpl prims t).run s}[z = r] * guarded potential r.2 ≤
-        guarded potential s + (2 ^ 128 : ℝ≥0∞)⁻¹ * (rawDomainCost relevant t : ℝ≥0∞) := by
-    intro t s _
-    apply guarded_domain_step prims (fun _ => True) potential
-      (fun t => (2 ^ 128 : ℝ≥0∞)⁻¹ * (rawDomainCost relevant t : ℝ≥0∞)) _ t s (fun _ => trivial)
-    intro t s _ _ ht
-    simpa only [potential, mul_comm] using cachePotential_domain_step prims relevant f hhash t s ht
-  have hz : guarded potential (loggedInit (C := C)) = 0 := by
-    simp [guarded, potential, loggedInit, Programmed, hzero]
-  have hb := probEvent_le_chargedCost (loggedImpl prims) (fun _ => True)
-    (fun _ _ _ _ _ => trivial) (guarded potential) bad hbad
-    (fun t _ => (rawDomainCost relevant t : ℝ≥0∞)) (2 ^ 128 : ℝ≥0∞)⁻¹ hstep
-    (SigningDescentProof.finalRun A x) loggedInit trivial hz
-  refine le_trans ?_ hb
-  rw [← loggedRun_forget, prEvent_map]
-  apply prEvent_mono_of_support
-  intro r hr hevent
-  exact ⟨hevent, noProgramQuery prims C A x r hr⟩
-
 theorem topDigest_rawCost_le (parameter : HashSig.PublicParameter) (t : (WorldSpec C).Domain) :
     rawDomainCost (anyTopDigestInput parameter) t ≤
       SigningGuessLaneProof.digestCost t := by
@@ -3843,25 +3483,6 @@ theorem commitment_rawCost_le (P : HashSig.PublicParameter) (t : (WorldSpec C).D
     · simp [rawDomainCost, hd]
   · simp [rawDomainCost, RawCommitmentInput]
 
-/-- The commitment-output lane is charged in the same source frame as
-structural hits and top partners. -/
-theorem alternativeCommitment_bound_source (prims : Primitives) (A : TsigAdversary C)
-    (x : SigningSecurityProof.Keys3 C) :
-    Pr{let r ← SigningDescentProof.exposedRun prims A x}[AlternativeCommitment x.2.1 x.1 r.2.1] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * sourceExpectedCost prims A x commitmentCost := by
-  have h := cachePotential_bound_source prims A x (RawCommitmentInput x.1)
-    (SigningHitProof.completionPotential (RawCommitmentInput x.1) (commitmentCompletion x.2.1 x.1))
-    (AlternativeCommitment x.2.1 x.1)
-    (by exact SigningHitProof.completionPotential_empty _ _)
-    (by intro cache hh
-        exact le_of_eq (SigningHitProof.completionPotential_terminal _ _ cache
-          (alternativeCommitment_completed x.2.1 x.1 cache hh)).symm)
-    (by intro input cache
-        exact SigningHitProof.completionPotential_randomOracle_step _ _
-          (SigningHitProof.recordedCompletion_reads _ _ _) input cache)
-  exact h.trans (mul_le_mul_right
-    (sourceExpectedCost_mono prims A x _ _ (commitment_rawCost_le x.1)) _)
-
 /-- The first unit uses disjoint source domains. The event itself need not
 be disjoint internally; the complementary winning event below is disjoint. -/
 def ChargedOutput (prims : Primitives) (x : SigningSecurityProof.Keys3 C) (r : Outcome C) : Prop :=
@@ -3874,10 +3495,7 @@ end SigningGuessProof
 /-!
 ## The signing core uses two units for each call, and the example rules out one
 
-`hit_bound_structural_cost`, `alternativeCommitment_bound_source` and
-`SigningPartnerLinkProof.resolvedTopPartner_bound_topDigest`, with `source_output_costs_le`, bound
-`ChargedOutput` by one unit `2 ^ -128` for each call. `SigningLinkPaidProof.chargedLane_bound_oneRun`
-also bounds the R1 hit in the same unit. `HiddenCoreAt` has the bound `signingHashError q`.
+The lemmas below bound parts of `ChargedOutput` by one unit `2 ^ -128` for each call.
 
 The example below is a mathematical counterexample and not a Lean proof. It shows that one unit
 does not bound the guess and partner wins together. Let `N = 2 ^ 128`, `M = 2 ^ 120`, `B = 2 ^ 90`.
@@ -3906,14 +3524,6 @@ the layer, the opening and the message of an input. `bound_message_unique` fixes
 -/
 
 end ThresholdLeanXmssSecurity
-
-/--
-info: 'ThresholdLeanXmssSecurity.SigningGuessProof.loggedRun_expectedCost_le' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms ThresholdLeanXmssSecurity.SigningGuessProof.loggedRun_expectedCost_le
 
 /--
 info: 'ThresholdLeanXmssSecurity.SigningGuessProof.openingMatch_of_runs' depends on axioms: [propext,
@@ -3955,17 +3565,9 @@ info: 'ThresholdLeanXmssSecurity.SigningGuessProof.rawCommitmentForest_support' 
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.SigningGuessProof.ReceiptRuns.selected
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.hit_bound_structural_cost' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningGuessProof.hit_bound_structural_cost
-
 /-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.structural_commitment_digest_cost_le' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.SigningGuessProof.structural_commitment_digest_cost_le
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.source_output_costs_le' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningGuessProof.source_output_costs_le
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.recordReads_supported' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
@@ -3986,10 +3588,6 @@ info: 'ThresholdLeanXmssSecurity.SigningGuessProof.rawCommitmentForest_support' 
 /-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.topPartner_resolved' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.SigningGuessProof.topPartner_resolved
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.alternativeCommitment_bound_source' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningGuessProof.alternativeCommitment_bound_source
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningGuessProof.StoredTreeRuns.mono' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

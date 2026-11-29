@@ -65,8 +65,9 @@ the name of the field.
 
 \paragraph{Where to read}
 \begin{itemize}
-\item Start at \texttt{formal/ThresholdLeanXmss/Statement/Theorems.lean}. The structure
-\lean{Theorems} has one field for each claim.
+\item Start at \texttt{formal/ThresholdLeanXmss/Statement.lean}. The structure
+\lean{Theorems} has one field for each claim. \texttt{Sign.lean} and \texttt{Dkg.lean} state the
+claims.
 \item \texttt{formal/README.md} maps each file.
 \item \texttt{formal/doc/model.md} has the model, and \texttt{formal/doc/differences.md} has each
 difference to the sources.
@@ -628,7 +629,7 @@ G15 & Definition 6 of \cite{GJM+21} also asks that honest shares reconstruct the
 
 \section{The error terms}\label{sec:terms}
 Each name in sans serif is the Lean definition of that name. The error and cost terms of the setup
-are in \texttt{Statement/DkgErrors.lean}, and the index below has the other definitions.
+are in \texttt{Dkg.lean}, and the index below has the other definitions.
 \begin{itemize}
 \item The sums run over the top tree and each bottom tree.
 \item $k_T=\binom n{t-1}$ is the number of terms, and $k=k_T+\binom n2$ is the number of PRSS keys
@@ -718,7 +719,7 @@ and of two history or digest cells.
 
 \paragraph{Index of the symbols}
 The table maps each symbol to its Lean text. \lean{searchFailure} and \lean{codewordProbability}
-are in \texttt{Statement/Signing.lean}.
+are in \texttt{Sign.lean}.
 {\footnotesize
 \begin{xltabular}{\textwidth}{@{}lX@{\quad}lX@{}}
 \toprule
@@ -743,7 +744,7 @@ $\ell$ & \lean{C.terms.length} \\
 $p$, $L$ & \lean{codewordProbability}, \lean{randomizerAttemptLimit} (leanVM at the pinned revision) &
 $\mathsf{adv}$ & \lean{streamAdvantage} \\
 $P_{\mathsf T}$, $c$, $\ell_h$ & \lean{treePoints}, \lean{chainCount}, \lean{layerHeight} &
-$B_A$ & \lean{dkgReduction} in \texttt{Statement/DkgReduction.lean} \\
+$B_A$ & \lean{dkgReduction} in \texttt{Reduction.lean} \\
 \bottomrule
 \end{xltabular}}
 

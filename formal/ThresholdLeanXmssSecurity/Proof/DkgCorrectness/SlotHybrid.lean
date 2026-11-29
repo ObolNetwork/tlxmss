@@ -5,7 +5,7 @@ import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.Game
 
 `isPrivate` marks the local calls that touch a private cell, and `tableLocal` answers them from a
 table. `hybridGame j` is `dkgTreeGame` in which each run samples fresh keys for its slots below `j`.
-`HybridContract`, `HybridEnd` and `HybridTableContract` state the steps of the hybrid, and
+`HybridEnd` states the end of the hybrid, and
 `hybridStart` proves `HybridStart`, which says that hybrid `0` is `dkgTreeGame`.
 -/
 
@@ -57,30 +57,7 @@ open Partitioned (isPrivate tableLocal)
 
 variable {C : Committee} {E : Type}
 
-/-- The cells outside the setups of `phase`. -/
-def outsideSetup (phase : Phase) (q : Query C) : Bool := decide (queryClass q ≠ phaseClass phase)
-
 /-! ## One private table through a phase -/
-
-section Phase
-
-variable (Q : Query C → Bool) (prims : Primitives)
-
-/-- The adversary `A` with one private table for the cells with `Q` in its state. Each piece of `A` runs
-under `tableLocal Q prims` on the table of the state, and the start begins with the table `p0`. -/
-abbrev tableAdversary {I L R : Type} (A : Adversary C E I L R) (p0 : HashCache C) : Adversary C E I L R where
-  State := A.State × HashCache C
-  start x z := (simulateQ (tableLocal Q prims) (A.start x z)).run p0
-  round st sent :=
-    (fun r => ((r.1.1, r.2), r.1.2)) <$> (simulateQ (tableLocal Q prims) (A.round st.1 sent)).run st.2
-  answer st l :=
-    (fun r => ((r.1.1, r.2), r.1.2)) <$> (simulateQ (tableLocal Q prims) (A.answer st.1 l)).run st.2
-
-/-- The distinguisher `Z` on the table of the state of `tableAdversary`. -/
-def tableDistinguisher {σ O : Type} (Z : Distinguisher C σ O) : Distinguisher C (σ × HashCache C) O :=
-  fun r => (simulateQ (tableLocal Q prims) (Z (r.1.1, r.2))).run' r.1.2
-
-end Phase
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof.SetupEmulation
 
@@ -264,19 +241,6 @@ abbrev setupExec (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty) (z : A
   realExecution D A noFunctionality setupRounds
     (fun i (_ : Unit) => (setupKeys .prss i : PartyM C E RealSpec (Keys C))) (fun _ => ()) z
 
-/-- The contract of the hybrid. For each slot `j` there is a standalone PRSS setup with an adversary
-and a distinguisher of budget `2 * q + honestSetupCalls`, whose acceptance is `hybridProb j`, and whose
-acceptance with the fresh hidden keys of `seedGenHiddenZ` is `hybridProb (j + 1)`. The budget has
-`2 * q` because `IsQueryBounded` adds the worst-case calls before and after the setup, and the forger can
-spend `q` calls before the slot on one path and `q` calls after it on another path. -/
-def HybridContract : Prop :=
-  ∀ (D : C.Coalition) (A : DkgTsigAdversary C E) (q : ℕ), DkgTsigBounded circuits settings runLimit A q →
-    ∀ j < gameSetups runLimit, ∃ (Aj : Adversary C E Unit PEmpty PEmpty) (Zj : Distinguisher C Aj.State (Keys C))
-      (z : Aux), IsQueryBounded Aj Zj setupRounds (2 * q + honestSetupCalls runLimit C) ∧
-      hybridProb K circuits settings runLimit prims D A j = accepts prims (distinguish (setupExec D Aj z) Zj) ∧
-      hybridProb K circuits settings runLimit prims D A (j + 1) =
-        accepts prims (distinguish (setupExec D Aj z) (seedGenHiddenZ D Zj))
-
 /-- The start point. Hybrid `0` has the probability of the event of `UsedHitHop`. -/
 def HybridStart : Prop :=
   ∀ (D : C.Coalition) (A : DkgTsigAdversary C E),
@@ -290,19 +254,6 @@ def HybridEnd : Prop :=
     hybridProb K circuits settings runLimit prims D A (gameSetups runLimit) ≤ freshKeyError runLimit C q
 
 /-! ## The assembly -/
-
-/-- The contract with a private table. The budget counts the calls of the table form of the reduction
-`Bj`, `Yj`, with one private table for the cells outside the class `prssSetup`. The two acceptance
-probabilities use the plain `Bj` and `Yj`. -/
-def HybridTableContract : Prop :=
-  ∀ (D : C.Coalition) (A : DkgTsigAdversary C E) (q : ℕ), DkgTsigBounded circuits settings runLimit A q →
-    ∀ j < gameSetups runLimit, ∃ (Bj : Adversary C E Unit PEmpty PEmpty) (Yj : Distinguisher C Bj.State (Keys C))
-      (z : Aux), IsQueryBounded (SetupEmulation.tableAdversary (SetupEmulation.outsideSetup .prss) prims Bj ∅)
-        (SetupEmulation.tableDistinguisher (SetupEmulation.outsideSetup .prss) prims Yj) setupRounds
-        (2 * q + honestSetupCalls runLimit C) ∧
-      hybridProb K circuits settings runLimit prims D A j = accepts prims (distinguish (setupExec D Bj z) Yj) ∧
-      hybridProb K circuits settings runLimit prims D A (j + 1) =
-        accepts prims (distinguish (setupExec D Bj z) (seedGenHiddenZ D Yj))
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 

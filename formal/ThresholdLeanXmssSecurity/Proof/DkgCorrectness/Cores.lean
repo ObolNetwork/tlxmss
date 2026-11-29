@@ -9,8 +9,7 @@ of a ceremony from the public data, on each path that ends with no abort. `treeP
 the program of a bottom tree at its second PRSS setup, and `timed_bottomHead` gives the round count
 of the part before the cut. After a partial abort, when
 each honest operator is done or at the first step of a program that starts with a round, each honest
-operator at such a step ends with no output (`executeRounds_cut_noOutput`).
-`startsWithRound_verify_output` gives one such program. `tupleInputs_batchTuples` states that the
+operator at such a step ends with no output (`executeRounds_cut_noOutput`). `tupleInputs_batchTuples` states that the
 tuples of one batch satisfy `TupleInputs`.
 -/
 
@@ -462,12 +461,6 @@ theorem startsWithRound_bind {α β : Type} (p : PartyM C E G α) (k : α → Pa
     rw [hres inbox hk, pure_bind]
     rfl
 
-/-- Any continuation after a program on the run state keeps the property. -/
-theorem startsWithRound_run_bind {α β : Type} (p : RunM C E G α) (k : α → RunM C E G β) (st : RunState C)
-    (h : StartsWithRound (p.run st)) : StartsWithRound ((p >>= k).run st) := by
-  rw [StateT.run_bind]
-  exact startsWithRound_bind _ _ h
-
 /-- Each honest step of a cut whose programs start with a round is done or rejects an abort frame. -/
 theorem isDone_or_rejectsAbort {α : Type} (p : PartyM C E G α) (h : StartsWithRound p)
     (step : Step C E G α) (hs : step ∈ support (advance p.run)) : step.isDone ∨ RejectsAbort step := by
@@ -479,72 +472,6 @@ end Programs
 
 /-! ## The forms of the opening and of the check -/
 
-section Forms
-
-variable [Field E] [Algebra Bit E] (K : Constants C E) (ctx : Context C) {ι : Type} {G : OracleSpec ι}
-
-/-- `OpenSh` starts with its round. -/
-theorem startsWithRound_openSh (v : ℕ → E) (count : ℕ) : StartsWithRound (openSh (G := G) K ctx v count) :=
-  startsWithRound_exchange_bind _ _
-
-/-- `OpenRep` makes local hash calls and then sends its round. -/
-theorem startsWithRound_openRep (v : Shares C Bit) (count : ℕ) :
-    StartsWithRound (openRep (G := G) K ctx v count) :=
-  startsWithRound_oracleStep_bind _ _ fun _ => startsWithRound_exchange_bind _ _
-
-/-- The coin key of the real check draws its PRSS outputs and then sends the round of `OpenSh`. -/
-theorem startsWithRound_coinKey (st : RunState C) :
-    StartsWithRound ((coinKey (G := G) K (realCheckBuildingBlocks K ctx)).run st) := by
-  unfold coinKey
-  rw [StateT.run_bind, StateT.run_get, pure_bind]
-  refine startsWithRound_run_bind _ _ _ ?_
-  change StartsWithRound ((prssRandomness ctx (elementCodec K) 1 2 >>= fun r => coinWith K ctx r 2).run st)
-  rw [prssRandomness_run]
-  refine startsWithRound_oracleStep_bind _ _ fun o => ?_
-  unfold coinWith
-  rw [StateT.run_bind, StateT.run_lift, bind_assoc]
-  exact startsWithRound_bind _ _ (startsWithRound_openSh K ctx _ _)
-
-/-- The check of a batch with a positive count starts with the round of its first coin. -/
-theorem startsWithRound_check (tuples : List (Tuple C)) (hcount : (tuples.map (·.count)).sum ≠ 0)
-    (st : RunState C) :
-    StartsWithRound ((check (G := G) K ctx (realCheckBuildingBlocks K ctx) tuples).run st) := by
-  unfold check
-  dsimp only
-  rw [ite_eq_right hcount]
-  exact startsWithRound_run_bind _ _ _ (startsWithRound_coinKey K ctx st)
-
-/-- With the count 0 the check makes no round, and the batch goes on to the round of `OpenRep`. -/
-theorem startsWithRound_verify_output_zero {β : Type} (mode : ReshareMode) (tuples : List (Tuple C))
-    (hcount : (tuples.map (·.count)).sum = 0) (v : Shares C Bit) (count : ℕ) (k : (ℕ → Bit) → RunM C E G β)
-    (st : RunState C) :
-    StartsWithRound (((realRunBuildingBlocks K ctx mode).verify tuples >>= fun _ =>
-      (realRunBuildingBlocks K ctx mode).output v count >>= k).run st) := by
-  rw [StateT.run_bind]
-  change StartsWithRound ((check K ctx (realCheckBuildingBlocks K ctx) tuples).run st >>= _)
-  have hzero : (check (G := G) K ctx (realCheckBuildingBlocks K ctx) tuples).run st = pure ((), st) := by
-    unfold check
-    dsimp only
-    rw [ite_eq_left hcount]
-    rfl
-  rw [hzero, pure_bind]
-  rw [StateT.run_bind]
-  change StartsWithRound ((StateT.lift (openRep K ctx v count)).run st >>= _)
-  rw [StateT.run_lift, bind_assoc]
-  exact startsWithRound_bind _ _ (startsWithRound_openRep K ctx v count)
-
-/-- The check and the opening of a batch start with a round for each count. With a positive count
-the round is the first coin of the check, and with the count 0 it is the round of `OpenRep`. -/
-theorem startsWithRound_verify_output {β : Type} (mode : ReshareMode) (tuples : List (Tuple C))
-    (v : Shares C Bit) (count : ℕ) (k : (ℕ → Bit) → RunM C E G β) (st : RunState C) :
-    StartsWithRound (((realRunBuildingBlocks K ctx mode).verify tuples >>= fun _ =>
-      (realRunBuildingBlocks K ctx mode).output v count >>= k).run st) := by
-  by_cases hcount : (tuples.map (·.count)).sum = 0
-  · exact startsWithRound_verify_output_zero K ctx mode tuples hcount v count k st
-  · exact startsWithRound_run_bind _ _ _ (startsWithRound_check K ctx tuples hcount st)
-
-end Forms
-
 /-! ## The cut -/
 
 section Cut
@@ -554,8 +481,7 @@ variable {I O L R Ia α : Type}
 /-- No honest output after a partial abort, under each handler of `WorldSpec` with a state. At the
 cut, an honest operator is at `.done none`, and each other honest operator is done or is at a step
 of a program that starts with a round. Then each honest operator at such a step ends with no
-output. The programs are, for example, `startsWithRound_openRep`, `startsWithRound_check` and
-`startsWithRound_verify_output` with any continuation (`startsWithRound_bind`). -/
+output. A program with any continuation keeps this form (`startsWithRound_bind`). -/
 theorem executeRounds_cut_noOutput {σ : Type} (impl : QueryImpl (WorldSpec C) (StateT σ ProbComp))
     (D : C.Coalition) (A : Adversary C E Ia L R) (F : Functionality C I O L R) (fuel : ℕ) (st : A.State)
     (steps : C.Party → Step C E (CallSpec I O) α) (prog : C.Party → PartyM C E (CallSpec I O) α)
@@ -885,10 +811,6 @@ end
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.executeRounds_cut_noOutput' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.executeRounds_cut_noOutput
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.startsWithRound_verify_output' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.startsWithRound_verify_output
 
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.KnownTupleInputs.tupleInputs_batchTuples' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

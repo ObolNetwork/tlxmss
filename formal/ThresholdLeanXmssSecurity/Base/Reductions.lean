@@ -1,4 +1,5 @@
-import ThresholdLeanXmss.Statement.DkgReduction
+import ThresholdLeanXmss.Reduction
+import ThresholdLeanXmssSecurity.Base.Functionalities
 
 /-!
 # The observed adversary

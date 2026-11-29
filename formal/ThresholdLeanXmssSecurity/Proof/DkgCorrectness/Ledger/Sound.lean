@@ -89,21 +89,11 @@ def ProgramFlow {β : Type} (Q : β → Option HashOutput → Prop) (oa : Oracle
   OracleComp.construct (C := fun _ => ℕ → Option HashOutput → Prop) (fun a _ last => Q a last)
     (fun t _ ih n last => ProgramStep t n last ∧ ∀ u, ih u (programBudget t n) (programLast t u last)) oa
 
-theorem programFlow_pure {β : Type} (Q : β → Option HashOutput → Prop) (a : β) (n : ℕ) (last : Option HashOutput) :
-    ProgramFlow Q (pure a : OracleComp (PartySpec C E RealSpec) β) n last ↔ Q a last := Iff.rfl
-
 theorem programFlow_query_bind {β : Type} (Q : β → Option HashOutput → Prop) (t : (PartySpec C E RealSpec).Domain)
     (k : (PartySpec C E RealSpec).Range t → OracleComp (PartySpec C E RealSpec) β) (n : ℕ)
     (last : Option HashOutput) :
     ProgramFlow Q ((liftM (OracleSpec.query t) : OracleComp (PartySpec C E RealSpec) _) >>= k) n last ↔ ProgramStep t n last ∧ ∀ u, ProgramFlow Q (k u) (programBudget t n) (programLast t u last) :=
   Iff.rfl
-
-theorem programBudget_le (t : (PartySpec C E RealSpec).Domain) (n : ℕ) : programBudget t n ≤ n := by
-  rcases t with (t | _) | _
-  · simp only [programBudget]
-    split_ifs <;> omega
-  · exact le_rfl
-  · exact le_rfl
 
 theorem ProgramFlow.mono {β : Type} {Q : β → Option HashOutput → Prop} {oa : OracleComp (PartySpec C E RealSpec) β} :
     ∀ {n m : ℕ} {last : Option HashOutput}, ProgramFlow Q oa n last → n ≤ m → ProgramFlow Q oa m last := by

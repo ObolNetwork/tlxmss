@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Ideal
+import ThresholdLeanXmssSecurity.Base.Functionalities
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.CutRun
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.RecordedRun
 
@@ -7,7 +7,7 @@ import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.RecordedRun
 
 `streamWorld_preservesInv` states that each call of `streamWorld` keeps `NoMpc` on the hash cache. The
 section `GhostMonitor` gives the balance and the condition of the record of `recRun` (`balR_recRun`,
-`condR_recRun`) and of the ceremony output (`condR_ceremonyOutput`), and replays the reference of the
+`condR_recRun`), and replays the reference of the
 monitor on the cache (`RefW`). The section `MpcCells` removes the MPC cells from a cache
 (`cleanCache`). A computation in `streamWorld` from the clean world is the computation with its final
 world cleaned (`streamWorld_run_clean`).
@@ -349,17 +349,6 @@ theorem condR_true {β : Type} (x : StateT (ℕ × ℕ) (PartyM C E RealSpec) β
     CondR h right 0 (fun _ => True) (RecM.liftS x) :=
   condR_liftS _ x fun _ _ _ _ _ _ => trivial
 
-variable (h right) in
-theorem condR_hash (prims : Primitives) {β : Type} (oa : OracleComp HashSpec β) :
-    CondR h right 0 (· = D prims h (tweakable oa))
-      (RecM.liftS (StateT.lift (oracleStep (tweakable oa))) : StateT (ℕ × ℕ) (RecM C E) β) := by
-  refine condR_liftS _ _ fun st o ho b st' hob => ?_
-  subst hob
-  rw [StateT.run_lift, OptionT.run_bind, Option.elimM, simulateQ_bind,
-    fixHash_oracleStep_tweakable prims h oa, pure_bind] at ho
-  simp at ho
-  exact ho.1
-
 theorem condR_mapM {β γ : Type} (f : β → StateT (ℕ × ℕ) (RecM C E) γ) (g : β → γ)
     (hf : ∀ b, CondR h right 1 (· = g b) (f b)) (hb : ∀ b, BalR (f b)) :
     ∀ l : List β, CondR h right l.length (· = l.map g) (l.mapM f)
@@ -380,63 +369,6 @@ theorem condR_batched (size : ℕ) (run : List Job → StateT (ℕ × ℕ) (RecM
     run hb _) fun outs houts => condR_pure h right _ _ ?_) (by omega)
   rw [houts, id_bind_eq, id_mapM]
   rfl
-
-theorem chunks_signJobs_length (size : ℕ) (b : Fin (2 ^ layerHeight)) (encoding : Encoding) :
-    (chunks size (signJobs b encoding)).length = (chunks size (signJobs b fun _ => digit 0)).length := by
-  simp [chunks, signJobs]
-
-/-- The
-grade of a tree is `treeBatches`. -/
-theorem condR_ceremonyOutput (settings : Settings)
-    (lift : ∀ {β : Type}, OracleComp HashSpec β → StateT (ℕ × ℕ) (RecM C E) β)
-    (lift' : ∀ {β : Type}, OracleComp HashSpec β → β)
-    (hl : ∀ {β : Type} (oa : OracleComp HashSpec β), CondR h right 0 (· = lift' oa) (lift oa))
-    (hlb : ∀ {β : Type} (oa : OracleComp HashSpec β), BalR (lift oa))
-    (run : List Job → StateT (ℕ × ℕ) (RecM C E) (Option (List (List Bit))))
-    (run' : List Job → Option (List (List Bit)))
-    (hr : ∀ js, CondR h right (chunks settings.batchSize js).length (· = run' js) (run js))
-    (hrb : ∀ js, BalR (run js)) (parameter : PublicParameter) (top : TopTree) (tree : Tree) :
-    CondR h right (treeBatches settings tree)
-      (· = ceremonyOutput (m := Id) (fun oa => lift' oa) parameter run' top tree)
-      (ceremonyOutput lift parameter run top tree) := by
-  cases tree with
-  | top =>
-    simp only [ceremonyOutput]
-    refine condR_mono (condR_bind (k := 0) (hr topJobs) (hrb _) fun o ho => ?_) (by simp [treeBatches])
-    subst ho
-    rcases run' topJobs with _ | outputs
-    · exact condR_pure h right _ _ rfl
-    · refine condR_mono (condR_bind (k := 0) (hl _) (hlb _) fun root hroot => condR_pure h right _ _ ?_) le_rfl
-      subst hroot
-      rfl
-  | bottom b =>
-    simp only [ceremonyOutput, id_bind_eq]
-    refine condR_mono
-      (condR_bind (k := (chunks settings.batchSize (signJobs b fun _ => digit 0)).length) (hr (bottomJobs b))
-        (hrb _) fun o ho => ?_) (by simp [treeBatches])
-    subst ho
-    rcases run' (bottomJobs b) with _ | outputs
-    · exact condR_mono (condR_pure h right _ _ rfl) (Nat.zero_le _)
-    · refine condR_mono (condR_bind (hl _) (hlb _) fun root hroot => ?_) (Nat.zero_add _).le
-      subst hroot
-      refine condR_mono (condR_bind (hl _) (hlb _) fun base hbase => ?_) (Nat.zero_add _).le
-      subst hbase
-      refine condR_mono (condR_bind (hl _) (hlb _) fun g hg => ?_) (Nat.zero_add _).le
-      simp only [← hg]
-      rcases g with _ | ⟨randomness, encoding⟩
-      · exact condR_mono (condR_pure h right _ _ rfl) (Nat.zero_le _)
-      · refine condR_mono (condR_bind (k := 0) (hr _) (hrb _) fun o ho => ?_)
-          (by rw [chunks_signJobs_length]; simp)
-        simp only [← ho]
-        rcases o with _ | values
-        · exact condR_pure h right _ _ rfl
-        · refine condR_mono (condR_bind (k := 0) (hl _) (hlb _) fun path hpath => ?_) le_rfl
-          subst hpath
-          refine condR_mono (condR_bind (k := 0) (hl _) (hlb _) fun topRoot htopRoot => ?_) le_rfl
-          simp only [← htopRoot]
-          split_ifs
-          · exact condR_pure h right _ _ rfl
-          · exact condR_pure h right _ _ rfl
 
 end Graded
 
@@ -653,147 +585,6 @@ theorem refW_forall {α : Type} {oa : OracleComp (RoSpec C) α} (hW : RefW prims
 end Reference
 
 /-! ## The ghost run with the records in the outputs -/
-
-section Pair
-
-variable {C : Committee} {E : Type} {ι : Type} {G : OracleSpec ι} {α ρ : Type}
-
-/-- The output of a ghost program with its record. -/
-def pairOut (p : Option α × ρ) : Option (α × ρ) := p.1.map (·, p.2)
-
-/-- A ghost step with its record in its output. -/
-def pairStep : RStep C E G α ρ → Step C E G (α × ρ)
-  | .done out record => .done (pairOut (out, record))
-  | .wait outbox resume => .wait outbox fun inbox => pairOut <$> resume inbox
-  | .call input resume => .call input fun r => pairOut <$> resume r
-
-theorem outbox_pairStep (s : RStep C E G α ρ) : (pairStep s).outbox = s.outbox := by
-  cases s <;> rfl
-
-theorem delivered_pairStep (s : RStep C E G α ρ) : (pairStep s).delivered = s.delivered := by
-  rcases s with ⟨_ | _, _⟩ | _ | _ <;> rfl
-
-theorem callInput_pairStep (s : RStep C E G α ρ) : (pairStep s).callInput = s.callInput := by
-  cases s <;> rfl
-
-theorem isDone_pairStep (s : RStep C E G α ρ) : (pairStep s).isDone = s.isDone := by
-  cases s <;> rfl
-
-/-- `advanceR_erase` with the record in the output. -/
-theorem advanceR_pair (oa : OracleComp (PartySpec C E G) (Option α × ρ)) :
-    pairStep <$> advanceR oa = advance (pairOut <$> oa) := by
-  induction oa using OracleComp.inductionOn with
-  | pure x => rfl
-  | query_bind t k ih =>
-    rcases t with (t | outbox) | input
-    · have h : ∀ {γ : Type} (g : (LocalSpec C).Range t → OracleComp (PartySpec C E G) (Option γ)),
-          advance (liftM (OracleSpec.query (spec := PartySpec C E G) (Sum.inl (Sum.inl t))) >>= g) =
-            OracleComp.lift (OracleSpec.query (spec := LocalSpec C) t) >>= fun r => advance (g r) :=
-        fun g => rfl
-      have hR : ∀ (g : (LocalSpec C).Range t → OracleComp (PartySpec C E G) (Option α × ρ)),
-          advanceR (liftM (OracleSpec.query (spec := PartySpec C E G) (Sum.inl (Sum.inl t))) >>= g) =
-            OracleComp.lift (OracleSpec.query (spec := LocalSpec C) t) >>= fun r => advanceR (g r) :=
-        fun g => rfl
-      rw [map_bind, h, hR, map_bind]
-      simp only [ih]
-    · rw [map_bind]
-      rfl
-    · rw [map_bind]
-      rfl
-
-end Pair
-
-section PairExecution
-
-variable {C : Committee} {E : Type} {m : Type → Type} [Monad m] [LawfulMonad m] {I O L Rs Ia α ρ : Type}
-
-/-- `stepRoundR_erase` with the record in the output. -/
-theorem stepRoundR_pair (Ro : Roles C m) (hRo : ∀ {γ δ : Type} (g : γ → δ) (oa : OracleComp (LocalSpec C) γ),
-      Ro.honest (g <$> oa) = g <$> Ro.honest oa)
-    (D : C.Coalition) (A : Adversary C E Ia L Rs) (F : Functionality C I O L Rs) (blank : ρ) (state : A.State)
-    (steps : C.Party → RStep C E (CallSpec I O) α ρ) :
-    stepRound Ro D A F state (fun i => pairStep (steps i)) =
-      (fun r => (r.1, (fun i => pairStep (r.2.1 i)), r.2.2)) <$> stepRoundR Ro D A F blank state steps := by
-  unfold stepRound stepRoundR
-  simp only [callInput_pairStep, isDone_pairStep, outbox_pairStep, delivered_pairStep]
-  split_ifs
-  · simp only [map_bind, map_pure]
-    refine bind_congr fun r => ?_
-    rw [sequenceFin_map_bind (g := pairStep) (k := fun steps' => pure (r.1, steps', fun _ _ => none))]
-    congr 2
-    funext j
-    cases hs : steps j with
-    | done out record => simp [pairStep]
-    | wait outbox resume => simp [pairStep]
-    | call input resume =>
-      simp only [pairStep]
-      split_ifs
-      · simp [pairStep, pairOut]
-      · rw [← advanceR_pair, hRo]
-  · simp only [map_bind, map_pure]
-    refine bind_congr fun r => ?_
-    rw [sequenceFin_map_bind (g := pairStep) (k := fun steps' => pure (r.1, steps', r.2))]
-    congr 2
-    funext j
-    cases hs : steps j with
-    | done out record => simp [pairStep]
-    | wait outbox resume =>
-      simp only [pairStep]
-      split_ifs
-      · simp [pairStep, pairOut]
-      · rw [← advanceR_pair, hRo]
-    | call input resume => simp [pairStep, pairOut]
-
-/-- `executeRoundsR_erase` with the record in the output. -/
-theorem executeRoundsR_pair (Ro : Roles C m) (hRo : ∀ {γ δ : Type} (g : γ → δ) (oa : OracleComp (LocalSpec C) γ),
-      Ro.honest (g <$> oa) = g <$> Ro.honest oa)
-    (D : C.Coalition) (A : Adversary C E Ia L Rs) (F : Functionality C I O L Rs) (blank : ρ) :
-    ∀ (fuel : ℕ) (state : A.State) (steps : C.Party → RStep C E (CallSpec I O) α ρ),
-    executeRounds Ro D A F fuel state (fun i => pairStep (steps i)) =
-      (fun r => (r.1, fun i => (pairStep (r.2 i)).output)) <$> executeRoundsR Ro D A F blank fuel state steps
-  | 0, state, steps => by simp [executeRounds, executeRoundsR]
-  | fuel + 1, state, steps => by
-    simp only [executeRounds, executeRoundsR, isDone_pairStep]
-    split_ifs
-    · simp
-    · rw [stepRoundR_pair Ro hRo D A F blank, map_bind, bind_map_left]
-      refine bind_congr fun r => ?_
-      exact executeRoundsR_pair Ro hRo D A F blank fuel r.1 r.2.1
-
-/-- `startStepsR_erase` with the record in the output. -/
-theorem startStepsR_pair (Ro : Roles C m) (hRo : ∀ {γ δ : Type} (g : γ → δ) (oa : OracleComp (LocalSpec C) γ),
-      Ro.honest (g <$> oa) = g <$> Ro.honest oa)
-    (D : C.Coalition) (blank : ρ) (program : C.Party → OracleComp (PartySpec C E (CallSpec I O)) (Option α × ρ)) :
-    startSteps Ro D (fun i => OptionT.mk (pairOut <$> program i)) =
-      (fun steps i => pairStep (steps i)) <$> startStepsR Ro D blank program := by
-  unfold startSteps startStepsR
-  have h : ∀ i : C.Party, (if i ∈ D.1 then pure (Step.done none) else
-      Ro.honest (advance (OptionT.mk (pairOut <$> program i)).run)) =
-      ((if i ∈ D.1 then pure (RStep.done none blank) else Ro.honest (advanceR (program i))) >>=
-        fun s => pure (pairStep s)) := by
-    intro i
-    split_ifs
-    · simp [pairStep, pairOut]
-    · rw [show (OptionT.mk (pairOut <$> program i)).run = pairOut <$> program i from rfl, ← advanceR_pair, hRo,
-        map_eq_bind_pure_comp]
-      rfl
-  simp only [h]
-  rw [sequenceFin_bind_pure, map_eq_bind_pure_comp]
-  rfl
-
-/-- The ghost run with the record of each operator in its output is `executePhase` of the programs
-with the records in their outputs. -/
-theorem executePhaseR_pair (Ro : Roles C m) (hRo : ∀ {γ δ : Type} (g : γ → δ) (oa : OracleComp (LocalSpec C) γ),
-      Ro.honest (g <$> oa) = g <$> Ro.honest oa)
-    (D : C.Coalition) (A : Adversary C E Ia L Rs) (F : Functionality C I O L Rs) (blank : ρ) (fuel : ℕ)
-    (state : A.State) (program : C.Party → OracleComp (PartySpec C E (CallSpec I O)) (Option α × ρ)) :
-    executePhase Ro D A F fuel state (fun i => OptionT.mk (pairOut <$> program i)) =
-      (fun r => (r.1, fun i => (pairStep (r.2 i)).output)) <$> executePhaseR Ro D A F blank fuel state program := by
-  unfold executePhase executePhaseR
-  rw [startStepsR_pair Ro hRo, bind_map_left, map_bind]
-  exact bind_congr fun steps => executeRoundsR_pair Ro hRo D A F blank fuel state steps
-
-end PairExecution
 
 /-! ## The hop -/
 
@@ -1018,42 +809,11 @@ section Run
 variable {C : Committee} {E : Type} [Field E] [Algebra Bit E]
   (K : Constants C E) (circuits : Circuits) (settings : Settings) (prims : Primitives) (budget : StartBudget)
 
-/-- The start of a check with a clean world. -/
-def cleanStart {σ : Type} (c : CheckStart C σ) : CheckStart C σ := { c with world := cleanWorld c.world }
-
-/-- The result of `checkAt` with clean worlds. -/
-def cleanCheck {σ : Type}
-    (r : Option (CheckStart C σ) × Option ((σ × (C.Party → Option Unit)) × StreamState C)) :
-    Option (CheckStart C σ) × Option ((σ × (C.Party → Option Unit)) × StreamState C) :=
-  (r.1.map cleanStart, r.2.map (Prod.map id cleanWorld))
-
 theorem streamTreeRun_clean (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (tree : Tree)
     (s : RealState C net.State) (world : StreamState C) :
     (streamTreeRun prims K circuits settings D net tree s).run (cleanWorld world) =
       Prod.map id cleanWorld <$> (streamTreeRun prims K circuits settings D net tree s).run world :=
   streamWorld_run_clean prims D _ world
-
-theorem checkFrom_clean (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (c : CheckStart C net.State) :
-    checkFrom prims K D net (cleanStart c) = Prod.map id cleanWorld <$> checkFrom prims K D net c :=
-  streamWorld_run_clean prims D _ c.world
-
-/-- `CheckBad` reads the worlds only through the global events, the hidden cache and the history and
-digest cells. -/
-theorem checkBad_cleanCheck (D : C.Coalition) {σ : Type}
-    (r : Option (CheckStart C σ) × Option ((σ × (C.Party → Option Unit)) × StreamState C)) :
-    CheckBad D (cleanCheck r) ↔ CheckBad D r := by
-  rcases r with ⟨_ | c, _ | out⟩
-  · simp [CheckBad, cleanCheck]
-  · simp [CheckBad, cleanCheck]
-  · simp [CheckBad, cleanCheck]
-  · simp only [CheckBad, cleanCheck, Option.map_some, Prod.mk.injEq, Option.some.injEq]
-    constructor
-    · rintro ⟨c', out', ⟨rfl, rfl⟩, hout, hwrong, hfresh, hglobal, hsplit⟩
-      exact ⟨c, out, ⟨rfl, rfl⟩, hout, hwrong, hfresh, fun h => hglobal ((globalEvent_cleanWorld _).2 h),
-        fun h => hsplit ((splitHash_cleanCache _).2 h)⟩
-    · rintro ⟨c', out', ⟨rfl, rfl⟩, hout, hwrong, hfresh, hglobal, hsplit⟩
-      exact ⟨_, _, ⟨rfl, rfl⟩, hout, hwrong, hfresh,
-        fun h => hglobal ((globalEvent_cleanWorld _).1 h), fun h => hsplit ((splitHash_cleanCache _).1 h)⟩
 
 end Run
 
@@ -1070,10 +830,6 @@ end
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.GhostMonitor.condR_recRun' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.GhostMonitor.condR_recRun
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.GhostMonitor.condR_ceremonyOutput' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.GhostMonitor.condR_ceremonyOutput
 
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.MpcCells.streamWorld_run_clean' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

@@ -3,19 +3,13 @@ import ThresholdLeanXmssSecurity.Proof.SigningCore
 /-!
 # The cost of a call on a hidden key
 
-`SeedHitBound` of `Proof/SigningCore.lean` (`seedHitBound`), step 1 of the signing plan in
-the module docstring of `ThresholdLeanXmssSecurity.lean`, with the slots and the resampling of one
-key of `Proof/Tprf.lean`.
+The flagged run of the signing world on the slots and the resampling of one key of
+`Proof/Tprf.lean`. `Proof/SeedHitOwn.lean` uses it for the bound with the own budget.
 
-* Two equal keys cost `(C(n, t - 1) choose 2 + C(n, 2) choose 2) / 2^256` (`probEvent_keyCollision`).
-  The dealer makes the `C(n, t - 1)` calls of its first PRF value before the forger runs
-  (`dealer_count`), and these calls pay for the collisions (`seedHit_arith`).
 * For distinct keys, the world runs on split caches (`runSigningWorld_eq_split`). The honest
   computations read the keys only through their slots (`split_tsigOracles`, `split_referenceTree`),
   so the run with another value of a hidden key is the same until a call hits it or a corruption
   reveals it (`fusedImpl_upd_eq`).
-* So the first hits of a key, summed over all its values, cost at most the rest of the budget of the
-  calls (`sum_ff_le`), and each key costs `(q - C(n, t - 1)) / 2^256` (`keyHitBound`).
 -/
 
 set_option pp.deepTerms false
@@ -36,81 +30,7 @@ attribute [local irreducible] MonadAttach.support
 
 /-! ## The arithmetic -/
 
-theorem pair_le_term (C : Committee) : C.n.choose 2 ≤ C.n.choose (C.t - 1) := by
-  have h : C.n / 2 = C.t - 1 := by
-    have := C.one_le_t
-    unfold Committee.n
-    omega
-  rw [← h]
-  exact Nat.choose_le_middle 2 C.n
-
-theorem seedHit_arith (C : Committee) (q : ℕ) (hq : C.n.choose (C.t - 1) ≤ q) :
-    ((C.n.choose (C.t - 1)).choose 2 + (C.n.choose 2).choose 2) +
-        (C.n.choose (C.t - 1) + C.n.choose 2) * (q - C.n.choose (C.t - 1)) ≤
-      (C.n.choose (C.t - 1) + C.n ^ 2) * q := by
-  set T := C.n.choose (C.t - 1)
-  set P := C.n.choose 2
-  have hPT : P ≤ T := pair_le_term C
-  have hP : P ≤ C.n ^ 2 := choose_two_le_sq _
-  have hT2 : 2 * T.choose 2 ≤ T ^ 2 := two_mul_choose_two_le T
-  have hP2 : 2 * P.choose 2 ≤ P ^ 2 := two_mul_choose_two_le P
-  obtain ⟨r, rfl⟩ : ∃ r, q = T + r := ⟨q - T, by omega⟩
-  rw [Nat.add_sub_cancel_left]
-  have hPP : P * P ≤ T * P := Nat.mul_le_mul_right P hPT
-  have hPq : P * (T + r) ≤ C.n ^ 2 * (T + r) := Nat.mul_le_mul_right _ hP
-  nlinarith
-
 /-! ## The two stages -/
-
-/-- The dealer makes the `C(n, t - 1)` calls of its first PRF value before the forger runs. -/
-def DealerBudget (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ), HasSigningQueryBound prims (tsigGame A) q →
-    Pr{let z ← flaggedRun prims A}[z.2.1.2 = true] ≠ 0 → C.n.choose (C.t - 1) ≤ q
-
-/-- For distinct keys, each key is hit by at most `q - C(n, t - 1)` calls over all its values. -/
-def DistinctFlagBound (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ), HasSigningQueryBound prims (tsigGame A) q →
-    Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = true] ≤
-      ((Fintype.card (KeySlot C) * (q - C.n.choose (C.t - 1)) : ℕ) : ℝ≥0∞) / 2 ^ 256
-
-theorem probEvent_flaggedRun_keys (A : TsigAdversary C) (P : Keys3 C → Prop) :
-    Pr{let z ← flaggedRun prims A}[P z.1] = Pr{let z ← keyGen3 (C := C)}[P z] := by
-  classical
-  unfold flaggedRun
-  rw [OracleComp.prEvent_bind_eq_tsum, OracleComp.prEvent_eq_tsum_ite]
-  refine tsum_congr fun x => ?_
-  rw [prEvent_map]
-  by_cases hx : P x
-  · simp [hx]
-  · simp [hx]
-
-theorem seedHitBound_of_stages (hD : DealerBudget prims C) (hF : DistinctFlagBound prims C) :
-    SeedHitBound prims C := by
-  intro A q hq
-  rcases eq_or_ne (Pr{let z ← flaggedRun prims A}[z.2.1.2 = true]) 0 with h0 | h0
-  · rw [h0]; unfold seedHitError; simp only [ENNReal.toReal_zero]; positivity
-  have hTq := hD A q hq h0
-  have hsplit : Pr{let z ← flaggedRun prims A}[z.2.1.2 = true] ≤
-      Pr{let x : Keys3 C ← keyGen3}[KeyCollision x.2.1 x.2.2] +
-        Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = true] := by
-    rw [← probEvent_flaggedRun_keys prims A (fun x => KeyCollision x.2.1 x.2.2)]
-    refine le_trans (prEvent_mono _ _ _ fun z h => ?_) (prEvent_or_le _ _ _)
-    by_cases hc : KeyCollision z.1.2.1 z.1.2.2
-    · exact Or.inl hc
-    · exact Or.inr ⟨hc, h⟩
-  have hcoll : Pr{let x : Keys3 C ← keyGen3}[KeyCollision x.2.1 x.2.2] ≤
-      (((C.n.choose (C.t - 1)).choose 2 + (C.n.choose 2).choose 2 : ℕ) : ℝ≥0∞) / 2 ^ 256 := by
-    rw [ENNReal.div_eq_inv_mul, mul_comm]
-    exact probEvent_keyCollision
-  have hcard : Fintype.card (KeySlot C) = C.n.choose (C.t - 1) + C.n.choose 2 := by
-    rw [Fintype.card_sum, card_term, card_pair]
-  have htot : Pr{let z ← flaggedRun prims A}[z.2.1.2 = true] ≤
-      (((C.n.choose (C.t - 1) + C.n ^ 2) * q : ℕ) : ℝ≥0∞) / 2 ^ 256 := by
-    refine hsplit.trans ((add_le_add hcoll (hF A q hq)).trans ?_)
-    rw [← ENNReal.add_div, ← Nat.cast_add, hcard]
-    gcongr
-    exact_mod_cast seedHit_arith C q hTq
-  exact toReal_le_div htot
 
 /-! ## The signing world with the count in the state -/
 
@@ -381,30 +301,6 @@ theorem flaggedRun_eq_ffRun (A : TsigAdversary C) :
   refine bind_congr fun x => ?_
   rw [← ffAfter_forget, runSigningWorld_map, Functor.map_map, Functor.map_map]
   rfl
-
-/-- Each key is the first hit with probability at most `(q - C(n, t - 1)) / 2^256` when the keys are
-distinct. -/
-def KeyHitBound (prims : Primitives) (C : Committee) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ), HasSigningQueryBound prims (tsigGame A) q → ∀ σ : KeySlot C,
-    Pr{let z ← ffRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ σ ∈ z.2.1.2] ≤
-      ((q - C.n.choose (C.t - 1) : ℕ) : ℝ≥0∞) / 2 ^ 256
-
-set_option maxRecDepth 100000 in
-theorem distinctFlagBound_of_keyHit (h : KeyHitBound prims C) : DistinctFlagBound prims C := by
-  intro A q hq
-  rw [flaggedRun_eq_ffRun, prEvent_map]
-  refine (prEvent_mono_of_support _ _ _ fun z hz hf => ?_).trans ((prEvent_exists_finset_le Finset.univ _
-    (fun σ z => ¬KeyCollision z.1.2.1 z.1.2.2 ∧ σ ∈ z.2.1.2)).trans ?_)
-  · simp only at hf
-    unfold ffRun at hz
-    simp only [mem_support_bind_iff, support_map, Set.mem_image] at hz
-    obtain ⟨x, -, r, hr, rfl⟩ := hz
-    have h1 : r.1 ∈ support (ffAfter A x) := support_runSigningWorld prims _ r hr
-    have h2 : r.1.1.2 = true := hf.2
-    obtain ⟨σ, hσ⟩ := ffAfter_support A x r.1 h1 h2
-    exact ⟨σ, Finset.mem_univ _, hf.1, hσ⟩
-  · refine (Finset.sum_le_sum fun σ _ => h A q hq σ).trans ?_
-    rw [Finset.sum_const, Finset.card_univ, nsmul_eq_mul, Nat.cast_mul, mul_div_assoc]
 
 /-! ## The honest computations on the slots -/
 
@@ -822,22 +718,6 @@ theorem fusedImpl_upd_eq (x : Keys3 C) (σ : KeySlot C) (top : TopTree) {k k' : 
 
 /-! ## Monotone parts of the state -/
 
-theorem withCount_mono {σ α : Type} (I : QueryImpl (WorldSpec C) (StateT σ ProbComp)) (oa : OracleComp (WorldSpec C) α)
-    (p : σ × ℕ) : ∀ z ∈ support ((simulateQ (withCount I) oa).run p), p.2 ≤ z.2.2 := by
-  induction oa using OracleComp.inductionOn generalizing p with
-  | pure a =>
-    intro z hz
-    simp only [simulateQ_pure, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hz
-    subst hz; exact le_rfl
-  | query_bind t k ih =>
-    intro z hz
-    simp only [simulateQ_bind, simulateQ_query, OracleQuery.input_query, OracleQuery.cont_query, id_map,
-      StateT.run_bind, mem_support_bind_iff] at hz
-    obtain ⟨w, hw, hz⟩ := hz
-    simp only [withCount, StateT.run_mk, support_map, Set.mem_image] at hw
-    obtain ⟨w', -, rfl⟩ := hw
-    exact (Nat.le_add_right _ _).trans (ih _ _ z hz)
-
 theorem bottomOnce_corrupt (dealt : Dealt C (StateT (WState C) ProbComp))
     (b : Fin (2 ^ layerHeight)) (st : TsigState C) (c : WState C)
     (z : (Option BottomTree × TsigState C) × WState C)
@@ -939,16 +819,6 @@ theorem fused_cases (t : (LocalSpec C + TsigSpec C).Domain) (p : GState C) :
     · exact Or.inl h
     · exact Or.inr ⟨i, rfl, h1, h2⟩
 
-theorem fused_count_mono (hinj : Function.Injective (slotInput x.2.1 x.2.2)) (t : (LocalSpec C + TsigSpec C).Domain)
-    (p : GState C) : ∀ z ∈ support ((fusedImpl prims x top t).run p), p.2.2 ≤ z.2.2.2 := by
-  intro z hz
-  have h := fused_step prims x hinj top t p.1 p.2
-  have hz' : ((z.1, z.2.1), z.2.2) ∈ support ((simulateQ (splitWorld prims x.2.1 x.2.2)
-      ((ffOracles x (dealtOf x top) t).run p.1)).run p.2) := by
-    rw [h, support_map]
-    exact ⟨z, hz, rfl⟩
-  exact withCount_mono (routedImpl prims x.2.1 x.2.2) _ p.2 ((z.1, z.2.1), z.2.2) hz'
-
 /-- After the flag, the first hit keys stay. -/
 theorem fused_frozen (t : (LocalSpec C + TsigSpec C).Domain) (p : GState C) (hp : p.1.1.2 = true) :
     ∀ z ∈ support ((fusedImpl prims x top t).run p), z.2.1.1.2 = true ∧ z.2.1.2 = p.1.2 := by
@@ -1009,16 +879,6 @@ theorem fused_miss (σ : KeySlot C) (t : (LocalSpec C + TsigSpec C).Domain) (p :
     · exact hσ h
     · exact hk u rfl hs
 
-theorem probComp_support_nonempty {α : Type} (mx : ProbComp α) : (support mx).Nonempty :=
-  OracleComp.support_nonempty mx
-
-/-- The count does not drop over a run. -/
-theorem fused_sim_count_mono (hinj : Function.Injective (slotInput x.2.1 x.2.2)) {α : Type}
-    (oa : OracleComp (LocalSpec C + TsigSpec C) α) (p : GState C) :
-    ∀ w ∈ support ((simulateQ (fusedImpl prims x top) oa).run p), p.2.2 ≤ w.2.2.2 :=
-  support_simulateQ_inv _ (fun s => p.2.2 ≤ s.2.2) (fun t s hs z hz => hs.trans
-    (fused_count_mono prims x top hinj t s z hz)) oa p le_rfl
-
 /-- A revealed key or a raised flag keeps `σ` out of the first hit keys. -/
 theorem fused_ff_zero (σ : KeySlot C) {α : Type} (oa : OracleComp (LocalSpec C + TsigSpec C) α) (p : GState C)
     (h : Revealed p.1.1.1.corrupt σ ∨ p.1.1.2 = true) (hσ : σ ∉ p.1.2) :
@@ -1033,21 +893,6 @@ theorem fused_ff_zero (σ : KeySlot C) {α : Type} (oa : OracleComp (LocalSpec C
     · obtain ⟨h1, h2⟩ := fused_frozen prims x top t s hf w hw
       exact ⟨Or.inr h1, h2 ▸ hs.2⟩
 
-set_option linter.constructorNameAsVariable false in
-theorem fused_count_ct (hinj : Function.Injective (slotInput x.2.1 x.2.2)) (t : (LocalSpec C + TsigSpec C).Domain)
-    (p : GState C) : ∀ z ∈ support ((fusedImpl prims x top t).run p), p.2.2 + roCost t ≤ z.2.2.2 := by
-  intro z hz
-  rcases t with (n | u | y) | q
-  · exact fused_count_mono prims x top hinj _ p z hz
-  · simp only [fusedImpl, StateT.run_mk, support_map, Set.mem_image] at hz
-    obtain ⟨w, hw, rfl⟩ := hz
-    change w ∈ support ((withCount (routedImpl prims x.2.1 x.2.2) (.inl (.inl (.inr (.inl u))))).run p.2) at hw
-    simp only [withCount, StateT.run_mk, support_map, Set.mem_image] at hw
-    obtain ⟨w', -, rfl⟩ := hw
-    exact le_rfl
-  · exact fused_count_mono prims x top hinj _ p z hz
-  · exact fused_count_mono prims x top hinj _ p z hz
-
 end Steps
 
 /-! ## The sum over the values of one key -/
@@ -1056,239 +901,7 @@ theorem hitT_iff (x : Keys3 C) (σ : KeySlot C) (k : HashOutput) (u : Query C) :
     (∃ s, slotKey s = σ ∧ slotInput (xk x σ k).2.1 (xk x σ k).2.2 s = u) ↔ HitQuery σ u k :=
   exists_slot_iff_hitQuery x.2.1 x.2.2 σ u k
 
-open Classical in
-/-- The weight of the first hits of `σ` over its values outside `V` is at most the rest of the budget. -/
-theorem sum_ff_le (x : Keys3 C) (σ : KeySlot C) (top : TopTree) (q : ℕ) {α : Type}
-    (oa : OracleComp (LocalSpec C + TsigSpec C) α) : ∀ (V : Finset HashOutput) (p : GState C),
-    (∀ k ∉ V, Function.Injective (slotInput (xk x σ k).2.1 (xk x σ k).2.2)) →
-    ¬Revealed p.1.1.1.corrupt σ → σ ∉ p.1.2 →
-    (∀ k ∉ V, ∀ z ∈ support ((simulateQ (fusedImpl prims (xk x σ k) top) oa).run p), z.2.2.2 ≤ q) →
-    ∑ k ∈ Finset.univ \ V, Pr{let z ← (simulateQ (fusedImpl prims (xk x σ k) top) oa).run p}[σ ∈ z.2.1.2] ≤
-      ((q - p.2.2 : ℕ) : ℝ≥0∞) := by
-  induction oa using OracleComp.inductionOn with
-  | pure a =>
-    intro V p _ _ hσ _
-    refine le_of_eq_of_le (Finset.sum_eq_zero fun k _ => ?_) bot_le
-    simp [hσ]
-  | query_bind t cont ih =>
-    intro V p hinj hD hσ hq
-    simp only [simulateQ_bind, simulateQ_query, OracleQuery.input_query, OracleQuery.cont_query, id_map,
-      StateT.run_bind, OracleComp.prEvent_bind_eq_tsum] at hq ⊢
-    by_cases hf : p.1.1.2 = true
-    · refine le_of_eq_of_le (Finset.sum_eq_zero fun k _ => tsum_eq_zero_iff.mpr fun z => ?_) bot_le
-      by_cases hz : z ∈ support ((fusedImpl prims (xk x σ k) top t).run p)
-      · obtain ⟨h1, h2⟩ := fused_frozen prims _ top t p hf z hz
-        rw [fused_ff_zero prims _ top σ _ z.2 (Or.inr h1) (h2 ▸ hσ), mul_zero]
-      · rw [prEvent_eq_zero_of_not_mem_support _ hz, zero_mul]
-    have hf' : p.1.1.2 = false := by simpa using hf
-    by_cases hrev : RevealsT σ p.1.1.1 t
-    · refine le_of_eq_of_le (Finset.sum_eq_zero fun k _ => tsum_eq_zero_iff.mpr fun z => ?_) bot_le
-      by_cases hz : z ∈ support ((fusedImpl prims (xk x σ k) top t).run p)
-      · obtain ⟨h1, h2⟩ := fused_reveals prims _ top σ t p hrev hσ z hz
-        rw [fused_ff_zero prims _ top σ _ z.2 (Or.inl h1) h2, mul_zero]
-      · rw [prEvent_eq_zero_of_not_mem_support _ hz, zero_mul]
-    -- the values of `σ` that the call hits
-    obtain ⟨H, hHdef⟩ : ∃ H : Finset HashOutput, H = Finset.univ.filter fun k => HitT σ t k := ⟨_, rfl⟩
-    have hmemH : ∀ k, k ∈ H ↔ HitT σ t k := fun k => by simp [hHdef]
-    have hH : H.card ≤ 1 := Finset.card_le_one.mpr fun a ha b hb => by
-      obtain ⟨u, rfl, hu⟩ := (hmemH a).mp ha
-      obtain ⟨u', hu', hu''⟩ := (hmemH b).mp hb
-      cases hu'
-      exact hitQuery_unique hu hu''
-    obtain ⟨V', hV'⟩ : ∃ V' : Finset HashOutput, V' = V ∪ H := ⟨_, rfl⟩
-    have hsplit : Finset.univ \ V = (H \ V) ∪ (Finset.univ \ V') := by
-      ext k
-      subst hV'
-      by_cases hk : k ∈ H <;> by_cases hkV : k ∈ V <;> simp [hk, hkV]
-    have hdisj : Disjoint (H \ V) (Finset.univ \ V') := by
-      rw [Finset.disjoint_left]
-      intro k hk hk'
-      subst hV'
-      simp only [Finset.mem_sdiff, Finset.mem_univ, true_and, Finset.mem_union, not_or] at hk hk'
-      exact hk'.2 hk.1
-    rw [hsplit, Finset.sum_union hdisj]
-    -- the cost of the call
-    obtain ⟨ct, hct⟩ : ∃ ct : ℕ, ct = roCost t := ⟨_, rfl⟩
-    have hcount : ∀ k ∉ V, ∀ z ∈ support ((fusedImpl prims (xk x σ k) top t).run p), p.2.2 + ct ≤ z.2.2.2 :=
-      fun k hk z hz => hct ▸ fused_count_ct prims _ top (hinj k hk) t p z hz
-    -- the budget covers the call
-    have hbud : ∀ k ∉ V, p.2.2 + ct ≤ q := by
-      intro k hk
-      obtain ⟨z, hz⟩ := probComp_support_nonempty ((fusedImpl prims (xk x σ k) top t).run p)
-      obtain ⟨w, hw⟩ := probComp_support_nonempty ((simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2)
-      have h1 := hq k hk w ((mem_support_bind_iff _ _ _).mpr ⟨z, hz, hw⟩)
-      have h2 := fused_sim_count_mono prims _ top (hinj k hk) (cont z.1) z.2 w hw
-      have h3 := hcount k hk z hz
-      omega
-    -- the hit part
-    have hhit : ∑ k ∈ H \ V, (∑' z, Pr{let y ← (fusedImpl prims (xk x σ k) top t).run p}[y = z] *
-        Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2]) ≤ ct := by
-      rcases (H \ V).eq_empty_or_nonempty with he | ⟨k₀, hk₀⟩
-      · rw [he, Finset.sum_empty]; exact zero_le
-      have hct1 : ct = 1 := by
-        obtain ⟨u, hu, -⟩ := (hmemH k₀).mp (Finset.mem_sdiff.mp hk₀).1
-        rw [hct, hu]; rfl
-      rw [hct1, Nat.cast_one]
-      calc ∑ k ∈ H \ V, (∑' z, Pr{let y ← (fusedImpl prims (xk x σ k) top t).run p}[y = z] *
-            Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2])
-          ≤ ∑ k ∈ H \ V, (1 : ℝ≥0∞) := Finset.sum_le_sum fun k _ => by
-            rw [← OracleComp.prEvent_bind_eq_tsum]; exact prEvent_le_one _
-        _ = ((H \ V).card : ℝ≥0∞) := by simp
-        _ ≤ 1 := by exact_mod_cast (Finset.card_le_card Finset.sdiff_subset).trans hH
-    -- the other values
-    have hrest : ∑ k ∈ Finset.univ \ V', (∑' z, Pr{let y ← (fusedImpl prims (xk x σ k) top t).run p}[y = z] *
-        Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2]) ≤
-          ((q - (p.2.2 + ct) : ℕ) : ℝ≥0∞) := by
-      rcases (Finset.univ \ V').eq_empty_or_nonempty with he | ⟨k₁, hk₁⟩
-      · rw [he, Finset.sum_empty]; exact zero_le
-      have hnot : ∀ k ∈ Finset.univ \ V', k ∉ V ∧ ¬HitT σ t k := fun k hk => by
-        have := (Finset.mem_sdiff.mp hk).2
-        rw [hV', Finset.mem_union, not_or] at this
-        exact ⟨this.1, fun h => this.2 ((hmemH k).mpr h)⟩
-      obtain ⟨hk₁V, hk₁H⟩ := hnot k₁ hk₁
-      set M := (fusedImpl prims (xk x σ k₁) top t).run p with hM
-      have hstep : ∀ k ∈ Finset.univ \ V', (fusedImpl prims (xk x σ k) top t).run p = M := fun k hk =>
-        fusedImpl_upd_eq prims x σ top (hinj k (hnot k hk).1) (hinj k₁ hk₁V) t p hrev (hnot k hk).2 hk₁H
-      have hz : ∀ z ∈ support M, ∑ k ∈ Finset.univ \ V',
-          Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2] ≤
-            ((q - (p.2.2 + ct) : ℕ) : ℝ≥0∞) := by
-        intro z hzM
-        obtain ⟨hzD, hzσ⟩ := fused_miss prims (xk x σ k₁) top σ t p hD hσ hrev
-          (fun u hu hs => hk₁H ⟨u, hu, (hitT_iff x σ k₁ u).mp hs⟩) z hzM
-        refine (ih z.1 V' z.2 (fun k hk => hinj k fun h => hk (hV' ▸ Finset.mem_union_left _ h)) hzD hzσ
-          (fun k hk w hw => ?_)).trans ?_
-        · have hkV : k ∉ V := fun h => hk (hV' ▸ Finset.mem_union_left _ h)
-          refine hq k hkV w ((mem_support_bind_iff _ _ _).mpr ⟨z, ?_, hw⟩)
-          rw [hstep k (Finset.mem_sdiff.mpr ⟨Finset.mem_univ _, hk⟩)]
-          exact hzM
-        · have := hcount k₁ hk₁V z hzM
-          exact_mod_cast (by omega : q - z.2.2.2 ≤ q - (p.2.2 + ct))
-      calc ∑ k ∈ Finset.univ \ V', (∑' z, Pr{let y ← (fusedImpl prims (xk x σ k) top t).run p}[y = z] *
-            Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2])
-          = ∑ k ∈ Finset.univ \ V', (∑' z, Pr{let y ← M}[y = z] *
-            Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2]) :=
-            Finset.sum_congr rfl fun k hk => by rw [hstep k hk]
-        _ = ∑' z, Pr{let y ← M}[y = z] * ∑ k ∈ Finset.univ \ V',
-            Pr{let z' ← (simulateQ (fusedImpl prims (xk x σ k) top) (cont z.1)).run z.2}[σ ∈ z'.2.1.2] := by
-            rw [← Summable.tsum_finsetSum fun _ _ => CompleteLattice.summable]
-            exact tsum_congr fun z => (Finset.mul_sum _ _ _).symm
-        _ ≤ ∑' z, Pr{let y ← M}[y = z] * ((q - (p.2.2 + ct) : ℕ) : ℝ≥0∞) := tsum_le_tsum fun z => by
-            by_cases hzM : z ∈ support M
-            · exact mul_le_mul_right (hz z hzM) _
-            · simp [prEvent_eq_zero_of_not_mem_support _ hzM]
-        _ ≤ ((q - (p.2.2 + ct) : ℕ) : ℝ≥0∞) := by
-            rw [ENNReal.tsum_mul_right]; exact mul_le_of_le_one_left' (OracleComp.tsum_prEvent_le_one _)
-    by_cases hne : (Finset.univ \ V).Nonempty
-    · refine (add_le_add hhit hrest).trans ?_
-      obtain ⟨k, hk⟩ := hne
-      have := hbud k (Finset.mem_sdiff.mp hk).2
-      rw [← Nat.cast_add]
-      exact_mod_cast (by omega : ct + (q - (p.2.2 + ct)) ≤ q - p.2.2)
-    · have hV : Finset.univ \ V = ∅ := Finset.not_nonempty_iff_eq_empty.mp hne
-      have h1 : H \ V = ∅ := Finset.subset_empty.mp (hV ▸ Finset.sdiff_subset_sdiff (Finset.subset_univ _) (Finset.Subset.refl V))
-      have h2 : Finset.univ \ V' = ∅ := Finset.subset_empty.mp
-        (hV ▸ Finset.sdiff_subset_sdiff (Finset.Subset.refl _) (hV' ▸ Finset.subset_union_left))
-      rw [h1, h2, Finset.sum_empty, add_zero]
-      exact zero_le
-
 /-! ## The calls of the dealer before the forger -/
-
-theorem simulateQ_withCount_liftFree {σ α : Type} (I : QueryImpl (WorldSpec C) (StateT σ ProbComp))
-    (oa : OracleComp (RoSpec C) α) :
-    simulateQ (withCount I) (liftFree oa) =
-      simulateQ ((fun t => withCount I (.inr (.inr t))) : QueryImpl (RoSpec C) (StateT (σ × ℕ) ProbComp)) oa := by
-  refine Eq.trans ?_ ((simulateQ_free (fun t => withCount I (.inl t)) (fun t => withCount I (.inr t))
-    (liftComp oa (LocalSpec C))).trans (simulateQ_liftComp_ro _ oa))
-  congr 1
-  funext t
-  rcases t with t | t <;> rfl
-
-/-- `mapM` of steps that each add one to the count adds the length of the list. -/
-theorem mapM_count {σ α β : Type} (f : α → StateT (σ × ℕ) ProbComp β)
-    (hf : ∀ a s, ∀ z ∈ support ((f a).run s), z.2.2 = s.2 + 1) :
-    ∀ (l : List α) (s : σ × ℕ), ∀ z ∈ support ((l.mapM f).run s), z.2.2 = s.2 + l.length := by
-  intro l
-  induction l with
-  | nil => intro s z hz; simp at hz; subst hz; rfl
-  | cons a l ih =>
-    intro s z hz
-    simp only [List.mapM_cons, StateT.run_bind, mem_support_bind_iff, StateT.run_pure, support_pure,
-      Set.mem_singleton_iff] at hz
-    obtain ⟨w, hw, w', hw', rfl⟩ := hz
-    rw [ih w.2 w' hw', hf a s w hw, List.length_cons]
-    omega
-
-theorem prfValue_count {σ : Type} (I : QueryImpl (WorldSpec C) (StateT σ ProbComp)) (seeds : C.Term → HashOutput)
-    (y : Point) (s : σ × ℕ) : ∀ z ∈ support ((simulateQ (withCount I) (liftFree (prfValue seeds y))).run s),
-      z.2.2 = s.2 + C.n.choose (C.t - 1) := by
-  intro z hz
-  rw [simulateQ_withCount_liftFree] at hz
-  simp only [prfValue, simulateQ_bind, simulateQ_list_mapM, simulateQ_pure, StateT.run_bind,
-    mem_support_bind_iff, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hz
-  obtain ⟨w, hw, rfl⟩ := hz
-  have hlen : C.terms.length = C.n.choose (C.t - 1) := by
-    rw [Committee.terms, Finset.length_toList, Finset.card_univ, card_term]
-  rw [← hlen]
-  refine mapM_count _ (fun T s' z hz => ?_) C.terms s w hw
-  simp only [prf, simulateQ_map, StateT.run_map, support_map, Set.mem_image] at hz
-  obtain ⟨z', hz', rfl⟩ := hz
-  erw [simulateQ_query] at hz'
-  simp only [OracleQuery.input_query, OracleQuery.cont_query, StateT.run_map, support_map,
-    Set.mem_image] at hz'
-  obtain ⟨w', hw', rfl⟩ := hz'
-  change w' ∈ support ((fun z => (z.1, z.2, s'.2 + 1)) <$>
-    (I (Sum.inr (Sum.inr (Sum.inl (Query.prf (seeds T) y))))).run s'.1) at hw'
-  rw [support_map] at hw'
-  obtain ⟨w'', -, rfl⟩ := hw'
-  rfl
-
-theorem topJobs_head : ∃ j rest pt, topJobs = j :: rest ∧ j.points = [pt] := by
-  have hmem : (⟨.chainEnd (topKey ⟨0, by decide⟩) ⟨0, by decide⟩,
-      [.chain topLayer (topKey ⟨0, by decide⟩) ⟨0, by decide⟩ (digit 0)]⟩ : Job) ∈ topJobs := by
-    simp only [topJobs, List.mem_flatMap, List.mem_map, List.mem_finRange, true_and]
-    exact ⟨⟨0, by decide⟩, ⟨0, by decide⟩, rfl⟩
-  obtain ⟨j, rest, h⟩ := List.exists_cons_of_ne_nil (List.ne_nil_of_mem hmem)
-  have hj : j ∈ topJobs := h ▸ List.mem_cons_self
-  simp only [topJobs, List.mem_flatMap, List.mem_map, List.mem_finRange, true_and] at hj
-  obtain ⟨b, l, rfl⟩ := hj
-  exact ⟨_, rest, _, h, rfl⟩
-
-theorem dealer_first {m : Type → Type} [Monad m] [LawfulMonad m] (lift : ∀ {α : Type}, OracleComp HashSpec α → m α)
-    (F : Point → m Digest) (P : PublicParameter) :
-    ∃ pt, ∃ R : Digest → m (Option TreeOutput), referenceTree lift F P emptyTop .top = F pt >>= R := by
-  obtain ⟨j, rest, pt, h, hj⟩ := topJobs_head
-  simp only [referenceTree, ceremonyOutput, h, List.mapM_cons, referenceJob, hj, List.mapM_nil, bind_assoc,
-    map_bind, pure_bind]
-  exact ⟨pt, _, rfl⟩
-
-set_option linter.constructorNameAsVariable false in
-/-- The top tree of the dealer costs at least the `C(n, t - 1)` calls of its first PRF value. -/
-theorem dealer_count {σ : Type} (I : QueryImpl (WorldSpec C) (StateT σ ProbComp)) (x : Keys3 C) (s : σ × ℕ) :
-    ∀ z ∈ support ((simulateQ (withCount I) (referenceTree (fun oa => liftFree (tweakable oa))
-      (fun p => liftFree (prfValue x.2.1 p)) x.1 emptyTop .top)).run s), s.2 + C.n.choose (C.t - 1) ≤ z.2.2 := by
-  intro z hz
-  obtain ⟨pt, R, h⟩ := dealer_first (m := OracleComp (WorldSpec C)) (fun oa => liftFree (tweakable oa))
-    (fun p => liftFree (prfValue x.2.1 p)) x.1
-  rw [h, simulateQ_bind, StateT.run_bind, mem_support_bind_iff] at hz
-  obtain ⟨w, hw, hz⟩ := hz
-  rw [← prfValue_count I x.2.1 pt s w hw]
-  exact withCount_mono I _ w.2 z hz
-
-set_option maxRecDepth 100000 in
-theorem dealerBudget : DealerBudget prims C := by
-  intro A q hq _
-  obtain ⟨x, hx⟩ := probComp_support_nonempty (keyGen3 (C := C))
-  obtain ⟨r, hr⟩ := probComp_support_nonempty (runSigningWorld prims (gameAfter A x))
-  have hrq := queryBound_gameAfter prims A q hq x hx r hr
-  rw [runSigningWorld_eq_withCount, support_map] at hr
-  obtain ⟨w, hw, rfl⟩ := hr
-  unfold gameAfter at hw
-  rw [simulateQ_bind, StateT.run_bind, mem_support_bind_iff] at hw
-  obtain ⟨o, ho, hw⟩ := hw
-  have h1 := dealer_count (signImpl prims) x ((∅ : HashCache C), 0) o ho
-  have h2 := withCount_mono (signImpl prims) _ o.2 w hw
-  simp only at hrq h1
-  omega
 
 /-! ## `ffAfter` in the split world -/
 
@@ -1331,140 +944,9 @@ theorem probEvent_bind_le_of_imp {α β : Type} (m : ProbComp α) (g : α → Pr
   · rw [prEvent_eq_zero_of_not_mem_support _ ha, zero_mul]
     exact zero_le
 
-theorem mem_support_keyGen3 (x : Keys3 C) : x ∈ support (keyGen3 (C := C)) := by
-  simp [keyGen3]
-
-set_option maxRecDepth 100000 in
-/-- The budget of the game bounds the split run of `ffAfter`. -/
-theorem split_budget (A : TsigAdversary C) (q : ℕ) (hq : HasSigningQueryBound prims (tsigGame A) q) (x : Keys3 C)
-    (hinj : Function.Injective (slotInput x.2.1 x.2.2)) :
-    ∀ w ∈ support (dealerSlot (C := C) x.1 >>= restOf prims A x), w.2.2 ≤ q := by
-  intro w hw
-  have hg : gameAfter A x = (fun w => w.1.1) <$> ffAfter A x := by
-    rw [← flaggedAfter_forget, ← ffAfter_forget, Functor.map_map]
-  have hr : (w.1.1.1, w.2.2) ∈ support (runSigningWorld prims (gameAfter A x)) := by
-    rw [hg, runSigningWorld_map, support_map, runSigningWorld_eq_split prims x.2.1 x.2.2 hinj, support_map,
-      split_ffAfter prims A x hinj]
-    exact ⟨(w.1, w.2.2), ⟨w, hw, rfl⟩, rfl⟩
-  exact queryBound_gameAfter prims A q hq x (mem_support_keyGen3 x) _ hr
-
 theorem not_revealed_empty (σ : KeySlot C) : ¬Revealed (∅ : Finset C.Party) σ := by
   rcases σ with T | p <;> simp [Revealed]
 
-set_option linter.constructorNameAsVariable false in
-set_option maxRecDepth 100000 in
-/-- After each top tree of the dealer, the first hits of `σ` over its good values cost at most
-`q - C(n, t - 1)`. -/
-theorem rest_sum_le (A : TsigAdversary C) (q : ℕ) (hq : HasSigningQueryBound prims (tsigGame A) q) (x : Keys3 C)
-    (σ : KeySlot C) (V : Finset HashOutput) (hV : ∀ u ∉ V, Function.Injective (slotInput (xk x σ u).2.1 (xk x σ u).2.2))
-    (u₀ : HashOutput) (hu₀ : u₀ ∉ V) (os : Option TreeOutput × WState C) (hos : os ∈ support (dealerSlot (C := C) x.1)) :
-    ∑ u ∈ Finset.univ \ V, Pr{let w ← restOf prims A (xk x σ u) os}[σ ∈ w.1.2] ≤
-      ((q - C.n.choose (C.t - 1) : ℕ) : ℝ≥0∞) := by
-  rcases os with ⟨_ | (top | tree), s⟩
-  · refine le_of_eq_of_le (Finset.sum_eq_zero fun u _ => ?_) zero_le
-    simp [restOf]
-  · have hC : C.n.choose (C.t - 1) ≤ s.2 := by
-      have h := dealer_count (routedImpl prims (xk x σ u₀).2.1 (xk x σ u₀).2.2) (xk x σ u₀) (((∅, ∅), 0) : WState C)
-        (some (.top top), s) (by rw [split_referenceTree prims _ _ (hV u₀ hu₀)]; exact hos)
-      simpa using h
-    have hbud : ∀ u ∉ V, ∀ z ∈ support ((simulateQ (fusedImpl prims (xk x σ u) top) (A ⟨top.root, x.1⟩ top)).run
-        (((tsigInit, false), ∅), s)), z.2.2.2 ≤ q := by
-      intro u hu z hz
-      obtain ⟨v, hv⟩ := probComp_support_nonempty ((simulateQ (splitWorld prims (xk x σ u).2.1 (xk x σ u).2.2)
-        (tsigFinish (dealtOf (xk x σ u) top) (z.1, z.2.1.1.1))).run z.2.2)
-      have h1 : z.2.2.2 ≤ v.2.2 := by with_reducible exact withCount_mono _ _ z.2.2 v hv
-      have h2 := split_budget prims A q hq (xk x σ u) (hV u hu) (((v.1.1, z.2.1.1.2), z.2.1.2), v.2)
-        ((mem_support_bind_iff _ _ _).mpr ⟨(some (.top top), s), hos, (mem_support_bind_iff _ _ _).mpr
-          ⟨z, hz, by rw [support_map]; with_reducible exact Set.mem_image_of_mem _ hv⟩⟩)
-      exact h1.trans h2
-    calc ∑ u ∈ Finset.univ \ V, Pr{let w ← restOf prims A (xk x σ u) (some (.top top), s)}[σ ∈ w.1.2]
-        ≤ ∑ u ∈ Finset.univ \ V, Pr{let z ← (simulateQ (fusedImpl prims (xk x σ u) top)
-            (A ⟨top.root, x.1⟩ top)).run (((tsigInit, false), ∅), s)}[σ ∈ z.2.1.2] :=
-          Finset.sum_le_sum fun u _ => probEvent_bind_le_of_imp _ _ _ _ fun z _ w hw hσ => by
-            rw [support_map] at hw
-            obtain ⟨v, -, rfl⟩ := hw
-            exact hσ
-      _ ≤ ((q - s.2 : ℕ) : ℝ≥0∞) := sum_ff_le prims x σ top q (A ⟨top.root, x.1⟩ top) V (((tsigInit, false), ∅), s) hV
-          (not_revealed_empty σ) (Finset.notMem_empty σ) hbud
-      _ ≤ ((q - C.n.choose (C.t - 1) : ℕ) : ℝ≥0∞) := by exact_mod_cast Nat.sub_le_sub_left hC q
-  · refine le_of_eq_of_le (Finset.sum_eq_zero fun u _ => ?_) zero_le
-    simp [restOf]
-
-set_option maxRecDepth 100000 in
-/-- Over all values of the key `σ`, its first hits with distinct keys cost at most `q - C(n, t - 1)`. -/
-theorem core_sum (A : TsigAdversary C) (q : ℕ) (hq : HasSigningQueryBound prims (tsigGame A) q) (x : Keys3 C)
-    (σ : KeySlot C) :
-    ∑ u : HashOutput, Pr{let z ← (fun r => (xk x σ u, r)) <$> runSigningWorld prims (ffAfter A (xk x σ u))}[
-      ¬KeyCollision z.1.2.1 z.1.2.2 ∧ σ ∈ z.2.1.2] ≤
-        ((q - C.n.choose (C.t - 1) : ℕ) : ℝ≥0∞) := by
-  classical
-  obtain ⟨V, hVdef⟩ : ∃ V : Finset HashOutput, V = Finset.univ.filter fun u =>
-      KeyCollision (xk x σ u).2.1 (xk x σ u).2.2 := ⟨_, rfl⟩
-  have hV : ∀ u ∉ V, Function.Injective (slotInput (xk x σ u).2.1 (xk x σ u).2.2) := fun u hu => by
-    have h : ¬KeyCollision (xk x σ u).2.1 (xk x σ u).2.2 := fun h => hu (by rw [hVdef]; simpa using h)
-    simp only [KeyCollision, not_or, not_not] at h
-    exact slotInput_injective h.1 h.2
-  have hterm : ∀ u, Pr{let z ← (fun r => (xk x σ u, r)) <$> runSigningWorld prims (ffAfter A (xk x σ u))}[
-      ¬KeyCollision z.1.2.1 z.1.2.2 ∧ σ ∈ z.2.1.2] =
-        if u ∈ V then 0 else Pr{let w ← dealerSlot (C := C) x.1 >>= restOf prims A (xk x σ u)}[σ ∈ w.1.2] := by
-    intro u
-    rw [prEvent_map]
-    split_ifs with hu
-    · refine prEvent_eq_zero_of_forall_mem_support _ _ fun r _ h => h.1 ?_
-      rw [hVdef] at hu
-      simpa using hu
-    · have hc : ¬KeyCollision (xk x σ u).2.1 (xk x σ u).2.2 := fun h => hu (by rw [hVdef]; simpa using h)
-      simp only [hc, not_false_eq_true, true_and]
-      rw [runSigningWorld_eq_split prims _ _ (hV u hu), prEvent_map, split_ffAfter prims A _ (hV u hu)]
-      rfl
-  simp only [hterm]
-  rw [Finset.sum_ite, Finset.sum_const_zero, zero_add, ← Finset.sdiff_eq_filter]
-  rcases (Finset.univ \ V).eq_empty_or_nonempty with he | ⟨u₀, hu₀⟩
-  · rw [he, Finset.sum_empty]; exact zero_le
-  have hu₀' : u₀ ∉ V := (Finset.mem_sdiff.mp hu₀).2
-  simp only [OracleComp.prEvent_bind_eq_tsum]
-  rw [← Summable.tsum_finsetSum fun _ _ => CompleteLattice.summable]
-  calc ∑' os, ∑ u ∈ Finset.univ \ V, Pr{let z ← dealerSlot (C := C) x.1}[z = os] *
-        Pr{let w ← restOf prims A (xk x σ u) os}[σ ∈ w.1.2]
-      = ∑' os, Pr{let z ← dealerSlot (C := C) x.1}[z = os] *
-          ∑ u ∈ Finset.univ \ V, Pr{let w ← restOf prims A (xk x σ u) os}[σ ∈ w.1.2] :=
-        tsum_congr fun os => (Finset.mul_sum _ _ _).symm
-    _ ≤ ∑' os, Pr{let z ← dealerSlot (C := C) x.1}[z = os] * ((q - C.n.choose (C.t - 1) : ℕ) : ℝ≥0∞) :=
-        tsum_le_tsum fun os => by
-          by_cases hos : os ∈ support (dealerSlot (C := C) x.1)
-          · exact mul_le_mul_right (rest_sum_le prims A q hq x σ V hV u₀ hu₀' os hos) _
-          · simp [prEvent_eq_zero_of_not_mem_support _ hos]
-    _ ≤ ((q - C.n.choose (C.t - 1) : ℕ) : ℝ≥0∞) := by
-        rw [ENNReal.tsum_mul_right]; exact mul_le_of_le_one_left' (OracleComp.tsum_prEvent_le_one _)
-
-theorem keyHitBound : KeyHitBound prims C := by
-  intro A q hq σ
-  have e : ffRun prims A = (do
-      let P ← $ᵗ PublicParameter
-      let seeds ← $ᵗ (C.Term → HashOutput)
-      let pk ← $ᵗ (C.Pair → HashOutput)
-      (fun r => ((P, seeds, pk), r)) <$> runSigningWorld prims (ffAfter A (P, seeds, pk))) := by
-    rw [bind_keyGen3]
-    rfl
-  rw [e, ← card_hashOutput]
-  rcases σ with T | p
-  · refine prEvent_bind_le_of_forall_le_of_support _ _ _ fun P _ => ?_
-    refine probEvent_resample T _ _ _ fun g => sum_tsum_bind_le _ _ _ fun pk => ?_
-    exact core_sum prims A q hq (P, g, pk) (.inl T)
-  · refine prEvent_bind_le_of_forall_le_of_support _ _ _ fun P _ =>
-      prEvent_bind_le_of_forall_le_of_support _ _ _ fun seeds _ => ?_
-    refine probEvent_resample p _ _ _ fun g => ?_
-    exact core_sum prims A q hq (P, seeds, g) (.inr p)
-
 end SeedHitProof
-
-open SeedHitProof in
-/-- `SeedHitBound`: a call of the forger on a hidden key costs `seedHitError`. -/
-theorem seedHitBound (prims : Primitives) (C : Committee) : SeedHitBound prims C :=
-  seedHitBound_of_stages prims (dealerBudget prims) (distinctFlagBound_of_keyHit prims (keyHitBound prims))
-
-/-- info: 'ThresholdLeanXmssSecurity.seedHitBound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms seedHitBound
 
 end ThresholdLeanXmssSecurity

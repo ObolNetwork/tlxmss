@@ -5,7 +5,7 @@ import XmssSecurity.Scan.PerKey
 /-!
 # The lane 2 potential of leanVM as one capped potential
 
-`probEvent_capped_expect_le` (`SigningCappedExpect`) takes one potential with an upper step bound
+The capped expectation bound (`SigningLedgerExpect`) takes one potential with an upper step bound
 of `1 / N` at each counted output-side call. The lane 2 proof of leanVM (`Ghost.collision_le_core`)
 is not of that form. This module gives it that form.
 
@@ -69,12 +69,6 @@ attribute [local instance] Classical.propDecidable
 
 variable {κ σ : Type} {spec : OracleSpec κ} (impl : QueryImpl spec (StateT σ ProbComp))
   (p inputSide : κ → Prop)
-
-theorem countImpl_support_count (t : κ) (st : σ × ℕ) (x : spec t × (σ × ℕ))
-    (hx : x ∈ support ((countImpl impl p t).run st)) : x.2.2 = st.2 + if p t then 1 else 0 := by
-  simp only [countImpl, StateT.run_mk, support_map, Set.mem_image] at hx
-  obtain ⟨y, -, rfl⟩ := hx
-  rfl
 
 /-- Two functions that agree on the support have the same expectation. -/
 theorem tsum_congr_support {β : Type} (mx : ProbComp β) (F G : β → ℝ≥0∞)

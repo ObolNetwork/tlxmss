@@ -1,16 +1,7 @@
-//! This module implements the setup and the quorum signing of the leanXMSS note, with the threshold PRF of [PRAWNS].
+//! This module implements the quorum signing of the leanXMSS note, with the threshold PRF of [PRAWNS].
 //!
 //! - `F(x)` is the XOR of `H16(PRF || k_T || x)` over all terms `T`, so the holders of the terms share `F(x)` with no
 //!   messages.
-//! - `seed_gen` derives `P` from a contribution of each operator.
-//!   - It derives each term seed from the parts of all its holders.
-//!   - It derives each pair key from the parts of both operators.
-//! - One commit-reveal carries all contributions and parts, as Section 2.1 of the note asks.
-//!   - A commitment hashes the tag `thlxmss-commit`, the sender, the receiver and the reveal.
-//!   - Naming both operators is an addition to the note, so a corrupt operator cannot copy a commitment.
-//!   - An echo then carries the hash of all contributions and a hash of the shared seeds.
-//!   - An operator aborts on a mismatch.
-//!   - The keygen of the prototype sends the parts in one round with no commitments.
 //! - `seed_T` keys only the PRF, and `k_ij` keys only the signing masks. The ceremonies use fresh PRSS keys of their
 //!   own.
 //! - A quorum of `t` operators holds every term, because a term contains only `t - 1` operators. Each term goes to its
@@ -30,18 +21,21 @@
 //!
 //! [PRAWNS]: https://eprint.iacr.org/2026/2142
 
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
-use primitives::load_at;
+use primitives::hash::Hasher;
 use tracing::instrument;
 
-use crate::mpc::{self, Group, Key, LANES, Party, Replicated, Tag, tag};
-use crate::net::{Channel, Network};
-use crate::wots::{
-    self, CHAIN_LEN, Digest, Layer, TWEAK_RANDOMIZER, V, layer_address, prf_address, truncated_hash, xor,
-};
+use crate::node::net::{Channel, Network};
+use crate::wots::{self, CHAIN_LEN, Digest, Layer, TWEAK_RANDOMIZER, V, layer_address, prf_address, xor};
+
+/// The tag of the threshold PRF.
+pub const PRF: &Tag = &tag(b"thlxmss-prf");
+
+/// The tag of the signing masks.
+pub const MASK: &Tag = &tag(b"thlxmss-mask");
+
+pub type Key = [u8; 32];
 
 /// One row of `cpk`, the published values of one chain, `y_1 XOR F(X_1)`, `y_2 XOR F(X_2)` and the
 /// chain end `y_3`.
@@ -57,120 +51,64 @@ pub struct Operator {
     pub k_ij: Vec<Key>,
 }
 
-impl Operator {
-    /// The file of an operator holds `t`, the operator number, `P`, the seeds, the pair keys and one last byte.
-    ///
-    /// A version that recorded no count of the keys of a bottom tree wrote no last byte, and it refuses a file with
-    /// one. So no such version runs a ceremony on the seeds of this file.
-    pub fn bytes(&self, t: usize) -> Vec<u8> {
-        [
-            &[t as u8, self.id as u8][..],
-            &self.public_parameter,
-            &self.sk.concat(),
-            &self.k_ij.concat(),
-            &[0],
-        ]
-        .concat()
+#[derive(Clone)]
+pub struct Group {
+    pub n: usize,
+    pub t: usize,
+    /// The operators of each term, as a bit set.
+    pub terms: Vec<u32>,
+}
+
+impl Group {
+    pub fn new(t: usize) -> Group {
+        assert!((1..=16).contains(&t), "the threshold t must be in 1..=16");
+        let n = 2 * t - 1;
+        let terms = (0..1u32 << n)
+            .filter(|set| set.count_ones() as usize + 1 == t)
+            .collect();
+        Group { n, t, terms }
     }
 
-    /// Whether the file of the operator has the last byte of `bytes`. Then each bottom ceremony of its seeds
-    /// recorded its count of keys.
-    pub fn counts(dir: &Path) -> bool {
-        fs::metadata(dir.join("operator")).unwrap().len() % 32 == 19
+    pub fn holds(&self, i: usize, k: usize) -> bool {
+        self.terms[k] >> i & 1 == 0
     }
 
-    pub fn load(dir: &Path) -> (Group, Operator) {
-        let bytes = fs::read(dir.join("operator")).unwrap();
-        let group = Group::new(bytes[0] as usize);
-        let held = group.held(bytes[1] as usize).len();
-        let end = 18 + 32 * (held + group.n);
-        assert!(bytes.len() == end || bytes.len() == end + 1);
-        let keys: Vec<Key> = bytes[18..end].chunks(32).map(|k| k.try_into().unwrap()).collect();
-        let operator = Operator {
-            id: bytes[1] as usize,
-            public_parameter: bytes[2..18].try_into().unwrap(),
-            sk: keys[..held].to_vec(),
-            k_ij: keys[held..].to_vec(),
-        };
-        (group, operator)
+    pub fn held(&self, i: usize) -> Vec<usize> {
+        (0..self.terms.len()).filter(|&k| self.holds(i, k)).collect()
     }
 }
 
-/// The tag of the commitments of `seed_gen`.
-pub const SEED_GEN_COMMIT: &Tag = &tag(b"thlxmss-commit");
+/// A tag block, the first 32 bytes of each input of `H` except `Th`.
+pub type Tag = [u8; 32];
 
-/// The tag of the hash of all contributions, which gives `P`.
-pub const PARAMETER: &Tag = &tag(b"thlxmss-keygen-parameter");
-
-pub const KEYGEN_TERM: &Tag = &tag(b"thlxmss-keygen-term");
-pub const KEYGEN_PAIR: &Tag = &tag(b"thlxmss-keygen-pair");
-pub const KEYGEN_ECHO: &Tag = &tag(b"thlxmss-keygen-echo");
-
-/// The tag of the threshold PRF.
-pub const PRF: &Tag = &tag(b"thlxmss-prf");
-
-/// The tag of the signing masks.
-pub const MASK: &Tag = &tag(b"thlxmss-mask");
-
-/// `seed_gen` in three rounds. Each operator commits to and reveals `[contribution to P || seed parts
-/// of the terms shared with j || pair part for j]` for each `j`. Then it echoes `[H(all P
-/// contributions) || hash of the seeds shared with j]`, and it aborts on a mismatch.
-pub async fn seed_gen(group: &Group, network: &Arc<Network>) -> Result<Operator, String> {
-    let id = network.id;
-    let contribution: Key = rand::random();
-    let parts = mpc::Parts::random(group);
-    let outgoing = (0..group.n)
-        .map(|j| [&contribution[..], &parts.reveal(group, id, j)].concat())
-        .collect();
-    let mut channel = network.channel();
-    let received = mpc::commit_reveal(&mut channel, id, SEED_GEN_COMMIT, outgoing).await?;
-    let contributions: Vec<u8> = (0..group.n)
-        .flat_map(|j| match j == id {
-            true => contribution.to_vec(),
-            false => received[j][..32].to_vec(),
-        })
-        .collect();
-    let contributions_hash = mpc::tagged_hash(PARAMETER, &[&contributions]);
-    let revealed: Vec<&[u8]> = received.iter().map(|bytes| &bytes[32.min(bytes.len())..]).collect();
-    let (sk, k_ij) = parts.keys(group, id, &revealed, [KEYGEN_TERM, KEYGEN_PAIR]);
-    let seed_digest = |j: usize| mpc::shared_keys_hash(group, KEYGEN_ECHO, id, j, &sk);
-    let echo = |j: usize| [&contributions_hash[..], &seed_digest(j)].concat();
-    let echoes = channel.exchange_bytes((0..group.n).map(echo).collect()).await?;
-    let others = || (0..group.n).filter(|&j| j != id);
-    if let Some(j) = others().find(|&j| !echoes[j].starts_with(&contributions_hash)) {
-        return Err(format!("operator {j} received other contributions"));
+/// The tag block of `name`, the ASCII name padded on the right with `_` to 32 bytes. Bytes 24 to 31 of each `Th` input
+/// `P || A || payload` are the zero bytes of the address `A`. A tag block has no zero byte, so no `Th` input starts
+/// with a tag block. A tag of 24 bytes or fewer can be equal to the start of a `Th` input, so a tag block is as long as
+/// `P || A`.
+pub const fn tag(name: &[u8]) -> Tag {
+    assert!(name.len() <= 32, "a tag name has more than 32 bytes");
+    let mut block = [b'_'; 32];
+    let mut i = 0;
+    while i < name.len() {
+        assert!(name[i] != 0, "a tag name has a zero byte");
+        block[i] = name[i];
+        i += 1;
     }
-    if let Some(j) = others().find(|&j| echoes[j][32..] != seed_digest(j)) {
-        return Err(format!("operator {j} holds other seeds"));
-    }
-    Ok(Operator {
-        id,
-        public_parameter: contributions_hash[..16].try_into().unwrap(),
-        sk,
-        k_ij,
-    })
+    block
 }
 
-pub fn digest_lanes(digest: &Digest) -> [u64; 2] {
-    load_at(digest, 0)
+/// `H(tag || parts)`. Each domain of `H` except `Th` has its own tag block, or for a setup its own tag block and phase
+/// byte, so no two domains share an input.
+pub fn tagged_hash(tag: &Tag, parts: &[&[u8]]) -> Key {
+    let mut hasher = Hasher::new();
+    let hasher = parts
+        .iter()
+        .fold(hasher.update(tag), |hasher, part| hasher.update(part));
+    hasher.finalize()
 }
 
-pub fn lanes_digest(low: u64, high: u64) -> Digest {
-    load_at(&[low, high], 0)
-}
-
-/// Adds the shares of `F(x)` for each instance into the lanes `lanes` of the held terms. The public
-/// part does not change.
-pub fn prf_inputs<const W: usize>(party: &Party, xs: &[Digest], blocks: &mut Replicated<W>, lanes: [usize; 2]) {
-    for (block, xs) in blocks.blocks_mut().zip(xs.chunks(LANES)) {
-        for (slot, x) in xs.iter().enumerate() {
-            for (seed, words) in party.seeds.iter().zip(&mut block[1..]) {
-                let [low, high] = digest_lanes(&truncated_hash(PRF, &[seed, x]));
-                words[lanes[0]].0[slot] ^= low;
-                words[lanes[1]].0[slot] ^= high;
-            }
-        }
-    }
+pub fn truncated_hash(tag: &Tag, parts: &[&[u8]]) -> Digest {
+    tagged_hash(tag, parts)[..16].try_into().unwrap()
 }
 
 /// `Eval` of PRAWNS. It gives the part of this operator for `F(x)` in the quorum `J`, with the
@@ -285,173 +223,55 @@ pub async fn sign(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::env;
+pub mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+    use std::thread;
 
-    use crate::dkg::BATCH_SIZE;
-    use crate::mpc::tests::{local_networks, random_keys};
-    use crate::mpc::{PRSS_COMMIT, Reshare, commitment};
+    use lean_xmss::internals::{codeword, message_digest};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use tokio::runtime::Runtime;
+
+    use crate::dealer;
+    use crate::node::net::pack;
     use crate::prawns::*;
-    use crate::wots::{address, tweak};
+    use crate::wots::{LAYER_HEIGHT, address, tweak};
 
-    #[derive(Clone, Copy, Debug)]
-    enum Setup {
-        SeedGen,
-        Prss,
-    }
-
-    /// The commitment and the reveal of operator 2 to operator `j`, from the tag, `j` and the
-    /// reveal of an honest operator.
-    type Commit = fn(&Tag, usize, Vec<u8>) -> (Key, Vec<u8>);
-
-    /// The echo of operator 2, from the hash of all `P` contributions in `seed_gen`.
-    type Echo = fn(Key) -> Vec<u8>;
-
-    /// Operator 2 runs the rounds of a setup by hand. All its parts are 7.
-    async fn corrupt_setup(network: &Arc<Network>, t: usize, setup: Setup, commit: Commit, echo: Echo) {
+    /// Each operator runs `run` with its network and random seeds of all terms.
+    pub fn local_networks<T: Send>(t: usize, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
         let group = Group::new(t);
-        let n = group.n;
-        let (tag, prefix) = match setup {
-            Setup::SeedGen => (SEED_GEN_COMMIT, 32),
-            Setup::Prss => (PRSS_COMMIT, 0),
-        };
-        let shared = |j: usize| {
-            let terms = 0..group.terms.len();
-            terms.filter(|&k| group.holds(2, k) && group.holds(j, k)).count()
-        };
-        let (commitments, reveals): (Vec<Key>, Vec<Vec<u8>>) = (0..n)
-            .map(|j| commit(tag, j, vec![7; prefix + 32 * (shared(j) + 1)]))
-            .unzip();
-        let mut channel = network.channel();
-        match setup {
-            Setup::SeedGen => {
-                let commitments = commitments.iter().map(|c| c.to_vec()).collect();
-                channel.exchange_bytes(commitments).await.unwrap();
-            }
-            Setup::Prss => {
-                let parameters = [Reshare::Peer as u64, BATCH_SIZE as u64];
-                let message = |c: &Key| [&parameters[..], &load_at::<_, [u64; 4]>(c, 0)].concat();
-                channel
-                    .exchange(commitments.iter().map(message).collect())
-                    .await
-                    .unwrap();
-            }
-        }
-        let revealed = channel.exchange_bytes(reveals).await.unwrap();
-        let contributions: Vec<u8> = (0..n)
-            .flat_map(|j| match j {
-                2 => vec![7; 32],
-                _ => revealed[j][..32].to_vec(),
-            })
+        let (all_seeds, _) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        let listeners: Vec<TcpListener> = (0..group.n)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
-        let echo = echo(mpc::tagged_hash(PARAMETER, &[&contributions]));
-        channel.exchange_bytes(vec![echo; n]).await.ok();
-    }
-
-    #[test]
-    fn seed_gen_gives_each_key_to_its_holders_in_a_file_that_loads_back() {
-        let group = Group::new(2);
-        let operators = local_networks(2, async |network, _| seed_gen(&Group::new(2), &network).await.unwrap());
-        let seed = |i: usize, term: usize| {
-            let local = group.held(i).iter().position(|&k| k == term).unwrap();
-            operators[i].sk[local]
-        };
-        for term in 0..group.terms.len() {
-            let holders: Vec<usize> = (0..group.n).filter(|&i| group.holds(i, term)).collect();
-            assert!(holders.iter().all(|&i| seed(i, term) == seed(holders[0], term)));
-        }
-        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-            assert_eq!(operators[i].k_ij[j], operators[j].k_ij[i]);
-        }
-        let public_parameter = operators[0].public_parameter;
-        assert!(operators.iter().all(|o| o.public_parameter == public_parameter));
-        let dir = env::temp_dir().join(format!("threshold-lean-xmss-{}", rand::random::<u64>()));
-        fs::create_dir(&dir).unwrap();
-        for operator in &operators {
-            fs::write(dir.join("operator"), operator.bytes(2)).unwrap();
-            let (loaded_group, loaded) = Operator::load(&dir);
-            let fields = |o: &Operator| (o.id, o.public_parameter, o.sk.clone(), o.k_ij.clone());
-            assert_eq!((loaded_group.t, fields(&loaded)), (2, fields(operator)));
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_wrong_reveal_a_copied_commitment_or_a_wrong_echo_aborts_seed_gen_and_the_prss_setup() {
-        let honest: Commit = |tag, j, message| (commitment(tag, 2, j, &message), message);
-        let no_echo: Echo = |_| vec![];
-        // The third fault commits to a short message, so only the length check stops it. The fourth
-        // fault copies a commitment, which names the receiver as its sender.
-        let reveal_faults: [Commit; 4] = [
-            |tag, j, message| {
-                let mut reveal = message.clone();
-                reveal[0] ^= 1;
-                (commitment(tag, 2, j, &message), reveal)
-            },
-            |tag, j, message| (commitment(tag, 2, j, &message), message[..32].to_vec()),
-            |tag, j, message| (commitment(tag, 2, j, &message[..8]), message[..8].to_vec()),
-            |tag, j, message| (commitment(tag, j, 2, &message), message),
-        ];
-        let aborts = |error: &str| vec![Some(error.to_string()), Some(error.to_string()), None];
-        let wrong_reveal = aborts("operator 2 reveals a value that differs from its commitment");
-        let echo_faults: [(Setup, Echo, &str); 3] = [
-            (
-                Setup::SeedGen,
-                |_| vec![0; 64],
-                "operator 2 received other contributions",
-            ),
-            (
-                Setup::SeedGen,
-                |p| [&p[..], &[0; 32]].concat(),
-                "operator 2 holds other seeds",
-            ),
-            (Setup::Prss, |_| vec![0; 32], "operator 2 holds other PRSS keys"),
-        ];
-        // At t = 3, operator 2 gives each receiver other term parts with a matching commitment.
-        // So the holders of a term with operator 2 derive different keys, and only the echo
-        // between two honest operators stops them.
-        let split: Commit = |tag, j, message| {
-            let reveal = vec![j as u8; message.len()];
-            (commitment(tag, 2, j, &reveal), reveal)
-        };
-        let other_keys = |j: usize| Some(format!("operator {j} holds other PRSS keys"));
-        let split_outcomes = vec![other_keys(1), other_keys(0), None, other_keys(0), other_keys(0)];
-        let faults = [Setup::SeedGen, Setup::Prss]
-            .into_iter()
-            .flat_map(|setup| {
-                let wrong_reveal = wrong_reveal.clone();
-                reveal_faults.map(|commit| (2, setup, commit, no_echo, wrong_reveal.clone()))
-            })
-            .chain(echo_faults.map(|(setup, echo, error)| (2, setup, honest, echo, aborts(error))))
-            .chain([(3, Setup::Prss, split, no_echo, split_outcomes)]);
-        for (t, setup, commit, echo, expected) in faults {
-            let outcomes = local_networks(t, async |network, _| match (network.id, setup) {
-                (2, _) => {
-                    corrupt_setup(&network, t, setup, commit, echo).await;
-                    None
-                }
-                (_, Setup::SeedGen) => seed_gen(&Group::new(t), &network).await.err(),
-                (_, Setup::Prss) => {
-                    let party = Party::new(Group::new(t), vec![], network, Reshare::Peer, BATCH_SIZE);
-                    party.await.err()
-                }
-            });
-            assert_eq!(outcomes, expected, "{setup:?} at t = {t}");
-        }
+        let addresses: Vec<String> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
+        thread::scope(|s| {
+            let handles: Vec<_> = listeners
+                .into_iter()
+                .enumerate()
+                .map(|(id, listener)| {
+                    let (addresses, all_seeds, run) = (&addresses, &all_seeds, &run);
+                    s.spawn(move || {
+                        Runtime::new().unwrap().block_on(async {
+                            let network = crate::node::net::connect(id, listener, addresses.clone());
+                            run(network, all_seeds.clone()).await
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
     }
 
     #[test]
     fn quorum_parts_combine_into_the_prf() {
         for t in [2, 3, 4] {
             let group = Group::new(t);
-            let (all_seeds, all_pairs) = random_keys(&group);
+            let rng = &mut StdRng::from_os_rng();
+            let (all_seeds, all_pairs) = dealer::secrets(&group, rng);
             let operators: Vec<Operator> = (0..group.n)
-                .map(|id| Operator {
-                    id,
-                    public_parameter: rand::random(),
-                    sk: group.held(id).iter().map(|&k| all_seeds[k]).collect(),
-                    k_ij: all_pairs[id].clone(),
-                })
+                .map(|id| dealer::operator(&group, id, [9; 16], &all_seeds, &all_pairs))
                 .collect();
             let x = address(&tweak(0, 2, 3).step(1));
             let expected = all_seeds
@@ -467,5 +287,56 @@ mod tests {
                 assert_eq!(combined, expected);
             }
         }
+    }
+
+    #[test]
+    fn a_quorum_signs_a_layer_that_leads_to_the_root_of_its_path_and_a_tampered_row_or_commitment_aborts_it() {
+        let (public_parameter, message, quorum) = ([9; 16], [3; 32], [1, 2]);
+        let path: Vec<u8> = (0..LAYER_HEIGHT * 16).map(|byte| byte as u8).collect();
+        let group = Group::new(2);
+        let (_, k_ij) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        local_networks(2, async |network, all_seeds| {
+            if !quorum.contains(&network.id) {
+                return;
+            }
+            let (leaves, cpk, commitments, _) = dealer::keygen_wots(&all_seeds, public_parameter, Layer::Bottom, &[9]);
+            let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
+            let sign = async |cpk: &[ChainRow], c_e: &Digest| {
+                let sent = network.sent.load(Ordering::Relaxed);
+                let outcome = sign(&network, &group, &operator, &quorum, 9, &message, (cpk, c_e)).await;
+                (outcome, network.sent.load(Ordering::Relaxed) - sent)
+            };
+            let signature = sign(&cpk, &commitments[0]).await.0.unwrap();
+            let randomizer = signature[..16].try_into().unwrap();
+            let digits = codeword(&message_digest(&public_parameter, 0, 9, &randomizer, &message));
+            let root = wots::layer_root(
+                &public_parameter,
+                Layer::Bottom,
+                9,
+                &message,
+                &[signature, path.clone()].concat(),
+            );
+            assert_eq!(
+                root,
+                Some(wots::tests::fold(&public_parameter, Layer::Bottom, 9, leaves[0], &path))
+            );
+            // The signing grinds to the same digits again. Only the row of the last chain below position 3 changes,
+            // so every chain must be checked.
+            let chain = digits.unwrap().iter().rposition(|&digit| digit < 3).unwrap();
+            let mut tampered_rows = cpk.clone();
+            tampered_rows[chain] = tampered_rows[chain].map(|digest| xor(digest, [1; 16]));
+            let outcome = sign(&tampered_rows, &commitments[0]).await.0;
+            assert_eq!(outcome, Err(format!("chain {chain} does not lead to its end")));
+            // Each signer sends only its part of `F(A_rnd(e))` to its co-signer, so `reveal` never runs.
+            let no_reveal = 8 * pack(&[0; 16]).len() as u64;
+            let outcome = sign(&cpk, &xor(commitments[0], [1; 16])).await;
+            assert_eq!(
+                outcome,
+                (
+                    Err("the randomizer value does not match its commitment".to_string()),
+                    no_reveal
+                )
+            );
+        });
     }
 }

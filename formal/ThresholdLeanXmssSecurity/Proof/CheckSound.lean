@@ -166,25 +166,6 @@ theorem challengeQuery_step_soundness {β : Type} (prims : Primitives) (K : Cons
   exact (prEvent_bind_le_prEvent_add_of_support _ cont (fun p => ∃ r, bad r ∧ p.1 = some r) accept
     fun p hs hp => hnext p hs fun r hr hb => hp ⟨r, hb, hr⟩).trans (add_le_add hbad' le_rfl)
 
-/-- Agreement and a rejecting ideal leak give an actual nonzero tuple error. -/
-theorem multVerify_reject_wrong_tuple (D : C.Coalition)
-    (inputs : C.Party → Option (List (Tuple C)))
-    (hagree : MultVerifyAgree D inputs) (hreject : (multVerifyLeak D inputs).2.2 = false) :
-    ∃ m < (firstInput inputs).length, ∃ g < (tupleAt inputs m).count,
-      shareValue (tupleAt inputs m).z g -
-        shareValue (tupleAt inputs m).x g * shareValue (tupleAt inputs m).y g ≠ 0 := by
-  have hn : ¬ ∀ τ ∈ (List.range (firstInput inputs).length).map (tupleAt inputs),
-      ∀ g < τ.count, shareValue τ.z g = shareValue τ.x g * shareValue τ.y g := by
-    intro hc
-    have ha : (multVerifyLeak D inputs).2.2 = true := by
-      simp only [multVerifyLeak, decide_eq_true_eq]
-      exact ⟨hagree, hc⟩
-    exact Bool.false_ne_true (hreject.symm.trans ha)
-  push Not at hn
-  obtain ⟨τ, hτ, g, hg, hne⟩ := hn
-  obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hτ
-  exact ⟨m, List.mem_range.mp hm, g, hg, sub_ne_zero.mpr hne⟩
-
 /-- The concrete final network execution can accept only at an effective error root. -/
 theorem finalOpen_support_effective_root {Ia : Type} (prims : Primitives)
     (K : Constants C E) (D : C.Coalition) (A : CheckAdversary C E Ia)
@@ -232,59 +213,6 @@ lemma hashAnswer_sound_entries (prims : Primitives) (q : Query C) (cache : HashC
   · have he : simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) (hashQuery q) =
         hashAnswer prims q := (simulateQ_query _ _).trans (id_map _)
     exact (support_hashQuery_entries prims hq cache p (by rwa [he]) q' hq').imp_right (fun h => ⟨h, hq⟩)
-
-lemma localAnswer_sound_covered (prims : Primitives) (cache : HashCache C)
-    (l : List (Query C)) (hc : ∀ q, cache q ≠ none → q ∈ l)
-    (t : (LocalSpec C).Domain) (p : (LocalSpec C).Range t × HashCache C)
-    (hp : p ∈ support ((localAnswer prims t).run cache)) :
-    ∀ q, p.2 q ≠ none → q ∈ (soundQueryProjection t).toList ++ l := by
-  rcases t with n | q | x
-  · simp [localAnswer, unifFwdImpl] at hp
-    obtain ⟨_, rfl⟩ := hp
-    simpa only [soundQueryProjection, Option.toList_none, List.nil_append] using hc
-  · intro q' hq'
-    rcases hashAnswer_sound_entries prims q cache p hp q' hq' with hs | ⟨rfl, hq⟩
-    · exact List.mem_append_right _ (hc q' hs)
-    · simp [soundQueryProjection, hq]
-  · simp [localAnswer, prgAnswer] at hp
-    obtain ⟨p, c, hp, rfl⟩ := hp
-    intro q' hq'
-    rcases hashAnswer_sound_entries prims (.streamKey x.2.1) cache (p, c) hp q' hq' with hs | ⟨rfl, _⟩
-    · exact List.mem_append_right _ (hc q' hs)
-    · simp [soundQueryProjection]
-
-theorem projectQueries_sound_covered {α : Type} (prims : Primitives)
-    (oa : OracleComp (LocalSpec C) α) (cache : HashCache C) (l : List (Query C))
-    (hc : ∀ q, cache q ≠ none → q ∈ l) (z : α × HashCache C × List (Query C))
-    (hz : z ∈ support ((simulateQ (projectQueries (localAnswer prims) soundQueryProjection) oa).run (cache, l))) :
-    ∀ q, z.2.1 q ≠ none → q ∈ z.2.2 := by
-  induction oa using OracleComp.inductionOn generalizing cache l z with
-  | pure a =>
-    simp only [simulateQ_pure, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hz
-    subst z
-    exact hc
-  | query_bind t k ih =>
-    simp only [simulateQ_bind, simulateQ_spec_query, StateT.run_bind, projectQueries_run,
-      bind_map_left, support_bind, Set.mem_iUnion, exists_prop] at hz
-    obtain ⟨p, hp, hz⟩ := hz
-    exact ih p.1 p.2 ((soundQueryProjection t).toList ++ l)
-      (localAnswer_sound_covered prims cache l hc t p hp) z hz
-
-/-- Every cache reached by an adaptive local prefix has a cover bounded by its counted queries. -/
-theorem localProgram_sound_covered {α : Type} (prims : Primitives)
-    (oa : OracleComp (LocalSpec C) α) (q : ℕ) (hq : IsQueryBoundP oa Counted q)
-    (cache : HashCache C) (seen : Finset (Query C)) (hc : ∀ k, cache k ≠ none → k ∈ seen)
-    (p : α × HashCache C) (hp : p ∈ support ((simulateQ (localAnswer prims) oa).run cache)) :
-    ∃ seen' : Finset (Query C), (∀ k, p.2 k ≠ none → k ∈ seen') ∧ seen'.card ≤ seen.card + q := by
-  rw [← projectQueries_forget (localAnswer prims) soundQueryProjection oa cache seen.toList, support_map] at hp
-  obtain ⟨z, hz, rfl⟩ := hp
-  refine ⟨z.2.2.toFinset, ?_, ?_⟩
-  · intro k hk
-    exact List.mem_toFinset.mpr (projectQueries_sound_covered prims oa cache seen.toList
-      (fun k hk => Finset.mem_toList.mpr (hc k hk)) z hz k hk)
-  · have hb := projectQueries_length (localAnswer prims) Counted soundQueryProjection
-      soundQueryProjection_counted hq cache seen.toList hz
-    exact (List.toFinset_card_le z.2.2).trans (by simpa using hb)
 
 /-- Future coin inputs can have been queried by the adversary. Honest expansions are
 tracked by key, so their many indices cost only one key per coin. -/
@@ -1765,125 +1693,6 @@ lemma soundError_toReal (K : Constants C E) (q H m : ℕ) :
   simp only [ENNReal.toReal_div, ENNReal.toReal_natCast, ENNReal.toReal_pow, ENNReal.toReal_ofNat,
     Nat.cast_sub (by omega : 2 ≤ Fintype.card E), Nat.cast_ofNat]
 
-/-- The accumulated per-coin errors are the two errors fixed in the statement. -/
-lemma sound_error_sum (K : Constants C E) (count q : ℕ) :
-    soundError E q (halvings count + 2) (coins count) +
-      (halvings count + 1 : ℕ) * soundError E q (halvings count + 2) 2 =
-    ENNReal.ofReal (checkErrorOf (E := E) (coins count) (halvings count) q + soundHashError count q) := by
-  have hnonneg := add_nonneg (checkErrorOf_nonneg K (coins count) (halvings count) q)
-    (soundHashError_nonneg count q)
-  apply (ENNReal.toReal_eq_toReal_iff' (by
-    exact ENNReal.add_ne_top.mpr ⟨soundError_ne_top K _ _ _, ENNReal.mul_ne_top (by simp) (soundError_ne_top K _ _ _)⟩)
-    ENNReal.ofReal_ne_top).mp
-  rw [ENNReal.toReal_add (soundError_ne_top K _ _ _) (ENNReal.mul_ne_top (by simp) (soundError_ne_top K _ _ _)),
-    ENNReal.toReal_mul, soundError_toReal K, soundError_toReal K, ENNReal.toReal_natCast,
-    ENNReal.toReal_ofReal hnonneg]
-  unfold checkErrorOf soundHashError
-  push_cast
-  ring
-
-/-- The complete round invariant, from a cache covered by the adversary query trace. -/
-def CheckSoundRoundInduction (prims : Primitives) (K : Constants C E) : Prop :=
-  ∀ (counts : List ℕ) (D : C.Coalition) (A : CheckAdversary C E (List (Tuple C)))
-    (x : C.Party → List (Tuple C)) (step q : ℕ) (st : A.State)
-    (cache : HashCache C) (seen : Finset (Query C)),
-    TupleInputs K counts D x → counts.sum ≠ 0 →
-    (∀ state sent, IsQueryBoundP (A.round state sent) Counted step) →
-    (∀ state l, IsQueryBoundP (A.answer state l) Counted step) →
-    (∀ k, cache k ≠ none → k ∈ seen) → seen.card + checkRounds counts.sum * step ≤ q →
-    MultVerifyAgree D (fun i => if i ∈ D.1 then none else some (x i)) →
-    (∃ m < (firstInput (fun i => if i ∈ D.1 then none else some (x i))).length,
-      ∃ g < (tupleAt (fun i => if i ∈ D.1 then none else some (x i)) m).count,
-        shareValue (tupleAt (fun i => if i ∈ D.1 then none else some (x i)) m).z g -
-          shareValue (tupleAt (fun i => if i ∈ D.1 then none else some (x i)) m).x g *
-            shareValue (tupleAt (fun i => if i ∈ D.1 then none else some (x i)) m).y g ≠ 0) →
-    Pr{let out ←
-      (simulateQ (localAnswer prims)
-        (executePhase localRoles D A (checkFunctionalities K) (checkRounds counts.sum) st
-          (fun i => (startProg K counts.sum (liftedPart (x i) (·.x)) (liftedPart (x i) (·.y))
-            (liftedPart (x i) (·.z)) i).run' ⟨filledHistory K i (x i), 0, 0⟩))).run' cache}[∃ i, i ∉ D.1 ∧ out.2 i = some ()] ≤
-      ENNReal.ofReal (checkErrorOf (E := E) (coins counts.sum) (halvings counts.sum) q +
-        soundHashError counts.sum q)
-
-/-- The initial weight draw, all slice and halving steps, and the final segment. -/
-theorem checkSoundRoundInduction (prims : Primitives) (K : Constants C E) : CheckSoundRoundInduction prims K := by
-  intro counts D A x step q st cache seen hx hpos hr ha hc hb hagree hwrong
-  let H := halvings counts.sum + 2
-  let F := 1 + 2 * (sliceBits + halvingSteps (sliceWidth counts.sum)) + 6
-  let hs : C.Party → RunState C := fun i => ⟨filledHistory K i (x i), 0, 0⟩
-  let g : C.Party → List E → RunM C E (CheckSpec C E) Unit := fun i τ => do
-    StateT.lift (require (∀ b < sliceBits, τ.getD b 0 ≠ 0))
-    sliceProg K τ counts.sum sliceBits 0 (fun T k => wordWeightOf K τ counts.sum k * liftedPart (x i) (·.x) T k)
-      (liftedPart (x i) (·.y)) (conv K (localContext i) (claimOf K τ counts.sum (liftedPart (x i) (·.z))) 0) i
-  let bad := soundInitialBad K D counts.sum (fun i => liftedPart (x i) (·.x))
-    (fun i => liftedPart (x i) (·.y)) (fun i => liftedPart (x i) (·.z))
-  have hF : checkRounds counts.sum = F + 1 := by unfold F checkRounds halvings; omega
-  rw [hF]
-  change Pr{let out ← (simulateQ (localAnswer prims)
-    (executePhase localRoles D A (checkFunctionalities K) (F + 1) st
-      (fun i => ((coinKey K (hybridCheckBuildingBlocks K i) >>= fun key => expand K key (coins counts.sum)) >>= g i).run'
-        (hs i)))).run' cache}[∃ i, i ∉ D.1 ∧ out.2 i = some ()] ≤ _
-  apply le_trans (sound_start_phase prims K D A F step (coins counts.sum) ha st hs 0 0
-    (fun i hi => ⟨rfl, rfl⟩) g cache seen ∅ (SoundCache.of_covered 0 cache seen hc) bad
-    ((coins counts.sum : ℝ≥0∞) / (Fintype.card E - 2 : ℕ))
-    (sound_initial_weights K counts D x hx hpos hagree hwrong)
-    ((halvings counts.sum + 1 : ℕ) * soundError E q H 2) ?_) ?_
-  · intro p τ key cache' seen' hc' hn' hgood
-    unfold soundStartNext
-    simp only [g, require_bind_run']
-    by_cases hτ : ∀ b < sliceBits, τ.getD b 0 ≠ 0
-    · simp only [ite_eq_left hτ]
-      apply sound_sliceRest_all prims K D A τ step q H counts.sum hr ha (sliceWidth_pos hpos) hτ
-        sliceBits 0 1 (by omega) p.1 (fun i => i ∈ p.2)
-        (fun i => ⟨(hs i).history, (hs i).label + 1, (hs i).tag⟩) 0 1
-        (fun i hi => ⟨rfl, rfl⟩)
-      · exact hgood
-      · exact hc'
-      · simp only [checkRounds, halvings, Nat.add_mul, Nat.mul_add] at hb ⊢
-        omega
-      · simp [H, halvings]
-        omega
-    · simp only [ite_eq_right hτ, ite_self, executePhase_failure]
-      simp
-  · have hmono := soundError_mono (E := E) q H (coins counts.sum) seen ∅ (by omega) (by simp)
-    calc
-      _ ≤ soundError E q H (coins counts.sum) +
-          (halvings counts.sum + 1 : ℕ) * soundError E q H 2 := by
-        simpa only [add_assoc] using add_le_add hmono
-          (le_refl ((halvings counts.sum + 1 : ℕ) * soundError E q H 2))
-      _ = _ := sound_error_sum K counts.sum q
-
-/-- Soundness of the real check against every adversary satisfying the statement's query bound. -/
-
-theorem checkSoundStage (prims : Primitives) (K : Constants C E)
-    : CheckSoundStage prims K := by
-  intro counts D A x z Z q hx hq hpos _ hagree hreject
-  obtain ⟨start, step, final, hbudget, hstart, hr, ha, _⟩ := hq
-  have hwrong := multVerify_reject_wrong_tuple D _ hagree hreject
-  have hbound : Pr{let out ←
-      (simulateQ (localAnswer prims) (checkRealRun K (checkRounds counts.sum) D A x z)).run' ∅}[∃ i, i ∉ D.1 ∧ out.2 i = some ()] ≤
-      ENNReal.ofReal (checkErrorOf (E := E) (coins counts.sum) (halvings counts.sum) q +
-        soundHashError counts.sum q) := by
-    unfold checkRealRun
-    conv_lhs =>
-      arg 1; arg 2
-      simp only [simulateQ_bind, StateT.run'_eq, StateT.run_bind, map_bind]
-    apply prEvent_bind_le_of_forall_le_of_support
-    intro p hp
-    obtain ⟨seen, hseen, hcard⟩ := localProgram_sound_covered prims
-      (A.start (corruptInputs D x) z) start (hstart _ _) ∅ ∅ (by simp) p hp
-    have hb : seen.card + checkRounds counts.sum * step ≤ q := by
-      simp only [Finset.card_empty, zero_add] at hcard
-      omega
-    have h := checkSoundRoundInduction prims K counts D A x step q p.1 p.2 seen hx hpos hr ha hseen hb hagree hwrong
-    rw [executePhase_congr_honest D A _ _ p.1 _ _ (fun i hi =>
-      checkProtocol_startProg K i (x i) counts (hx.1 i hi) hpos)]
-    exact h
-  have hnonneg := add_nonneg (checkErrorOf_nonneg K (coins counts.sum) (halvings counts.sum) q)
-    (soundHashError_nonneg counts.sum q)
-  exact (ENNReal.toReal_le_toReal (prEvent_ne_top _) ENNReal.ofReal_ne_top).mpr hbound |>.trans_eq
-    (ENNReal.toReal_ofReal hnonneg)
-
 /-- info: 'ThresholdLeanXmssSecurity.openValue_eq_interpolate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms openValue_eq_interpolate
@@ -1891,13 +1700,5 @@ theorem checkSoundStage (prims : Primitives) (K : Constants C E)
 /-- info: 'ThresholdLeanXmssSecurity.slice_effective_card_le_two' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms slice_effective_card_le_two
-
-/-- info: 'ThresholdLeanXmssSecurity.localProgram_sound_covered' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms localProgram_sound_covered
-
-/-- info: 'ThresholdLeanXmssSecurity.checkSoundStage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms checkSoundStage
 
 end ThresholdLeanXmssSecurity

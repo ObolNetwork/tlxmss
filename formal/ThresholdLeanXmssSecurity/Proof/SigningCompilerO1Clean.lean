@@ -16,7 +16,7 @@ right event also states that the final backend has no second opening of a commit
   backend moves to the visible cache. At an unrevealed term, `prfSeen` makes the randomizer point
   constrained, so the cached randomizer is the secret, and the pending commitment answer is the
   canonical commitment hash. This gives `AlternativeCommitment` on the log cache.
-- `real_le_table_clean` is `real_le_table` with the clean event.
+- `real_le_table_clean` bounds the real event by the clean event.
 - `tableRunCO1_le_clean` bounds the table run by the clean event of the pad run.
 -/
 
@@ -161,8 +161,7 @@ theorem final_clean (hkeys : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
 
 set_option maxRecDepth 100000 in
 /-- For fixed tables, the real event with a count of at most `q` costs at most the clean compiler
-event, an early cap with the flag up, or a share failure with a false tag. A changed copy of
-`SigningCompilerO1Final.real_le_table`. -/
+event, an early cap with the flag up, or a share failure with a false tag. -/
 theorem real_le_table_clean (A : TsigAdversary C) (q : ℕ)
     (hkeys : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2) :
     Pr{let z ←
