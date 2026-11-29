@@ -1,15 +1,14 @@
-import ThresholdLeanXmss.Statement.DkgGame
+import ThresholdLeanXmss.Games
 
 /-!
 # The vote after a setup ceremony
 
-The facts on `broadcast`, `decision`, `committed` and `split` of `Statement/DkgGame.lean` that the
+The facts on `broadcast`, `decision`, `committed` and `split` of `Games.lean` that the
 proofs of the three claims of the setup share.
 
 * `split_committed` states the unanimous delivery. The outputs after the vote have no split, for
   each round of the adversary.
 * `committed_eq_some` states that the vote only removes outputs.
-* `keep_none` states that an operator that keeps nothing has its old state.
 -/
 
 set_option autoImplicit false
@@ -56,9 +55,5 @@ theorem split_committed (D : C.Coalition) (honest : C.Party → Msg E) (sent : C
     have hne := ne_abort_of_decision hok hj
     simp only [committed, hok, ite_true, Option.isNone_iff_eq_none] at hnone
     exact hne (habort j hj hnone)
-
-/-- An operator that keeps nothing has its old state. -/
-theorem keep_none (operator : OperatorState C) (tree : Tree) : operator.keep none tree = operator := by
-  cases tree <;> simp [OperatorState.keep, TreeOutput.topTree, bottomOf]
 
 end ThresholdLeanXmssSecurity.Vote

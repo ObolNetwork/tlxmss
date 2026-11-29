@@ -5,8 +5,7 @@ import ThresholdLeanXmssSecurity.Proof.CheckSecurity
 # The slice loop and the start of the check
 
 The programs of the slice loop and of the start of the check at one operator, the runs of the start
-phase (`executePhase_start`, `executePhase_afterStart_common`), and the program of the check after
-its start (`checkProtocol_startProg`). The last lemmas read the tuples of the honest inputs
+phase (`executePhase_start`, `executePhase_afterStart_common`). The last lemmas read the tuples of the honest inputs
 (`tupleAt_part`, `lifted_real_at`).
 -/
 
@@ -336,21 +335,6 @@ end Start
 
 /-! ## The check from its start -/
 
-section Couple
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] [SampleableType E]
-attribute [local instance] inhabitedField
-
-omit [Fintype E] [DecidableEq E] [SampleableType E] in
-lemma checkProtocol_startProg (K : Constants C E) (i : C.Party) (tuples : List (Tuple C)) (counts : List ℕ)
-    (hc : tuples.map (·.count) = counts) (h : counts.sum ≠ 0) :
-    checkProtocol K i tuples = (startProg K counts.sum (liftedPart tuples (·.x)) (liftedPart tuples (·.y))
-      (liftedPart tuples (·.z)) i).run' ⟨filledHistory K i tuples, 0, 0⟩ := by
-  unfold checkProtocol
-  rw [check_startProg K i tuples (by rw [hc]; exact h), hc]
-
-end Couple
-
 /-! ## The initial histories -/
 
 section InitHist
@@ -537,7 +521,3 @@ end InitHist
 end ThresholdLeanXmssSecurity
 
 end
-
-/-- info: 'ThresholdLeanXmssSecurity.checkProtocol_startProg' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.checkProtocol_startProg

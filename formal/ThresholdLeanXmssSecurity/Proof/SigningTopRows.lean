@@ -17,7 +17,7 @@ holds with probability one, but a win must also verify at the top layer.
   So an absent bottom start means that the bottom tree does not resolve (`TopUnopened`).
 * In `TopRow`, a resolved bottom tree makes the partner a `ResolvedTopPartner`
   (`SigningGuessProof.topPartner_resolved`), which is charged. So `TopRow` also gives `TopUnopened`.
-* The game releases top chain values only through `.tree b` with a returned tree (`Ideal.lean`,
+* The game releases top chain values only through `.tree b` with a returned tree (`Games.lean`,
   `tsigOracles`). `.round2` returns bottom values only.
 * At an unopened top key, the top descent has no opened position (`SigningDescentProof.fresh_layer`).
   A win gives a top hit, which is `WinHit` and charged, or a forged top value equal to the honest

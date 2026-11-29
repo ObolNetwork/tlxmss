@@ -3,9 +3,8 @@ import ThresholdLeanXmssSecurity.Proof.SigningOwnClaim
 /-!
 # The cost of a call on a hidden key with the own budget
 
-`DistinctFlagOwn` of `Proof/SigningOwnClaim.lean` (`distinctFlagOwn`). It is the second stage of
-`seedHitBound` of `Proof/SeedHit.lean`, with the own budget of the forger in place of the count of the
-world.
+`DistinctFlagOwn` of `Proof/SigningOwnClaim.lean` (`distinctFlagOwn`), with the own budget of the
+forger in place of the count of the world. It uses the split caches of `Proof/SeedHit.lean`.
 
 * A call can hit a hidden key only if it is an own call of `H` by the forger. Such a call is counted,
   so the static budget pays it (`roCost_counted`).

@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Statement.DkgGame
+import ThresholdLeanXmss.Games
 import ThresholdLeanXmssSecurity.Proof.CheckSound
 import ThresholdLeanXmssSecurity.Proof.CheckSplit
 import ThresholdLeanXmssSecurity.Proof.StreamWorld
@@ -8,7 +8,7 @@ import ThresholdLeanXmssSecurity.Proof.StreamWorld
 
 The pilot is the bad event that an honest operator accepts the check of a batch with a wrong tuple,
 in the world `streamWorld`, where each stream under a hidden key is a lazy uniform table. `PilotSound`
-and `PilotCheck` state its bound. The file also holds the count of the calls of `H` by class and the
+states its bound. The file also holds the count of the calls of `H` by class and the
 sound induction of the check from a start cache with earlier keys (`checkSoundFrom`).
 -/
 
@@ -99,20 +99,10 @@ def pilotSoundError (C : Committee) (count step seen keys salts : ℕ) : ℝ :=
     soundHashError count (seen + checkRounds count * step + keys) +
     pilotDigestError C step salts count
 
-/-- The error of the case with split copies, a collision of the history and digest cells. The
-cache has at most `split` such cells, and the check adds at most `checkRounds count * step` calls
-of the adversary and `termHashes C` honest cells. -/
-def pilotSplitError (C : Committee) (count step split : ℕ) : ℝ :=
-  splitRisk split (checkRounds count * step + termHashes C)
-
-/-- The error of the pilot. -/
-def pilotError (C : Committee) (count step seen keys salts split : ℕ) : ℝ :=
-  pilotSoundError (E := E) C count step seen keys salts + pilotSplitError C count step split
-
 omit [DecidableEq E] in
 /-- The errors of the `halvings count + 2` coins of the soundness of the library, `soundError` of
 `Proof/CheckSound.lean` with `keys` earlier expansion keys and the `halvings count + 2` keys of the
-check, are the first two terms of `pilotSoundError`. It is `sound_error_sum` with the earlier keys. -/
+check, are the first two terms of `pilotSoundError`. -/
 theorem pilotSoundError_sum [SampleableType E] (K : Constants C E) (count q keys : ℕ) :
     soundError E q (keys + (halvings count + 2)) (coins count) +
       (halvings count + 1 : ℕ) * soundError E q (keys + (halvings count + 2)) 2 =
@@ -158,55 +148,6 @@ def PilotSound : Prop :=
       (Pr{let out ← pilotOutputs prims K D net keys prss counts x L tg st cache hidden}[∃ i, i ∉ D.1 ∧
           out.2 i = some ()]).toReal ≤
         pilotSoundError (E := E) C counts.sum step seen.card expansionKeys.card salts.card
-
-/-- The pilot in the case where the honest copies of the tuples disagree. -/
-def PilotSplit : Prop :=
-  ∀ (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (step : ℕ),
-    (∀ st sent, IsQueryBoundP (net.round st sent) Counted step) →
-    ∀ (keys : C.Party → Keys C) (prss : C.Party → PrssKeys C) (counts : List ℕ)
-      (x : C.Party → List (Tuple C)) (L tg : ℕ) (st : net.State) (cache : HashCache C)
-      (hidden : HiddenCache C) (seen : Finset (Query C)) (expansionKeys : Finset HashOutput)
-      (salts : Finset (List Bit)) (split : ℕ),
-      TupleInputs K counts D x →
-      ¬ MultVerifyAgree D (fun i => if i ∈ D.1 then none else some (x i)) →
-      PrssKeysAgree D prss → StreamsFresh D L prss hidden →
-      PilotCache L cache seen expansionKeys salts split →
-      (Pr{let out ← pilotOutputs prims K D net keys prss counts x L tg st cache hidden}[∃ i, i ∉ D.1 ∧
-          out.2 i = some ()]).toReal ≤
-        pilotSplitError C counts.sum step split
-
-/-- The pilot. In `streamWorld`, from a start that earlier calls can leave, an honest operator
-accepts the real check of tuples with a wrong tuple with probability at most `pilotError`. -/
-def PilotCheck : Prop :=
-  ∀ (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty) (step : ℕ),
-    (∀ st sent, IsQueryBoundP (net.round st sent) Counted step) →
-    ∀ (keys : C.Party → Keys C) (prss : C.Party → PrssKeys C) (counts : List ℕ)
-      (x : C.Party → List (Tuple C)) (L tg : ℕ) (st : net.State) (cache : HashCache C)
-      (hidden : HiddenCache C) (seen : Finset (Query C)) (expansionKeys : Finset HashOutput)
-      (salts : Finset (List Bit)) (split : ℕ),
-      TupleInputs K counts D x → WrongTuple D x →
-      PrssKeysAgree D prss → StreamsFresh D L prss hidden →
-      PilotCache L cache seen expansionKeys salts split →
-      (Pr{let out ← pilotOutputs prims K D net keys prss counts x L tg st cache hidden}[∃ i, i ∉ D.1 ∧
-          out.2 i = some ()]).toReal ≤
-        pilotError (E := E) C counts.sum step seen.card expansionKeys.card salts.card split
-
-omit [DecidableEq E] in
-/-- The pilot follows from its two cases. -/
-theorem pilotCheck_of_cases [SampleableType E] (sound : PilotSound prims K) (split : PilotSplit prims K) :
-    PilotCheck prims K := by
-  intro D net step hstep keys prss counts x L tg st cache hidden seen expansionKeys salts splitCells
-    hx hwrong hagree hfresh hcache
-  have hsound : 0 ≤ pilotSoundError (E := E) C counts.sum step seen.card expansionKeys.card salts.card :=
-    add_nonneg (add_nonneg (checkErrorOf_nonneg K _ _ _) (soundHashError_nonneg _ _))
-      (by unfold pilotDigestError; positivity)
-  have hsplit : 0 ≤ pilotSplitError C counts.sum step splitCells := splitRisk_nonneg _ _
-  unfold pilotError
-  by_cases hcopies : MultVerifyAgree D (fun i => if i ∈ D.1 then none else some (x i))
-  · exact (sound D net step hstep keys prss counts x L tg st cache hidden seen expansionKeys salts
-      splitCells hx hwrong hcopies hagree hfresh hcache).trans (le_add_of_nonneg_right hsplit)
-  · exact (split D net step hstep keys prss counts x L tg st cache hidden seen expansionKeys salts
-      splitCells hx hcopies hagree hfresh hcache).trans (le_add_of_nonneg_left hsound)
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 
@@ -419,7 +360,7 @@ def CheckSoundFrom (prims : Primitives) (K : Constants C E) : Prop :=
         soundHashError counts.sum (q + keys.card))
 
 /-- The sound induction of the check holds from each label, tag and start cache with earlier keys.
-The proof is the proof of `checkSoundRoundInduction` in
+The proof is the proof of the sound round induction in
 `ThresholdLeanXmssSecurity/Proof/CheckSound.lean`, with the label `L`, the tag `tg`, the keys
 `keys` in place of `0`, `0`, `∅`, and the key budget `keys.card + (halvings + 2)`. The wrong tuple
 gives the positive count. -/

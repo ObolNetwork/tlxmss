@@ -9,8 +9,8 @@ at each call. `stopCharge` is one at a fresh bottom digest call before the first
 a commitment, and zero in each other case.
 
 * `ledgerRun_forget` states that the ledger run forgets to the split run.
-* `LedgerStep` is `PotStep` of `SigningFlatEager` with the stopped potential
-  `SigningOwnR1.stopRisk` and the ledger as the cost.
+* `LedgerStep` is the step of the stopped potential `SigningOwnR1.stopRisk` in expectation, with
+  the ledger as the cost.
 * `keyedSplitOracle_run_stopRisk_le` states that a trial run of the split world does not raise the
   stopped potential.
 * `ledgerStep_world` states that one call of the ledger world pays its rise of the stopped
@@ -126,8 +126,7 @@ theorem ledger_run_forget {α : Type} (x : SigningSecurityProof.Keys3 C) (oa : O
 
 /-! ## The potential part -/
 
-/-- The step of the stopped potential in expectation, with the ledger as the cost. It is `PotStep`
-of `SigningFlatEager` with `stopRisk` and the ledger. -/
+/-- The step of the stopped potential in expectation, with the ledger as the cost. -/
 def LedgerStep (x : SigningSecurityProof.Keys3 C) {α : Type}
     (m : StateT (LedgerState C) ProbComp α) : Prop :=
   ∀ p : LedgerState C, CacheSeen p.1.1.1.1.1.1 p.1.1.1.2 →

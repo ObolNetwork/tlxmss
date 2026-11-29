@@ -1,52 +1,12 @@
-import ThresholdLeanXmss.Statement.DkgGame
+import ThresholdLeanXmss.Games
 
 /-!
 # The reduction of the security of the setup
 
-`dkgReduction` turns an adversary `A` of `dkgTsigGame` into a forger of `tsigGame`, as the proofs of
-Lemmas 3 to 5 of Gurkan and others build one. The forger runs `A` and plays the honest operators
-toward it in the seed generation, in each run of the top tree, in each run of a bottom tree and in
-the signing phase. It follows `dkgTsigRun` step by step, except in the points of the list below.
-
-The forger has these sources and no other.
-
-* The oracles of `tsigGame`. It asks `corrupt i` only for the operators of the coalition, `tree b`
-  for the outputs of bottom tree `b`, and `round1` and `round2` for the signing requests of `A`.
-* The public key and the top tree that `tsigGame` gives it.
-* Its own table for the domains of `H` that only the setup uses, and `PRG` as AES under that table.
-  Each call in a domain that the signing uses goes to `tsigGame`.
-* Fresh randomness, and the messages and the calls of `A`.
-
-The forger has no seed of the dealer that the coalition lacks. Its emulated operators use the seeds
-of the emulated seed generation. The opening of each batch shifts the first term that the coalition
-lacks by the outputs of a dealer run that succeeds plus the outputs in the clear. The opening gives
-the outputs of the dealer only when the emulated output equals the output in the clear, that is
-outside the bad events of consistency and of soundness of the check. The emulated operators also
-run the honest challenge search of each check (`findChallenge`), on the own table. That search finds
-no secret.
-
-The forger differs from the game in these points. Each point is an obligation of the proof, which
-needs a coupling or a bad event with a bound.
-
-* It gives `forge` the public key and the top tree of the dealer, not those of the first honest
-  operator that holds a top tree.
-* When the randomizer search of the dealer fails, `tree b` gives `none` and the forger runs no tree
-  run. It still asked `tree b`, so the state of the dealer game changed. The bound must cover the
-  first divergence that the adversary can see.
-* It asks `tree b` also when no run is allowed. This builds bottom tree `b` of the dealer earlier
-  than the game does. A coupling by lazy sampling is the planned way.
-* An emulated operator of a bottom run makes no randomizer search. It takes the randomizer of the
-  top signature from the answer of `tree b`, which is public data of `tsigGame`, and gets the
-  codeword from one hash. With the same public parameter and the same hash oracle, when the outputs
-  of the first ceremony are those of the dealer, the result of the dealer is the result that the
-  search of the game gives. The outputs agree outside the bad events of consistency and of
-  soundness.
-* A signing request to an emulated operator with keys, a top tree and an output of the bottom tree
-  goes to the oracle of the dealer, also when the emulated output of that operator is wrong.
-* After the seed generation, each emulated operator with keys votes on the parameter of the public
-  key of the dealer. In the game, each honest operator with keys votes on the parameter of its own
-  keys. The two agree
-  unless an emulated operator ends the seed generation with another parameter.
+`dkgReduction` turns an adversary of `dkgTsigGame` into a forger of `tsigGame`, as the proofs of
+Lemmas 3 to 5 of Gurkan and others build one. It plays the honest operators with an own table for
+the domains of `H` that only the setup uses. The dealer gives it only the seeds of the coalition, and
+it samples its own emulated seeds.
 -/
 
 set_option autoImplicit false
@@ -76,8 +36,8 @@ def isSetupQuery : Query C → Bool
   | .mask .. => false
   | _ => true
 
-/-- One step of the private table. `H` is a lazy random oracle, and `PRG` is AES under the first
-128 bits of the table value of `.streamKey key`. -/
+/-- One step of the own table. `H` is a lazy random oracle, and `PRG` is AES under the table value
+of `.streamKey key`. -/
 def privateStep (aes : Aes) : QueryImpl (RoSpec C) (StateT (HashCache C) ProbComp) :=
   (Query C →ₒ HashOutput).randomOracle + fun (x : PrgInput C) => do
     let derived ← (Query C →ₒ HashOutput).randomOracle (.streamKey x.2.1)
@@ -89,15 +49,14 @@ abbrev CallLog (C : Committee) := List (Query C × HashOutput)
 /-- The cache of the ideal streams under the hidden keys. -/
 abbrev StreamCache (C : Committee) := (PrgInput C →ₒ Bit).QueryCache
 
-/-- The state of the world of the forger. It holds the own table of the setup domains, the ideal
-streams under the PRSS keys that the coalition lacks, and the log of the calls of `A` in the setup
-domains. -/
+/-- The state of the forger, namely its own table, the ideal streams under the keys that the
+coalition lacks, and the log of the adversary. -/
 structure TableState (C : Committee) where
   table : HashCache C
   streams : StreamCache C
   log : CallLog C
 
-/-- The world of the forger, on the oracles of `tsigGame`. -/
+/-- The monad of the forger, on the oracles of `tsigGame`. -/
 abbrev TableM (C : Committee) := StateT (TableState C) (OracleComp (LocalSpec C + TsigSpec C))
 
 /-- A query to the oracles of `tsigGame`. -/
@@ -113,9 +72,8 @@ def tableCall (x : (RoSpec C).Domain) : TableM C ((RoSpec C).Range x) :=
     let (y, table) ← liftComp ((privateStep aes x).run s.table) (LocalSpec C + TsigSpec C)
     pure (y, { s with table := table })
 
-/-- A call of `A`. A call of `H` in a setup domain goes to the own table and into the log, as the
-local random oracle of CDG+18, Section 3, lets the simulator read it. `PRG` goes to the own table.
-Sampling and each other call of `H` go to `tsigGame`. -/
+/-- A call of the adversary. A call of `H` in a setup domain goes to the own table and to the log
+(CDG+18, Section 3), and each other call of `H` goes to `tsigGame`. -/
 def adversaryCall : QueryImpl (LocalSpec C) (TableM C) := fun t =>
   match t with
   | .inl n => forward (.inl (.inl n))
@@ -127,10 +85,8 @@ def adversaryCall : QueryImpl (LocalSpec C) (TableM C) := fun t =>
       else forward (.inl (.inr (.inl q)))
   | .inr (.inr x) => tableCall aes (.inr x)
 
-/-- A call of an emulated honest operator. A stream under a PRSS key that the coalition lacks gives
-uniform bits, the same for every holder. This is the ideal stream of CDI05 and of the hybrid argument
-of GS20, Lemma 4, Hybrid 2, here on the real network. Each other call goes where a call of `A` goes,
-with no log. -/
+/-- A call of an emulated honest operator. A stream under a key that the coalition lacks is uniform
+(CDI05, and GS20, Lemma 4, Hybrid 2). -/
 def honestCall : QueryImpl (LocalSpec C) (TableM C) := fun t =>
   match t with
   | .inl n => forward (.inl (.inl n))
@@ -141,19 +97,18 @@ def honestCall : QueryImpl (LocalSpec C) (TableM C) := fun t =>
         pure (y, { s with streams := streams })
       else tableCall aes (.inr x)
 
-/-- `A` and the emulated honest operators in the world of the forger. -/
+/-- The adversary and the emulated honest operators in the world of the forger. -/
 def reductionRoles : Roles C (TableM C) :=
   ⟨fun oa => simulateQ (adversaryCall aes) oa, fun oa => simulateQ (honestCall aes D) oa⟩
 
-/-- A write of `value` into cell `q` of the own table. A cell that has a value keeps it. -/
+/-- A write of `value` into cell `q` of the own table, if the cell is empty. -/
 def writeTable (q : Query C) (value : HashOutput) : TableM C Unit :=
   modify fun s => if (s.table q).isSome then s else { s with table := s.table.cacheQuery q value }
 
 /-! ## The seed generation -/
 
-/-- The reveal of corrupt operator `j` to `i` in a setup of `phase`, from an observed `H` call that
-opens the commitment that `j` sent to `i`. The extraction follows the proof of CDG+18, Theorem 6
-(Section 5.3). -/
+/-- The reveal of corrupt operator `j` to `i`, from the call of `H` that opens its commitment
+(CDG+18, Theorem 6). -/
 def extractReveal (phase : Phase) (calls : CallLog C) (sent : C.Party → C.Party → Option (Msg E)) (j i : C.Party) :
     List HashOutput :=
   (calls.findSome? fun (q, out) => match q with
@@ -161,15 +116,8 @@ def extractReveal (phase : Phase) (calls : CallLog C) (sent : C.Party → C.Part
       if phase' = phase ∧ j' = j ∧ i' = i ∧ [out] = Msg.hashesOf (sent j i) then some reveal else none
     | _ => none).getD []
 
-/-- The seed generation with emulated honest operators on fresh parts, as `realExecution` runs it.
-After the commit round, the forger extracts the reveals of the coalition from the log of `A`
-(CDG+18, Theorem 6). Then it writes the derived keys into its own table. `P` gets the parameter of
-the public key in its low half and uniform bits in its high half. A term with a corrupt holder gets
-the seed that `corrupt` gave. A pair of a corrupt and an honest operator gets the pair key that
-`corrupt` gave. Each write holds only when its cell is empty, and a cell that `A` or an emulated
-operator already asked keeps its value. The write of `P` uses the view of the first honest operator,
-the write of a term the view of its first honest holder, and the write of a pair the view of its
-honest operator. -/
+/-- The seed generation with emulated honest operators. After the commit round, it extracts the
+reveals of the coalition and writes the derived keys of the public key and of `corrupt`. -/
 def seedGenEmulation (parameter : PublicParameter) (corrupt : C.Party → Option (Keys C))
     (net : Adversary C E Unit PEmpty PEmpty) : TableM C (net.State × (C.Party → Option (Keys C))) := do
   let Ro := reductionRoles aes D
@@ -209,10 +157,7 @@ def newTreeWith {ι : Type} {G : OracleSpec ι}
       (ceremonyRun K circuits settings buildingBlocks i keys) top tree).run' (0, 0) | failure
   pure output
 
-/-- `ceremonyOutput` of bottom tree `b` with the randomizer `randomizer` in the place of the
-randomizer search. It is a copy of the branch of a bottom tree of `ceremonyOutput`, the same but for
-that step. The codeword comes from one hash, the message digest of the root at `randomizer`, and no
-search runs. -/
+/-- `ceremonyOutput` of bottom tree `b` with `randomizer` in the place of the randomizer search. -/
 def bottomOutputWith {m : Type → Type} [Monad m] (lift : ∀ {α : Type}, OracleComp HashSpec α → m α)
     (parameter : PublicParameter) (run : List Job → m (Option (List (List Bit)))) (top : TopTree)
     (b : Fin (2 ^ layerHeight)) (randomizer : Randomizer) : m (Option TreeOutput) := do
@@ -234,7 +179,7 @@ def bottomOutputWith {m : Type → Type} [Monad m] (lift : ∀ {α : Type}, Orac
   if topRoot ≠ some top.root then pure none else
   pure (some (.bottom ⟨cpk, commitment, root, signature⟩))
 
-/-- `newTreeWith` for bottom tree `b` with `bottomOutputWith` in the place of `ceremonyOutput`. -/
+/-- `newTreeWith` for bottom tree `b` with `bottomOutputWith`. -/
 def newBottomWith {ι : Type} {G : OracleSpec ι}
     (buildingBlocks : Context C → ℕ → List Job → RunBuildingBlocks C E G) (i : C.Party) (keys : Keys C)
     (top : TopTree) (b : Fin (2 ^ layerHeight)) (randomizer : Randomizer) : PartyM C E G TreeOutput := do
@@ -243,17 +188,13 @@ def newBottomWith {ι : Type} {G : OracleSpec ι}
       (ceremonyRun K circuits settings buildingBlocks i keys) top b randomizer).run' (0, 0) | failure
   pure output
 
-/-- The openings of each batch of a run of the top tree, from the top tree of the dealer. The output
-of the job of chain `l` of top key `e` is the bits of its chain end. -/
+/-- The openings of each batch of a run of the top tree, from the top tree of the dealer. -/
 def topLeak (top : TopTree) : List (List (List Bit)) :=
   chunks settings.batchSize (topJobs.map fun job => match job.kind with
     | .chainEnd e l => bitsOfDigest (top.chainEnd e l)
     | _ => [])
 
-/-- The openings of each batch of a run of bottom tree `b`, from the answer `(tree, ρ)` of `tree b`.
-The first ceremony opens the three digests of `cpk` of each chain, each commitment `c_e` and the
-randomizer value `ρ` of top key `b`. The second ceremony opens the chain values of the top
-signature. -/
+/-- The openings of each batch of a run of bottom tree `b`, from the answer `(tree, ρ)` of `tree b`. -/
 def bottomLeak (b : Fin (2 ^ layerHeight)) (tree : BottomTree) (ρ : Digest) : List (List (List Bit)) :=
   chunks settings.batchSize ((bottomJobs b).map fun job => match job.kind with
     | .chainRow e l => bitsOfDigest (tree.cpk e l).1 ++ bitsOfDigest (tree.cpk e l).2.1 ++ bitsOfDigest (tree.cpk e l).2.2
@@ -262,14 +203,8 @@ def bottomLeak (b : Fin (2 ^ layerHeight)) (tree : BottomTree) (ρ : Digest) : L
     | _ => []) ++
   chunks settings.batchSize ((List.finRange chainCount).map fun l => bitsOfDigest (tree.topSignature.chainValues l))
 
-/-- The building blocks of an emulated run, after the simulator of GS20, Theorem 2, which is for the
-hybrid model. Here they run on the real network. They are the real building blocks, except that the
-opening of batch `k` shifts the first term that the coalition lacks, so it opens batch `k` of
-`openings` (MPClan, App. B). The shift is `openings` plus the outputs of the batch in the
-clear on `seeds` and `parameter`. So the opening is batch `k` of `openings` only when the
-reconstructed emulated output equals the output in the clear, that is outside the bad events of
-consistency and of soundness of the check. `Rerand` makes that term uniform first (BBY23, Section
-4.3). -/
+/-- The building blocks of an emulated run, after the simulator of GS20, Theorem 2. The opening of
+batch `k` shifts the first lacked term by `openings` and the clear outputs (MPClan, Appendix B). -/
 def shiftedBuildingBlocks (parameter : PublicParameter) (seeds : C.Term → HashOutput)
     (openings : List (List (List Bit))) (ctx : Context C) (k : ℕ) (batch : List Job) :
     RunBuildingBlocks C E RealSpec :=
@@ -279,10 +214,8 @@ def shiftedBuildingBlocks (parameter : PublicParameter) (seeds : C.Term → Hash
       let shift := fun g => ((openings.getD k []).flatten.getD g 0) + (clear.flatten.getD g 0)
       StateT.lift (openRep K ctx (fun T g => if lackedTerm D.1 = some T then v T g + shift g else v T g) count) }
 
-/-- The program of emulated operator `i` in a run of `tree`. It is `treeProgram` with the building
-blocks `buildingBlocks`. For a bottom tree it takes the randomizer `randomizer` of the dealer and
-makes no randomizer search (`newBottomWith`). A top tree reads no randomizer. An operator without
-keys, or without a top tree for a bottom tree, stops at once, as an operator that aborts. -/
+/-- `treeProgram` with `buildingBlocks`, and for a bottom tree with the randomizer of the dealer in
+the place of the search. -/
 def emulatedProgram (buildingBlocks : Context C → ℕ → List Job → RunBuildingBlocks C E RealSpec)
     (randomizer : Randomizer) (i : C.Party) (operator : OperatorState C) : Tree → PartyM C E RealSpec TreeOutput
   | .top => match operator.keys with
@@ -292,14 +225,10 @@ def emulatedProgram (buildingBlocks : Context C → ℕ → List Job → RunBuil
     | some keys, some top => newBottomWith K circuits settings buildingBlocks i keys top b randomizer
     | _, _ => failure
 
-/-- The monad of the forger after the seed generation. Its state is the state of the game, with the
-emulated operators in the place of the honest operators. -/
+/-- The monad of the forger after the seed generation, with the emulated operators in the state. -/
 abbrev RedM (C : Committee) (σ : Type) := StateT (RealState C σ) (TableM C)
 
-/-- One emulated run of `tree` with `net`, the openings `openings` and the randomizer `randomizer`
-of the dealer, as `treeRun`. The clear
-outputs of the shift use `gameSeeds` and `gameParameter` on the keys of the emulated operators, which
-are values of the own table. Each operator keeps its first output. -/
+/-- One emulated run of `tree`, as `treeRun`, with the openings and the randomizer of the dealer. -/
 def emulatedRun (net : Adversary C E Unit PEmpty PEmpty) (openings : List (List (List Bit)))
     (randomizer : Randomizer) (tree : Tree) : RedM C net.State Unit := do
   let s ← get
@@ -314,7 +243,7 @@ def emulatedRun (net : Adversary C E Unit PEmpty PEmpty) (openings : List (List 
   let runs := Function.update s.runs tree (s.runs tree + 1)
   set (⟨state, operators, runs, s.closed, s.flag⟩ : RealState C net.State)
 
-/-- At most `count` emulated runs of `tree`, each while a run is allowed, as `treeRuns`. -/
+/-- At most `count` emulated runs of `tree`, as `treeRuns`. -/
 def emulatedRuns (net : Adversary C E Unit PEmpty PEmpty) (openings : List (List (List Bit)))
     (randomizer : Randomizer) (tree : Tree) : ℕ → RedM C net.State Unit
   | 0 => pure ()
@@ -325,12 +254,8 @@ def emulatedRuns (net : Adversary C E Unit PEmpty PEmpty) (openings : List (List
 
 /-! ## The signing oracles of the forger -/
 
-/-- A request of bottom tree `b`, as `treeRequest`. The forger asks `tree b`. With its answer it runs
-the tree once if a run is allowed, with the randomizer of the top signature of the answer in the
-place of the randomizer search. It gives the output of the first honest operator that holds one,
-with the randomizer value of the answer. When `tree b` gives `none`, the randomizer search of the
-dealer failed. Then the forger runs no tree run and changes no state of its own. The request
-`tree b` itself made the dealer build bottom tree `b`. -/
+/-- A request of bottom tree `b`, as `treeRequest`. The forger asks `tree b`, and it runs the tree
+with the answer, or nothing when the answer is `none`. -/
 def emulatedTreeRequest (net : Adversary C E Unit PEmpty PEmpty) (b : Fin (2 ^ layerHeight)) :
     RedM C net.State (Option (BottomTree × Digest)) := do
   let dealt : Option (BottomTree × Digest) ← StateT.lift (tsigCall (.tree b))
@@ -344,9 +269,8 @@ def emulatedTreeRequest (net : Adversary C E Unit PEmpty PEmpty) (b : Fin (2 ^ l
   | some tree, some (_, ρ) => pure (some (tree, ρ))
   | _, _ => pure none
 
-/-- A signing request to emulated operator `i` at key `e`, as `signRequest`. It ends the runs of the
-bottom tree of `e`. An operator with keys, a top tree and an output of the bottom tree of `e` answers
-with the oracle of `tsigGame`, and each other operator answers `none`. -/
+/-- A signing request to emulated operator `i`, as `signRequest`. An operator that holds the trees
+of `e` forwards it to `tsigGame`. -/
 def emulatedSignRequest {σ : Type} (i : C.Party) (e : KeyIndex) (q : TsigQuery C) : RedM C σ (TsigSpec C q) := do
   modify fun s : RealState C σ => { s with closed := Function.update s.closed (treeOf e) true }
   let s ← get
@@ -354,8 +278,7 @@ def emulatedSignRequest {σ : Type} (i : C.Party) (e : KeyIndex) (q : TsigQuery 
   | some _, some _, some _ => StateT.lift (tsigCall q)
   | _, _, _ => pure (noAnswer q)
 
-/-- The oracles of `forge`, as `realOracles` and the state cell of `dkgSigning`. `corrupt` gives
-nothing, `tree b` runs the emulated tree, and `round1` and `round2` go to the emulated operators. -/
+/-- The oracles of `forge`, as `realOracles` and the state cell of `dkgSigning`. -/
 def forgeOracles (net : Adversary C E Unit PEmpty PEmpty) :
     QueryImpl (LocalSpec C + (TsigSpec C + StateSpec net.State)) (RedM C net.State) := fun t =>
   match t with
@@ -372,20 +295,9 @@ def idleForgery : Forgery := ⟨0, ⟨⟨0, by simp [lifetime]⟩, fun _ => ⟨0
 
 /-! ## The forger -/
 
-/-- The forger of `tsigGame` from an adversary `A` of `dkgTsigGame` with the static coalition `D`,
-after the proofs of Lemmas 3 to 5 of Gurkan and others. It follows `dkgTsigRun`.
-
-* It asks `corrupt i` for each operator `i` of `D`.
-* It runs the seed generation with `A` and emulated honest operators (`seedGenEmulation`).
-* It runs the vote round after the seed generation and after each emulated run of a tree, as the
-  game does. An emulated operator with an output hashes its vote in the own table. After the seed
-  generation, each emulated operator with keys votes on the parameter of the public key.
-* It runs the top tree at most `runLimit` times, with the openings from the top tree of the dealer.
-  A top run reads no randomizer, so it gets `0`.
-* If no honest operator holds a top tree, it outputs `idleForgery`, where the real game ends with no
-  win.
-* Else it runs `forge` on the public key and the top tree of `tsigGame`, with `forgeOracles`, and
-  outputs its forgery with no change. -/
+/-- The forger of `tsigGame` from an adversary `A` of `dkgTsigGame` with the static coalition `D`
+(Gurkan and others, the proofs of Lemmas 3 to 5). It runs `dkgTsigRun` with emulated operators,
+and then `forge` on the key of `tsigGame`, or `idleForgery` with no honest top tree. -/
 def dkgReduction (A : DkgTsigAdversary C E) : TsigAdversary C := fun pk top =>
   (do
     let corrupt ← OverPermutation.sequenceFin fun i =>

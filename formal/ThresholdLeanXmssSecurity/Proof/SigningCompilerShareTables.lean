@@ -732,8 +732,6 @@ def finish {α : Type} (seeds : C.Term → HashOutput) (r : α × FullState C Ta
 def initial : FullState C Tag :=
   ((((compilerInit, 0), fun _ => none, false), false), SigningShareLazy.init)
 
-attribute [local irreducible] sourceProgramX
-
 end ThresholdLeanXmssSecurity.SigningCompilerShareTables
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningCompilerShareTables.ordinaryRaw_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/

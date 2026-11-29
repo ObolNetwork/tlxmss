@@ -7,8 +7,8 @@ import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.OpeningReach
 
 `prefixRounds` is the number of rounds of one ceremony up to the start of the check of its batch
 `k`. It counts the PRSS setup, the full batches before batch `k`, and the AND layers and `Rerand`
-of batch `k`. For `k` at least the number of the batches, it is the whole ceremony
-(`prefixRounds_of_le`). `timed_cutCeremony` states that the program of an operator that stops at
+of batch `k`. For `k` at least the number of the batches, it is the whole ceremony.
+`timed_cutCeremony` states that the program of an operator that stops at
 the check of batch `k` takes exactly `prefixRounds` rounds on each path with no abort.
 
 The twins with the suffix `At` take the place `early` of the opening record (`recCheckOpenWith`).
@@ -115,14 +115,6 @@ theorem stopRounds_cons_succ (parameter : PublicParameter) (b : List Job) (l : L
 omit [Field E] [Algebra Bit E] [Fintype E] [DecidableEq E] in
 theorem stopRounds_nil (parameter : PublicParameter) (j : ℕ) : stopRounds circuits settings parameter [] j = 0 := by
   simp [stopRounds]
-
-omit [Field E] [Algebra Bit E] [Fintype E] [DecidableEq E] in
-/-- The whole ceremony is the last case of a prefix. -/
-theorem prefixRounds_of_le (parameter : PublicParameter) (jobs : List Job) (k : ℕ)
-    (hk : (chunks settings.batchSize jobs).length ≤ k) :
-    prefixRounds circuits settings parameter jobs k = CheckTiming.ceremonyRounds circuits settings parameter jobs := by
-  unfold prefixRounds stopRounds CheckTiming.ceremonyRounds
-  rw [List.take_of_length_le hk, List.getElem?_eq_none hk, Nat.add_zero]
 
 omit [Field E] [Algebra Bit E] [Fintype E] [DecidableEq E] in
 theorem headRounds_le (mode : ReshareMode) (cs : List Circuit) :
@@ -272,8 +264,7 @@ theorem timed_cutRun (k : ℕ) (i : C.Party) (keys : Keys C) (jobs : List Job) (
 
 /-- The round count of a prefix. The program of an operator that stops at the check of batch `k` of
 one ceremony takes exactly `prefixRounds` rounds under the parameter `parameter` of its keys, on each
-path with no abort. For `k` at least the number of the batches, it is the whole ceremony
-(`prefixRounds_of_le`). -/
+path with no abort. For `k` at least the number of the batches, it is the whole ceremony. -/
 theorem timed_cutCeremony (k : ℕ) (i : C.Party) {σ : Type} (c : CeremonyStart C σ) (parameter : PublicParameter)
     (hparameter : ∀ keys, c.keys i = some keys → keys.parameter = parameter) :
     Timed (prefixRounds circuits settings parameter c.jobs k) (cutCeremony K circuits settings k i c).run := by
@@ -847,31 +838,7 @@ def recCheck (b : BatchStart C) (st : ℕ × ℕ) : RecM C E ((Unit × RunState 
       (batchTuples K b.mode b.circuits b.inputs b.zs b.v')).run b.state
     pure (a, st))
 
-/-- The rest of the recorded ceremony after the check of batch `k`. It is the code of `recCheckOpen`
-after the check, then the later batches, then the end of `recCeremony`. -/
-def finRest (k : ℕ) (i : C.Party) (keys : Keys C) (jobs : List Job)
-    (p : (PrssKeys C × List (Option (List (List Bit))) × (BatchStart C × ℕ)) × (ℕ × ℕ))
-    (x : (Unit × RunState C) × (ℕ × ℕ)) : RecM C E CeremonyResult := do
-  let x₁ ← RecM.lift (do
-    let a ← oracleStep (C.terms.mapM fun T =>
-      hashQuery (.copy (vector (outputsOf p.1.2.2.1.circuits).length (p.1.2.2.1.v' T))))
-    pure (a, x.2))
-  let x₂ ← RecM.lift (do
-    let a ← exchange (repOutbox K p.1.2.2.1.ctx.self p.1.2.2.1.v' (outputsOf p.1.2.2.1.circuits).length x₁.1)
-    pure (a, x₁.2))
-  RecM.record [.opened p.1.2.2.1.v' x₂.1]
-  let x₄ ← RecM.lift (do
-    let a ← repRest K p.1.2.2.1.ctx.self p.1.2.2.1.v' (outputsOf p.1.2.2.1.circuits).length x₂.1
-    pure (a, x₂.2))
-  RecM.record [.output (ThresholdLeanXmssSecurity.assemble p.1.2.2.1.circuits x₄.1)]
-  let y ← (set (x.1.2.label, p.1.2.2.2 + 1) : StateT (ℕ × ℕ) (RecM C E) PUnit).run x₄.2
-  let z ← (((chunks settings.batchSize jobs).drop (k + 1)).mapM
-    (recBatch K circuits settings ⟨i, keys, p.1.1⟩ keys.parameter)).run y.2
-  let q ← (pure ((p.1.2.1 ++ some (ThresholdLeanXmssSecurity.assemble p.1.2.2.1.circuits x₄.1) :: z.1).foldlM
-    (fun acc batch => batch.map (acc ++ ·)) []) : StateT (ℕ × ℕ) (RecM C E) (Option (List (List Bit)))).run z.2
-  q.1.elim failure fun outputs => pure (outputs, q.2)
-
-/-- `finRest` with the record of the opening at its place for `early`. With `early` the pass is
+/-- The rest of the finish with the record of the opening at its place for `early`. With `early` the pass is
 recorded first, before the copy hashes and the exchange of `OpenRep`. -/
 def finRestAt (early : Bool) (k : ℕ) (i : C.Party) (keys : Keys C) (jobs : List Job)
     (p : (PrssKeys C × List (Option (List (List Bit))) × (BatchStart C × ℕ)) × (ℕ × ℕ))

@@ -32,7 +32,7 @@ section Gate
 open SigningHitProof
 
 open Classical in
-/-- `gatedContinuation_sum_step` with the charge at an unseen gate only. A later call of a gate
+/-- The sum step of a gated continuation with the charge at an unseen gate only. A later call of a gate
 input costs nothing. -/
 theorem gatedContinuation_sum_step_unseen {ι α : Type} [Fintype ι]
     (oa : OracleComp (WorldSpec C) α) (event : ι → α × LoggedState C → Prop)

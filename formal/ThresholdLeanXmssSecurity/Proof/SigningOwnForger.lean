@@ -5,7 +5,7 @@ import XmssSecurity.Proof.OwnSecondLane
 /-!
 # The cost of the forger with the own budget
 
-- `HasSigningOwnBound A q` (`ThresholdLeanXmss/Statement.lean`) states that the forger makes at most
+- `HasSigningOwnBound A q` (`Base/SigningBudgets.lean`) states that the forger makes at most
   `q` own calls of `H` or `PRG` and round-2 requests on each path.
 - `forgerCost prims A x c` is the expected cost of the queries of the forger on the flat run, for a
   cost `c` of each query. The honest work of a handler costs nothing.

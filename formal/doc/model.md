@@ -6,13 +6,13 @@ This file describes the model of the five claims of the bundle `Theorems`. Each 
 
 ## 1. The worlds and the place of the heuristic
 
-`RandomOracle.lean` has two worlds, `world` and `signingWorld`. Each world has a counted copy and a free copy of the oracles on one cache. The adversary calls the counted copy, and the honest operators and the dealer call the free copy. Each constructor of `Query` is one domain of $H$. In `world`, $\mathrm{Th}$ is the fixed function `prims.Th` on the inputs that the MPC evaluates (`MpcInput`), and a call of it costs nothing. In `signingWorld`, all of $H$ is a lazy random oracle.
+`Games.lean` has two worlds, `world` and `signingWorld`. Each world has a counted copy and a free copy of the oracles on one cache. The adversary calls the counted copy, and the honest operators and the dealer call the free copy. Each constructor of `Query` is one domain of $H$, which models domain-separated hashing (Bellare, Davis and Günther, EUROCRYPT 2020). In `world`, $\mathrm{Th}$ is the fixed function `prims.Th` on the inputs that the MPC evaluates (`MpcInput`), and a call of it costs nothing. In `signingWorld`, all of $H$ is a lazy random oracle.
 
 The inner counter of `signingWorld` counts the calls on both copies. The claim `stronglyUnforgeable` does not read that counter. Its budget $q$ counts only the own calls and the round-2 requests of the forger (`adversaryCost`, `QueryCostAtMost`).
 
-Each field of the setup has the premise `CircuitsCompute circuits prims.Th` for the `prims` of the bundle, and `ThresholdLeanXmssSecurityStatement` quantifies over each `prims`. The MPC evaluates $\mathrm{Th}$ by a circuit, and a random oracle has no circuit. So the claims of the setup need the fixed $\mathrm{Th}$.
+Each field of the setup has the premise `CircuitsCompute circuits prims.Th` for the `prims` of the bundle, and `Theorems` is stated for each `prims`. The MPC evaluates $\mathrm{Th}$ by a circuit, and a random oracle has no circuit. So the claims of the setup need the fixed $\mathrm{Th}$.
 
-`dkgSecurityPreservation` names its reduction, the forger `dkgReduction` of `Statement/DkgReduction.lean`. It reads only `prims.aes` from `prims`. It runs the adversary and plays the honest operators, with the coalition keys from `corrupt` and an own table for the domains of $H$ that only the setup uses. Its openings are shifted, and outside the bad events of consistency and soundness they give the outputs of the dealer. It sends the tree requests to the dealer.
+`dkgSecurityPreservation` names its reduction, the forger `dkgReduction` of `Reduction.lean`. It reads only `prims.aes` from `prims`. It runs the adversary and plays the honest operators, with the coalition keys from `corrupt` and an own table for the domains of $H$ that only the setup uses. Its openings are shifted, and outside the bad events of consistency and soundness they give the outputs of the dealer. It sends the tree requests to the dealer. A reviewer reads its code to see that it simulates the honest operators and makes no search for a secret.
 
 Its emulated operators make no randomizer search. They take the randomizer of the top signature from the answer of `tree b` and get the codeword from one hash.
 
@@ -31,6 +31,8 @@ The code of the forger differs from the game in five points. Each point is an ob
 | An early tree request | The forger asks `tree b` also when no run is allowed, so the dealer builds that bottom tree earlier than the game does. |
 | No randomizer search | The emulated operators of a bottom run make no randomizer search. They take the result of the dealer. |
 | A wrong emulated output | A signing request to an emulated operator with an output of the bottom tree goes to the dealer, also when that emulated output is wrong. |
+
+The seed vote of the forger also differs. Each emulated operator with keys votes on the parameter of the public key of the dealer. The votes agree unless an emulated operator ends the seed generation with another parameter.
 
 - The chain of hops covers all five points, on the condition that `SharedStep` holds at `privacyStepError` (Section 4).
 - For the second point, the bound must cover the first divergence that the adversary can see.
@@ -53,14 +55,14 @@ The next numbers illustrate the bound and are no claim. Take $t=3$, $n=5$ and a 
 
 ## 2. The game with the real setup
 
-`dkgTsigGame` (`Statement/DkgGame.lean`) is the signing game of PRAWNS, Figure 3, with the real setup in the place of `dealerKeyGen`.
+`dkgTsigGame` (`Games.lean`) is the signing game adapted from PRAWNS, Figure 3, with the real setup in the place of `dealerKeyGen`.
 
 | Point | Model |
 | --- | --- |
 | The adversary | One adversary `DkgTsigAdversary` with one state plays a static coalition `D` of fewer than $t$ operators. `net` plays the corrupt operators in each run on the network. `forge` is the forger of the signing phase. It reads and writes the state of `net` by `StateSpec`. |
 | The setup | The seed generation, the top tree and each bottom tree run as the real protocols on the network (`realExecution`, `executePhase`). No functionality is on the real side. One vote round on a broadcast channel follows the seed generation and each run of a tree (`voteRound`). |
-| The inputs | The code of the game makes the inputs of each run from the outputs of the earlier runs. Each operator runs `newTree` on its own keys and its own top tree (`treeProgram`). |
-| An abort | Each honest operator keeps its own keys and the first output of its own runs of each tree (`OperatorState`), after the vote of that run. A run of the top tree needs local keys, and a run of a bottom tree also needs a local top tree. The vote is the agreement step. Each operator keeps its output of a run only if all votes are one hash that is not `abort` (`decision`, `committed`). So each honest operator keeps its own output of the run, or each one discards it. |
+| The inputs | The code of the game makes the inputs of each run from the outputs of the earlier runs. Each operator runs `newTree` on its own keys and its own top tree (`treeProgram`). After each phase an honest operator keeps only its keys and its tree outputs. |
+| An abort | Each honest operator keeps its own keys and the first output of its own runs of each tree (`OperatorState`), after the vote of that run. A run of the top tree needs local keys, and a run of a bottom tree also needs a local top tree. The vote is the agreement step. Each operator keeps its output of a run only if all votes are one hash that is not `abort` (`decision`, `committed`). So each honest operator keeps its own output of the run, or each one discards it. Each corrupt receiver sees the vote of each honest operator, also in a run that the vote discards. A veto of a run leaves the outputs of earlier runs in place. |
 | The runs of a tree | The top tree runs at most `runLimit` times, while an honest operator has no top tree. The adversary asks for each run of a bottom tree by `tree b`. A bottom tree runs at most `runLimit` times, and the first signing request on it ends its runs (`mayRun`). |
 | The signing phase | The public key and the top tree are those of the first honest operator that holds a top tree. With no such operator, the adversary does not win. `corrupt` gives nothing, because the coalition is corrupt from the start. Each honest operator answers `round1` and `round2` only with its own keys and trees (`operatorAnswer`). |
 | The win | `forgeryWins` of the signing game on `canonicalDealt`, which has the keys of each operator, $F$ on the seeds of the game and the first held output of each bottom tree. |
@@ -114,4 +116,38 @@ The theorem `theorems_of_sharedStep` of the root module gives the bundle `Theore
 | Concurrent runs or batches | The model has no concurrent run and no concurrent batch. The implementation runs batches concurrently. |
 | Liveness | A corrupt operator can stop each run. `dkgCompleteness` has no corrupt operator. |
 | The Rust code | No theorem connects the Rust proof of concept to the model. |
-| The random-permutation model | No claim is in it. The end statement of leanXMSS is in that model. |
+| The random-permutation model | No claim is in it. The end statement of leanXMSS is in that model at the pinned revision of leanVM. |
+
+## 6. The world and the preconditions of each claim
+
+`runWorld` answers $\mathrm{Th}$ with the fixed function `prims.Th` on the inputs that the MPC evaluates, and every other input of $H$ with a lazy random oracle. The signing world answers all of $H$, $\mathrm{Th}$ included, with a lazy random oracle. A coalition has at most $t - 1$ operators (`Committee.Coalition`), and the empty coalition is one of them.
+
+| Claim | World | Preconditions | Trivial cases |
+| --- | --- | --- | --- |
+| `stronglyUnforgeable` | signing world (`signingAccepts`) | own cost of the forger at most `q` | none |
+| `signingCorrectness` | `runWorld` | none, for each quorum, key and message | none |
+| `dkgSecurityPreservation` | `runWorld` (`accepts`) | `CircuitsCompute circuits prims.Th` (premise of the field), `0 < batchSize`, budget `q` of the adversary | vacuous at `batchSize = 0`, and `A` never wins at `runLimit = 0`, because no top tree exists |
+| `dkgCorrectness` | `runWorld` (`accepts`) | `CircuitsCompute circuits prims.Th` (premise of the field), `0 < batchSize`, `0 < runLimit`, budget `q` of the adversary | vacuous at `batchSize = 0` and at `runLimit = 0` |
+| `dkgCompleteness` | `runWorld`, no corrupt operator | `CircuitsCompute circuits prims.Th` (premise of the field), `0 < batchSize`, `0 < runLimit` | vacuous at `batchSize = 0` and at `runLimit = 0` |
+
+For `prims` whose $\mathrm{Th}$ the circuits do not compute, the three fields of the setup say nothing. A bound of `1` or more says nothing for the inequality on the probability. The cost bound of the reduction and the validity of an output signature stay meaningful.
+
+## 7. Model
+
+- There are $n = 2t - 1$ operators, synchronous rounds and private authenticated links (GS20, Section 3.1). At most $t - 1$ operators are corrupt.
+- The setup also has a broadcast channel for one vote after the seed generation and after each whole run of a tree. So each honest operator keeps its own output of a run, or each honest operator discards it.
+- The coalition of the setup is static, as in GS20 and in Gurkan and others. In `dkgTsigGame` it is corrupt from the start and stays the same for the whole life of the keys. The adversary of `tsigGame` corrupts adaptively, and a corruption gives only the keys of an operator (PRAWNS).
+- Honest operators sign at most one message at each key over all quorums (`breaksOneMessagePerKey`). The signing games enforce it. The PoC has the exchange of acknowledgements of `doc/sign.md` 4.1 for it, and a deployment must enforce it too.
+- Messages carry values, not bytes. The model assumes that each encoding of the implementation is injective.
+- $H$ is one lazy random oracle on `Query`, with one domain for each constructor, except $\mathrm{Th}$ on the inputs of the MPC in `runWorld`. `PRG` is AES-128 under a hash of the key. `dkgSecurityPreservation` and `dkgCorrectness` pay its multi-key PRF advantage.
+- In the claims of the setup, the circuits compute the fixed $\mathrm{Th}$ (`CircuitsCompute`) on the chain steps and the commitment $c_e$. The gap between `runWorld` and the signing world is the random-oracle heuristic for Keccak.
+- A budget $q$ counts the calls of $H$ and `PRG` of the adversary on every path of its program, for every answer of the oracles. A forger also pays one unit for each round-2 request. An adversary has no bound on its computation.
+- Each bound is a fixed expression of $q$, of the committee and of the settings. The bounds of `dkgSecurityPreservation` and `dkgCorrectness` add the PRF advantage of `prgReduction` (`Dkg.lean`). `dkgCompleteness` adds no PRF advantage.
+
+The claims use `Scheme.lean`, which holds the protocol with its oracles, its network, its honest runs and the dealer. `Games.lean` holds the worlds, the real execution, the signing game and the games of the setup. `Reduction.lean` holds the reduction of `dkgSecurityPreservation`. `Sign.lean` holds the two signing claims, and `Dkg.lean` the error terms and the three claims of the setup, each claim with its adaptations of the papers. `Statement.lean` holds the bundle `Theorems`. The experiment of `signingCorrectness` is `honestSigning`, not `tsigGame`.
+
+## 8. What no field states
+
+- No field states a bound of `dkgTsigGame` alone. It follows from `dkgSecurityPreservation` only with a bound of `tsigGame` for the fixed $\mathrm{Th}$ (Section 1).
+- No field fixes the basis or the bit encoding of the check field. The claims take every value of `Constants`. Its field `encode` gives `E` exactly $2^{128}$ elements, so `E` is isomorphic to $\mathrm{GF}(2^{128})$. No field states that the constants of the implementation are such a value.
+- No field states security of the setup against adaptive corruption, connects the model to the Rust code, or is in the random-permutation model (Section 5).

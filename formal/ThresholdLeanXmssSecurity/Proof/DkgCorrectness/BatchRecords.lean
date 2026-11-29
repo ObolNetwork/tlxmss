@@ -386,24 +386,6 @@ attribute [local instance] inhabitedField
 variable (K : Constants C E) (circuits : Circuits) (settings : Settings) (prims : Primitives)
   (budget : StartBudget)
 
-omit [Fintype E] [DecidableEq E] in
-/-- An outcome of a computation in `streamWorld` that runs `oa` and then `f` has the value of `oa` in
-its first part, and its hash cache grows the cache of `oa`. -/
-theorem support_pair_mono (D : C.Coalition) {β γ : Type} (oa : OracleComp (WorldSpec C) β) (f : β → OracleComp (WorldSpec C) γ)
-    (world : StreamState C) (ω : (β × γ) × StreamState C)
-    (hω : ω ∈ support ((simulateQ (streamWorld prims D) (do
-      let r ← oa
-      let bad ← f r
-      pure (r, bad))).run world)) :
-    ∃ y ∈ support ((simulateQ (streamWorld prims D) oa).run world), ω.1.1 = y.1 ∧ y.2.1 ≤ ω.2.1 := by
-  rw [simulateQ_bind, StateT.run_bind, mem_support_bind_iff] at hω
-  obtain ⟨y, hy, hω⟩ := hω
-  rw [simulateQ_bind, StateT.run_bind, mem_support_bind_iff] at hω
-  obtain ⟨w, hw, hω⟩ := hω
-  simp only [simulateQ_pure, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hω
-  subst hω
-  exact ⟨y, hy, rfl, streamWorld_run_mono prims D _ y.2 w hw⟩
-
 /-- A list of cached values is the list of the values of each `h` that agrees with the cache. -/
 theorem forall₂_cached {α : Type} (cache : HashCache C) (h : Query C → HashOutput) (ha : Agrees h cache)
     (q : α → Query C) : ∀ {l : List α} {ds : List HashOutput},
@@ -742,22 +724,6 @@ theorem counted_recRun (i : C.Party) (keys : Keys C) (jobs : List Job) :
     closed_batched (fun x => Counted (Shape circuits settings i keys) x) (counted_pure _) (counted_bind _) _ _
       (counted_recBatch K circuits settings i keys prss) jobs
 
-theorem counted_ceremonyOutput (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    Counted (E := E) (Shape circuits settings i keys)
-      (ceremonyOutput (m := StateT (ℕ × ℕ) (RecM C E)) (fun oa => RecM.liftS (StateT.lift (oracleStep (tweakable oa))))
-        keys.parameter (recRun K circuits settings i keys) top tree) :=
-  closed_ceremonyOutput (fun x => Counted (Shape circuits settings i keys) x) (counted_pure _) (counted_bind _) _
-    (fun _ => counted_liftS _ _) _ (counted_recRun K circuits settings i keys) _ top tree
-
-omit [Field E] [Algebra Bit E] in
-/-- A recorded program whose continuation records nothing keeps the record of its first part. -/
-theorem record_of_bind_silent {β γ : Type} (x : RecM C E β) (f : β → RecM C E γ)
-    (hf : ∀ b, ∀ w ∈ support (f b).run.run, w.2 = []) (z : Option γ × List (RecEvent C E))
-    (hz : z ∈ support (x >>= f).run.run) : ∃ z₁ ∈ support x.run.run, z.2 = z₁.2 := by
-  obtain ⟨z₁, h₁, ⟨-, rfl⟩ | ⟨a, -, z₂, h₂, rfl⟩⟩ := mem_support_recM_bind _ _ z hz
-  · exact ⟨z₁, h₁, rfl⟩
-  · exact ⟨z₁, h₁, by simp [hf a z₂ h₂]⟩
-
 end Program
 
 /-! ## The jobs of the first ceremony -/
@@ -826,11 +792,6 @@ theorem jobsIn_recRun (i : C.Party) (keys : Keys C) (jobs : List Job) :
       exact jobsIn_bind _ _ _ _ (jobsIn_mapM K circuits settings ⟨i, keys, prss⟩ keys.parameter
         (chunks settings.batchSize jobs)) fun _ => jobsIn_pure _
   rwa [List.nil_append, List.append_nil] at h
-
-/-- The jobs of the first ceremony of a tree. -/
-def firstJobs : Tree → List Job
-  | .top => topJobs
-  | .bottom b => bottomJobs b
 
 omit [Field E] [Algebra Bit E] in
 theorem getElem?_of_prefix {α : Type} {l J : List α} (h : l <+: J) (n : ℕ) (a : α) (ha : l[n]? = some a) :
@@ -1000,34 +961,6 @@ theorem executePhaseR_onPathR {Ia : Type} (D' : C.Coalition) (A : Adversary C E 
 end Walk
 
 /-! ## The counters on the ghost run -/
-
-section Ghost
-
-variable {C : Committee} {E : Type} [Field E] [Algebra Bit E]
-
-variable (K : Constants C E) (circuits : Circuits) (settings : Settings) (prims : Primitives)
-  (budget : StartBudget)
-
-/-- Two honest operators with keys hold one parameter when the seeds do not differ. -/
-theorem parameter_eq_of_seeds (D : C.Coalition) (keys : C.Party → Option (Keys C))
-    (hseeds : seedsDiffer D keys = false) (i j : C.Party) (hi : i ∉ D.1) (hj : j ∉ D.1) (ki kj : Keys C)
-    (hki : keys i = some ki) (hkj : keys j = some kj) : ki.parameter = kj.parameter := by
-  by_contra hne
-  have : seedsDiffer D keys = true := by
-    unfold seedsDiffer
-    exact decide_eq_true ⟨i, j, ki, kj, hi, hj, hki, hkj, Or.inl hne⟩
-  rw [hseeds] at this
-  cases this
-
-theorem take_map_eq {α β : Type} (f : α → β) (l l' : List α) (k : ℕ)
-    (h : ∀ n < k, (l[n]?).map f = (l'[n]?).map f) : (l.take k).map f = (l'.take k).map f := by
-  refine List.ext_getElem? fun n => ?_
-  simp only [List.getElem?_map, List.getElem?_take]
-  split_ifs with hn
-  · exact h n hn
-  · rfl
-
-end Ghost
 
 end BatchCounters
 

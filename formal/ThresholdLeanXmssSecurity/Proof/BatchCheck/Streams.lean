@@ -1072,12 +1072,6 @@ end Join
 
 /-! ## Corner cases -/
 
-section LiftTest
-
-attribute [local irreducible] MonadAttach.support OracleComp.IsQueryBoundP
-
-end LiftTest
-
 end ThresholdLeanXmssSecurity.RealNetworkE1join
 
 end

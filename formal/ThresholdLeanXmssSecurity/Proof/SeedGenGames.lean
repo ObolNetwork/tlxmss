@@ -5,13 +5,13 @@ import ThresholdLeanXmssSecurity.Proof.SeedGen
 # The games of the setups
 
 This module holds the games of the security proof of a setup. The phase of a game names the setup,
-the seed generation or the PRSS setup. The module also holds the query bounds of `seedGenSimulator`
-and `prssSetupSimulator`, and the two ends of each claim.
+the seed generation or the PRSS setup. The module also holds the query bounds of `seedGenSimulator`,
+and the two ends of each claim.
 
 * `SeedGenSecurityStatement` reduces to its distance half `SeedGenSecurityDistance`.
   `seedGenSimulator_queryBound` gives the query half.
-* `setupCommonGame` is the common game of a setup. `setupCommonGame_seedGen_ideal` and
-  `setupCommonGame_prss_ideal` give its ideal end for each phase.
+* `setupCommonGame` is the common game of a setup. `setupCommonGame_seedGen_ideal` gives its ideal
+  end for the seed generation.
 * The other lemmas concern the games of the distance of a setup (CDG+18).
 -/
 
@@ -30,9 +30,6 @@ def setupSecrets (phase : Phase) (C : Committee) : ℕ :=
 
 /-- The birthday bound of a setup of `phase`. -/
 def setupHashError (phase : Phase) (C : Committee) (q : ℕ) : ℝ := ((q + setupSecrets phase C) ^ 2 : ℕ) / 2 ^ 256
-
-/-- The programming queries of the simulator of a setup of `phase`. -/
-def setupOverhead (phase : Phase) (C : Committee) : ℕ := parameterCount phase + termCount C + C.n ^ 2
 
 theorem setupSecrets_seedGen (C : Committee) : setupSecrets .seedGen C = seedGenSecrets C := by
   simp [setupSecrets, parameterCount, seedGenSecrets]
@@ -90,10 +87,6 @@ theorem seedGenSimulator_answer (D : C.Coalition) (A : Adversary C E Unit PEmpty
       pure (⟨state, log ++ rest, st.corrupt⟩, Finset.univ.filter fun i => (keys i).isSome)) := by
   simp only [seedGenSimulator, setupSimulator, ite_true, Option.map_map, bind_assoc]
   rfl
-
-/-- The output of `seedGenSimulator` is the state of `A`. -/
-theorem seedGenSimulator_output (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty)
-    (st : SimulatorState C Unit A.State) : (seedGenSimulator D A).output st = pure st.adversary := rfl
 
 /-- A simulation into the state of the ideal run whose local queries go to the free copy costs
 nothing on a lifted sampling. -/
@@ -194,41 +187,6 @@ theorem seedGenSimulator_queryBound (D : C.Coalition) (A : Adversary C E Unit PE
     simp only [setupRounds, parameterCount, ite_true] at hsum ⊢
     nlinarith [hsum]
 
-theorem prssSetupSimulator_queryBound (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty) (x : C.Party → Unit)
-    (z : Aux) (Z : Distinguisher C A.State (PrssKeys C)) (q : ℕ) (hq : IsQueryBounded A Z setupRounds q) :
-    HasHashQueryBound (runWorld prims (distinguish (idealExecution (fun oa => oa) D FprssKeys
-      (prssSetupSimulator D A) x z) Z)) (q + prssSetupOverhead C) := by
-  obtain ⟨start, step, final, hsum, hs, hr, ha, hz⟩ := hq
-  apply hasHashQueryBound_of_costLe
-  unfold distinguish idealExecution
-  simp only [bind_assoc]
-  have hstart : CostLe prims ((prssSetupSimulator D A).start (corruptInputs D x) z) start :=
-    ((CostLe.observe prims _ start (hs _ _)).bind prims fun _ => CostLe.pure prims _).mono prims (by simp)
-  have hanswer := costLe_setupSimulator_answer prims .prss (prssSetupWith (E := E) (G := RealSpec))
-    (fun corrupt : C.Party → Option (PrssKeys C) => ((0 : PublicParameter), corrupt)) D A step hr
-  set M := step + (parameterCount .prss + (C.terms.length * 1 + (C.parties.length * (C.parties.length * 1) +
-    (setupRounds - 1) * step))) with hM
-  refine CostLe.mono prims (CostLe.bind prims hstart (m := 0 + (0 + ((M + 0) + (0 + (0 + (0 + final)))))) fun st => ?_) ?_
-  · unfold FprssKeys sample
-    simp only [simulateQ_bind, StateT.run_bind, bind_assoc]
-    refine (costLe_stateT_liftComp prims _ ?himpl _ st).bind prims fun p => ?_
-    case himpl => intro t st; rfl
-    refine (costLe_stateT_liftComp prims _ ?himpl' _ p.2).bind prims fun p' => ?_
-    case himpl' => intro t st; rfl
-    refine (costLe_simulateQ_leak prims _ _ _ ?hl).bind prims fun r => ?_
-    case hl => exact (hanswer _ _).bind prims fun _ => CostLe.pure prims _
-    refine (CostLe.pure prims _).bind prims fun out => ?_
-    refine (CostLe.pure prims _).bind prims fun o => ?_
-    refine (CostLe.pure prims _).bind prims fun r' => ?_
-    exact CostLe.of_counted prims _ _ (hz _)
-  · have hterms : C.terms.length = C.n.choose (C.t - 1) := by
-      rw [Committee.terms, Finset.length_toList, Finset.card_univ, card_term]
-    have hparties : C.parties.length = C.n := by simp [Committee.parties]
-    rw [hM, hterms, hparties]
-    unfold prssSetupOverhead termCount
-    simp only [setupRounds, parameterCount, reduceCtorEq, ite_false] at hsum ⊢
-    nlinarith [hsum]
-
 /-- The distance half of `SeedGenSecurityStatement`. -/
 def SeedGenSecurityDistance (prims : Primitives) : Prop :=
   ∀ (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty) (x : C.Party → Unit) (z : Aux)
@@ -249,23 +207,6 @@ end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
-namespace ThresholdLeanXmssSecurity
-attribute [local instance] Classical.propDecidable
-variable {C : Committee} {E : Type}
-
-/-- The complete private transcript of one round, used only to define bad events. -/
-structure SeedGenRoundTrace (C : Committee) (E : Type) where
-  queries : (WorldSpec C).QueryLog
-  outgoing : C.Party → Mail C E
-  sent : C.Party → Mail C E
-
-structure SeedGenRealTrace (C : Committee) (E : Type) where
-  start : (WorldSpec C).QueryLog
-  honestStart : (WorldSpec C).QueryLog
-  rounds : List (SeedGenRoundTrace C E)
-  final : (WorldSpec C).QueryLog
-
-end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
@@ -356,11 +297,6 @@ end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
-namespace ThresholdLeanXmssSecurity
-attribute [local instance] Classical.propDecidable
-variable {C : Committee}
-
-end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
@@ -1364,123 +1300,10 @@ theorem setupCommonGame_seedGen_ideal (D : C.Coalition) (A : Adversary C E Unit 
 /-- The keys of the PRSS setup from the keys of the carrier. -/
 def carrierPrssKeys (k : Keys C) : PrssKeys C := ⟨k.seed, k.pairKey⟩
 
-/-- The keys of the carrier from the keys of the PRSS setup, with the parameter `0`. -/
-def carrierKeys (k : PrssKeys C) : Keys C := ⟨0, k.term, k.pair⟩
-
-theorem carrierPrssKeys_dealtKeys (term : C.Term → HashOutput) (pair : C.Pair → HashOutput) (i : C.Party) :
-    carrierPrssKeys (dealtKeys 0 term pair i) = dealtPrssKeys term pair i := rfl
-
-theorem prssSetupWith_eq_map (i : C.Party) (own : Parts C) :
-    (prssSetupWith i own : PartyM C E RealSpec (PrssKeys C)) = carrierPrssKeys <$> setupWith .prss i own := by
-  simp only [prssSetupWith, setupWith, map_bind, map_pure]
-  rfl
-
 theorem prssSetup_eq_map (i : C.Party) :
     (prssSetup i : PartyM C E RealSpec (PrssKeys C)) = carrierPrssKeys <$> setupKeys .prss i := by
   simp only [prssSetup, setupKeys, setupWith, map_bind, map_pure]
   rfl
-
-/-- The real run of the PRSS setup is the real run of the carrier setup under `carrierPrssKeys`. -/
-theorem realExecution_prssSetup (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty) (x : C.Party → Unit)
-    (z : Aux) :
-    realExecution D A noFunctionality setupRounds
-        (fun i (_ : Unit) => (prssSetup i : PartyM C E RealSpec (PrssKeys C))) x z =
-      (fun r => (r.1, fun i => (r.2 i).map carrierPrssKeys)) <$> realExecution D A noFunctionality setupRounds
-        (fun i (_ : Unit) => (setupKeys .prss i : PartyM C E RealSpec (Keys C))) x z := by
-  unfold realExecution executePhase
-  simp only [map_bind, prssSetup_eq_map]
-  refine bind_congr fun state => ?_
-  rw [startSteps_map worldRoles worldRoles_honest_map, bind_map_left]
-  refine bind_congr fun steps => ?_
-  exact executeRounds_map worldRoles worldRoles_honest_map D A noFunctionality carrierPrssKeys setupRounds state steps
-
-/-- The normal form of the ideal run of `F_prssKeys`. It is `idealExecution_FseedGen` for the dealer
-of the PRSS keys. -/
-theorem idealExecution_FprssKeys {σ : Type} (D : C.Coalition)
-    (S : Simulator (C := C) (WorldSpec C) Unit (C.Party → Option (PrssKeys C)) (Finset C.Party) σ)
-    (x : C.Party → Unit) (z : Aux) :
-    idealExecution (fun oa => oa) D FprssKeys S x z = (do
-      let st ← S.start (corruptInputs D x) z
-      let term ← free (liftComp ($ᵗ (C.Term → HashOutput)) (LocalSpec C))
-      let pair ← free (liftComp ($ᵗ (C.Pair → HashOutput)) (LocalSpec C))
-      let (st, receivers) ← S.answer st fun i => if i ∈ D.1 then some (dealtPrssKeys term pair i) else none
-      let out ← S.output st
-      pure (out, fun i => if i ∉ D.1 ∧ i ∈ receivers then some (dealtPrssKeys term pair i) else none)) := by
-  unfold idealExecution FprssKeys sample
-  simp only [simulateQ_bind, StateT.run_bind, bind_assoc]
-  apply bind_congr
-  intro st
-  rw [simulateQ_stateT_free_sampling _ (by intros; rfl)]
-  simp only [bind_map_left]
-  apply bind_congr
-  intro term
-  rw [simulateQ_stateT_free_sampling _ (by intros; rfl)]
-  simp only [bind_map_left]
-  apply bind_congr
-  intro pair
-  have hleak {σ' L R : Type}
-      (impl : QueryImpl (LocalSpec C + (L →ₒ R)) (StateT σ' (OracleComp (WorldSpec C))))
-      (l : L) : simulateQ impl (leak (C := C) (R := R) l) = impl (.inr l) := by
-    unfold leak
-    exact (simulateQ_query _ _).trans (id_map _)
-  rw [hleak]
-  simp only [simulateQ_pure, StateT.run_pure, pure_bind]
-  change ((S.answer st (fun i => if i ∈ D.1 then some (dealtPrssKeys term pair i) else none) >>=
-    fun p => pure (p.2, p.1)) >>= fun p => S.output p.2 >>= fun out =>
-      pure (out, fun i => if i ∉ D.1 ∧ i ∈ p.1 then some (dealtPrssKeys term pair i) else none)) = _
-  simp only [bind_assoc, pure_bind]
-
-/-- The answer of the simulator of the PRSS setup is the emulation at `.prss`, under the map of the
-outputs. -/
-theorem prssSetupSimulator_answer_emulation (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty)
-    (st : SimulatorState C Unit A.State) (corrupt : C.Party → Option (PrssKeys C)) :
-    (prssSetupSimulator D A).answer st corrupt =
-      (fun r => (r.1, Finset.univ.filter fun i => (r.2 i).isSome)) <$>
-        setupEmulation .prss D A st 0 (fun j => (corrupt j).map carrierKeys) := by
-  simp only [prssSetupSimulator, setupSimulator, reduceCtorEq, ite_false, setupEmulation, setupProgramBlock,
-    setupProgramView, programParameter, setupHighSample, seedGenFirstHonest, liftComp_pure, free_pure, pure_bind,
-    map_bind, bind_assoc, map_pure, prssSetupWith_eq_map, startSteps_map worldRoles worldRoles_honest_map,
-    bind_map_left, Option.map_map, Function.comp_def, carrierKeys]
-  refine bind_congr fun parts => ?_
-  refine bind_congr fun steps => ?_
-  rw [stepRound_map observedRoles observedRoles_honest_map, WriterT.run_map', bind_map_left]
-  refine bind_congr fun r => ?_
-  rcases r with ⟨⟨state, steps', sent⟩, calls⟩
-  simp only [Prod.map, id]
-  refine bind_congr fun _ => ?_
-  refine bind_congr fun _ => ?_
-  rw [executeRounds_map observedRoles observedRoles_honest_map, WriterT.run_map', bind_map_left]
-  refine bind_congr fun r => ?_
-  rcases r with ⟨⟨state', keys⟩, rest⟩
-  simp only [Prod.map, id, Option.isSome_map]
-
-/-- The ideal run of the PRSS setup is the ideal projection of the common game under
-`carrierPrssKeys`. -/
-theorem setupCommonGame_prss_ideal (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty)
-    (x : C.Party → Unit) (z : Aux) :
-    (fun r => (r.1, fun i => (r.2 i).map carrierPrssKeys)) <$>
-        (seedGenIdealProjection D <$> setupCommonGame .prss D A x z) =
-      idealExecution (fun oa => oa) D FprssKeys (prssSetupSimulator D A) x z := by
-  rw [idealExecution_FprssKeys]
-  unfold setupCommonGame setupDealerSamples setupParameterSample
-  simp only [map_bind, map_pure, liftComp_bind, liftComp_pure, free_bind, free_pure, bind_assoc, pure_bind]
-  refine bind_congr fun st => ?_
-  refine bind_congr fun seeds => ?_
-  refine bind_congr fun pairs => ?_
-  have hc : (fun j => (if j ∈ D.1 then some (dealtPrssKeys seeds pairs j) else none).map carrierKeys) =
-      fun i => if i ∈ D.1 then some (dealtKeys 0 seeds pairs i) else none := by
-    funext j
-    split_ifs <;> rfl
-  erw [prssSetupSimulator_answer_emulation, hc, bind_map_left]
-  refine bind_congr fun r => ?_
-  rcases r with ⟨st', emulated⟩
-  change pure _ = (pure st'.adversary >>= fun out => pure (out, fun i =>
-    if i ∉ D.1 ∧ i ∈ Finset.univ.filter (fun i => (emulated i).isSome)
-    then some (dealtPrssKeys seeds pairs i) else none))
-  simp only [pure_bind, seedGenIdealProjection, Finset.mem_filter, Finset.mem_univ, true_and]
-  congr 2
-  funext i
-  split_ifs <;> rfl
 
 end ThresholdLeanXmssSecurity
 
@@ -3093,11 +2916,6 @@ end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
-namespace ThresholdLeanXmssSecurity
-attribute [local instance] Classical.propDecidable
-variable {C : Committee} {E : Type}
-
-end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
@@ -3109,34 +2927,10 @@ variable {C : Committee}
 def SeedGenTouches (points : Query C → Prop) (t : (LocalSpec C).Domain) : Prop :=
   ∃ q ∈ seedGenLocalHashInputs t, points q
 
-/-- Stop a local computation immediately before its first points query. -/
-def seedGenAvoid (points : Query C → Prop) {α : Type} (oa : OracleComp (LocalSpec C) α) :
-    OracleComp (LocalSpec C) (Option α) :=
-  (simulateQ (fun t => (if SeedGenTouches points t then failure else
-    OptionT.lift (OracleComp.lift (OracleSpec.query t)) : OptionT (OracleComp (LocalSpec C)) _)) oa).run
-
-@[simp] theorem seedGenAvoid_pure (points : Query C → Prop) {α : Type} (a : α) :
-    seedGenAvoid points (pure a) = pure (some a) := rfl
-
 end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
-namespace ThresholdLeanXmssSecurity
-attribute [local instance] Classical.propDecidable
-variable {C : Committee}
-
-def SeedGenGoodLog (points : Query C → Prop) (l : List (Query C)) : Prop := ∀ q ∈ l, ¬ points q
-
-@[simp] theorem seedGenGoodLog_append (points : Query C → Prop) (l r : List (Query C)) :
-    SeedGenGoodLog points (l ++ r) ↔ SeedGenGoodLog points l ∧ SeedGenGoodLog points r := by
-  simp [SeedGenGoodLog, List.mem_append, or_imp, forall_and]
-
-@[simp] theorem seedGenGoodLog_local (points : Query C → Prop) (t : (LocalSpec C).Domain) :
-    SeedGenGoodLog points (seedGenLocalHashInputs t) ↔ ¬ SeedGenTouches points t := by
-  simp [SeedGenGoodLog, SeedGenTouches]
-
-end ThresholdLeanXmssSecurity
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
 noncomputable section
@@ -4889,14 +4683,6 @@ theorem setupFiniteHiddenSwap_total_off (phase : Phase) (prims : Primitives) (co
       (setupFiniteHiddenSwap phase coalition S parts hmem p).1 ⟨q, hm⟩ = p.1 ⟨q, hm⟩ :=
     setupFiniteHiddenSwap_off phase coalition S parts hmem p _ hq
   cases q <;> simp only [seedGenFiniteTotal] <;> split_ifs <;> first | apply he | rfl
-
-end ThresholdLeanXmssSecurity
-
-namespace ThresholdLeanXmssSecurity
-
-open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
-
-variable {C : Committee} {E : Type} (prims : Primitives)
 
 end ThresholdLeanXmssSecurity
 

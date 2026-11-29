@@ -4,8 +4,7 @@ import ThresholdLeanXmssSecurity.Proof.SigningOwnVerify
 /-! # The stages of the signing claim with the budget of the forger alone
 
 - `DistinctFlagOwn` and `HiddenCoreOwnAt` are the two stages of `SigningOwnBudgetStatement`
-  (`ThresholdLeanXmss/Statement.lean`), as `DistinctFlagBound` and `HiddenCoreAt` are for the claim
-  with the budget of every party.
+  (`Base/SigningBudgets.lean`).
 - `chargedSlack` and `SigningOwnVerify.capSlack` are the slacks of the two lanes of the second stage.
   `slack_split` states that their sum is two times `signingSlack`.
 -/
@@ -34,14 +33,13 @@ theorem slack_split : chargedSlack + capSlack = 2 * signingSlack := by
   norm_num [chargedSlack, capSlack, signingSlack]
 
 /-- For distinct keys, the own calls of the forger hit each hidden key with weight at most `q` over
-all its values. It is `DistinctFlagBound` of `Proof/SeedHit.lean` with the own budget, and without
-the calls of the dealer. -/
+all its values. The calls of the dealer are not in the count. -/
 def DistinctFlagOwn (prims : Primitives) (C : Committee) : Prop :=
   ∀ (A : TsigAdversary C) (q : ℕ), HasSigningOwnBound A q →
     Pr{let z ← flaggedRun prims A}[¬KeyCollision z.1.2.1 z.1.2.2 ∧ z.2.1.2 = true] ≤
       ((Fintype.card (KeySlot C) * q : ℕ) : ℝ≥0∞) / 2 ^ 256
 
-/-- `HiddenCoreAt` of `Proof/SigningCore.lean` with the own budget. -/
+/-- For fixed distinct keys, a win without the flag costs at most the own budget. -/
 def HiddenCoreOwnAt (prims : Primitives) (C : Committee) : Prop :=
   ∀ (A : TsigAdversary C) (q : ℕ) (x : Keys3 C), x ∈ support (keyGen3 (C := C)) →
     ¬KeyCollision x.2.1 x.2.2 → HasSigningOwnBound A q → q + signingSlack < 2 ^ 127 →

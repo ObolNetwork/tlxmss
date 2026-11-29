@@ -7,8 +7,7 @@ import ThresholdLeanXmssSecurity.Proof.Check
 
 `jointTreeRun_toReal_le` bounds the probability that the honest run of the ceremonies of a tree,
 batch by batch, differs from the dealer of the tree. `setup_chunks_step` joins the two ceremonies of a bottom tree. The second PRSS setup keeps the
-cache invariant `CacheOK`, and the counters continue. The dealer claims `DealerTreeCorrectnessStatement` and
-`DealerTreeSuccessStatement` follow from `dealerTreeCorrectness` and `dealerTreeSuccess` in `Dealer`.
+cache invariant `CacheOK`, and the counters continue.
 -/
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss

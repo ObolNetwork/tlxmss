@@ -1359,17 +1359,6 @@ theorem isQueryBoundP_sequenceFin_le {n : ℕ} :
     rw [Nat.succ_mul]
     omega
 
-/-- A map over a list with at most `n` calls of `p` for each element. -/
-theorem isQueryBoundP_mapM_le {δ : Type} {n : ℕ} (f : δ → OracleComp spec β) :
-    ∀ (l : List δ), (∀ x, IsQueryBoundP (f x) p n) → IsQueryBoundP (l.mapM f) p (l.length * n)
-  | [], _ => by simp
-  | x :: l, h => by
-    rw [List.mapM_cons]
-    refine (isQueryBoundP_bind (h x) fun _ _ => isQueryBoundP_bind (m := 0) (isQueryBoundP_mapM_le f l h)
-      fun _ _ => isQueryBoundP_pure _ _ 0).mono ?_
-    rw [List.length_cons, Nat.succ_mul]
-    omega
-
 end Generic
 
 section Digest

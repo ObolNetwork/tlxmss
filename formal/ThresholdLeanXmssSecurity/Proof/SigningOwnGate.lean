@@ -140,7 +140,7 @@ theorem step_sizeDiscounted (t : Index × Fin 3 × State) (s : GraphState Index 
         rfl
 
 omit [SampleableType State] [DecidableEq Index] in
-/-- `terminal_probability_of_expected` with the number of the edges. -/
+/-- The terminal probability from the expectation, with the number of the edges. -/
 theorem sizeTerminal_probability_of_expected [DecidableEq Index] {α : Type}
     (run : ProbComp (α × (Index → List (State → Option State)))) (target : Index → State) (q : ℕ)
     (hmean : (∑' r, Pr{let z ← run}[z = r] * sizeDiscounted target r.2) ≤ 1) :
@@ -237,7 +237,7 @@ theorem expected_sizePotential {α : Type} (oa : OracleComp (Spec C) α)
     (fun t s _ => by simpa only [add_zero] using query_sizeDiscounted target t s) oa s trivial
   simpa only [hz, add_zero] using h
 
-/-- `terminal_probability` with the number of the edges. The count of the state is not read, so the
+/-- The terminal probability with the number of the edges. The count of the state is not read, so the
 bound holds for a program with any number of other calls. -/
 theorem terminal_probability_size {α : Type} (oa : OracleComp (Spec C) α)
     (target : ChainIndex → Digest) (s : State C)

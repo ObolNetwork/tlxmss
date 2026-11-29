@@ -52,7 +52,6 @@ the unreleased partner is paid on `jointRun`, where the input-side row already l
 * `unreleased_badEvent` and `win_cover_released` prove the split on the lazy run.
 * `laneInputRow_of_unchargedRow` folds the three uncharged rows into one input-side row on the
   partial target or the unopened top target.
-* `chargedLane_bound_oneRun` is the charged lane with the R1 bound of the one run.
 * `ReleasedLink` is the link at a released key, by the argument above.
 -/
 
@@ -198,51 +197,6 @@ def ReleasedLink : Prop :=
     SigningOneRunProof.R1HitRow z ∨ SigningGuessProof.AlternativeCommitment x.2.1 x.1 z.2.1.1.1.1.1
 
 /-! ## The assembly -/
-
-set_option maxRecDepth 100000 in
-/-- The charged lane on the split one run. The charged output events on `jointRun` and the R1 hit
-on the split one run (`SigningOneRunProof.split_r1Hit_bound`) have the sum bound `q / 2 ^ 128`. -/
-theorem chargedLane_bound_oneRun (A : TsigAdversary C) (q : ℕ) (x : SigningSecurityProof.Keys3 C)
-    (hx : x ∈ support (TprfSecurityProof.keyGen3 (C := C)))
-    (hkeys : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
-    (hq : ∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q)
-    (hsmall : q < 2 ^ 127) :
-    Pr{let z ← jointRun prims A x}[Charged prims x z] +
-        Pr{let z ← SigningOneRunProof.splitRunAt prims A x}[SigningOneRunProof.R1HitRow z] ≤ (q : ℝ≥0∞) / 2 ^ 128 := by
-  obtain ⟨T, hhit⟩ := SigningGuessProof.hit_bound_structural_cost prims A q x hx hkeys hq hsmall
-  replace hhit : Pr{let z ← SigningDescentProof.exposedRun prims A x}[SigningCostProof.WinHit prims x z] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * SigningGuessProof.sourceExpectedCost prims A x
-        (SigningGuessProof.structuralHitCost x T) := hhit
-  have hcost := SigningGuessProof.source_output_costs_le prims A x T q hq
-  have hdigest : SigningGuessProof.sourceExpectedCost prims A x SigningGuessLaneProof.digestCost =
-      SigningGuessProof.sourceExpectedCost prims A x
-          (SigningGuessProof.rawDomainCost (SigningGuessProof.anyTopDigestInput x.1)) +
-        SigningGuessProof.sourceExpectedCost prims A x (SigningPartnerLinkProof.bottomDigestCost x) := by
-    rw [← SigningGuessProof.sourceExpectedCost_add]
-    congr 1
-    funext t
-    exact (SigningPartnerLinkProof.topDigest_add_bottomDigestCost x t).symm
-  let run := SigningDescentProof.exposedRun prims A x
-  have h1 : Pr{let z ← jointRun prims A x}[Charged prims x z] = Pr{let z ← run}[SigningGuessProof.ChargedOutput prims x z] := by
-    change _ = Pr{let z ← SigningDescentProof.exposedRun prims A x}[SigningGuessProof.ChargedOutput prims x z]
-    rw [← SigningGuessLinkProof.verifyRun_forget, ← jointRun_verify, Functor.map_map, prEvent_map]
-    rfl
-  have h2 := prEvent_or_le run (SigningCostProof.WinHit prims x)
-    (fun r => SigningGuessProof.AlternativeCommitment x.2.1 x.1 r.2.1 ∨
-      ∃ key, SigningGuessProof.ResolvedTopPartner x key r.2.1)
-  have h3 := prEvent_or_le run (fun r => SigningGuessProof.AlternativeCommitment x.2.1 x.1 r.2.1)
-    (fun r => ∃ key, SigningGuessProof.ResolvedTopPartner x key r.2.1)
-  have hsum := add_le_add (h2.trans (add_le_add hhit (h3.trans (add_le_add
-    (SigningGuessProof.alternativeCommitment_bound_source prims A x)
-    (SigningPartnerLinkProof.resolvedTopPartner_bound_topDigest prims A x)))))
-    (SigningOneRunProof.split_r1Hit_bound prims A x)
-  rw [← mul_add, ← mul_add, ← mul_add] at hsum
-  rw [h1]
-  refine hsum.trans ?_
-  rw [div_eq_mul_inv, mul_comm (q : ℝ≥0∞)]
-  refine mul_le_mul_right (le_trans (le_of_eq ?_) hcost) _
-  rw [hdigest]
-  ac_rfl
 
 end SigningLinkPaidProof
 

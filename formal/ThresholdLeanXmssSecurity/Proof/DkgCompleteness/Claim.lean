@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Statement.Dkg
+import ThresholdLeanXmss.Statement
 import ThresholdLeanXmssSecurity.Proof.Tree
 import ThresholdLeanXmssSecurity.Proof.DkgCompleteness.SeedGen
 import ThresholdLeanXmssSecurity.Proof.DkgCompleteness.BottomRuns

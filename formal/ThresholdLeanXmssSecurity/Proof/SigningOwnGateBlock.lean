@@ -5,11 +5,10 @@ import ThresholdLeanXmssSecurity.Proof.SigningOwnGate
 
 - `GoodSize` is `GateProbability.Good` with `SizeTerminal` in place of `Terminal`. The bound on the
   number of the edges replaces the bound on the count of the calls.
-- `inner_bound_size` to `after_private_bound_size` follow `inner_bound` to `after_private_bound` of
-  `SigningHitProof.lean`. Each one reads the edges of the public rows and no call counter.
+- `inner_bound_size` to `after_private_bound_size` bound the inner blocks. Each one reads the edges of the public rows and no call counter.
 - `reset_size_le` bounds the edges of the reset public run after the selected block by the own
   budget and `topChainSlack`. The private record of the selected block is not in that run.
-- `logged_block_bound_own` is `GateProbability.logged_block_bound` with the own budget.
+- `logged_block_bound_own` is the bound of a logged block with the own budget.
 - `keyGateBoundOwn_of_block` gives the gate bound of each top key from the block bound.
 -/
 
@@ -356,7 +355,7 @@ theorem raw_block_bound_size (A : TsigAdversary C) (x : SigningSecurityProof.Key
     simpa only [PublicVerification.block, simulateQ_bind, PublicVerification.localize_liftFree] using
       private_afterOutputs_bound_size prims A x b hno after hb left cache n q hown hsmall hempty hallowed
 
-/-- `GateProbability.logged_block_bound` with the own budget. The all-party cap is replaced by the own
+/-- The bound of a logged block with the own budget. The all-party cap is replaced by the own
 budget and the fixed `topChainSlack`. -/
 theorem logged_block_bound_own (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C)
     (b : XmssSecurity.TopIndex) (hno : ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2)
@@ -375,7 +374,7 @@ theorem logged_block_bound_own (A : TsigAdversary C) (x : SigningSecurityProof.K
   apply he.le.trans
   exact raw_block_bound_size prims A x b hno after hb left s.1.1 s.1.2 q hown hsmall hempty hallowed
 
-/-- `KeyGateBound` with the own budget. -/
+/-- The gate bound of each top key with the own budget. -/
 def KeyGateBoundOwn (prims : Primitives) (C : Committee) : Prop :=
   ∀ (A : TsigAdversary C) (q : ℕ) (x : SigningSecurityProof.Keys3 C),
     x ∈ support (TprfSecurityProof.keyGen3 (C := C)) →
@@ -387,8 +386,7 @@ def KeyGateBoundOwn (prims : Primitives) (C : Committee) : Prop :=
           (2 ^ 128 : ℝ≥0∞)⁻¹
 
 set_option maxRecDepth 100000 in
-/-- The gate bound with the own budget from `logged_block_bound_own`. The proof is the proof of
-`keyGateBound`. -/
+/-- The gate bound with the own budget from `logged_block_bound_own`. -/
 theorem keyGateBoundOwn_of_block : KeyGateBoundOwn prims C := by
   intro A q x _ hno hown hsmall
   obtain ⟨T, terms, hterms⟩ := terms_cons C

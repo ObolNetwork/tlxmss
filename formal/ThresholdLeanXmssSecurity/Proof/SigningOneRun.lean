@@ -12,11 +12,10 @@ one run, the joint eager run with the cached trigger of `SigningR1Fixed`.
 * `oneRun` is `jointGame` of `SigningJointEager` with `eagerWorld` and the trigger `cachedExtra`.
   `evalDist_oneRun` gives the law of `jointRun` for the result, the candidates, the count and the
   log. The proof is `hashLaw_eagerWorld`, which holds for each extra call.
-* `monitoredRun` adds the R1 monitor of `SigningFlatEager`. `potStep_monitoredGame` walks the joint
-  game. `r1Hit_bound` bounds the hit by `2^-128` for each bottom digest call in expectation.
+* `monitoredRun` adds the R1 monitor of `SigningFlatEager`.
 * `splitRunAt` adds one write-only flag of a cached trial for each key (`keyedSplitOracle`).
   `CachedSelectionAt` reads the flag at the key of the forgery, so the row is per key.
-  `split_r1Hit_bound` is the R1 bound on it, and `splitRunAt_oneRun` forgets it to `oneRun`.
+  `splitRunAt_oneRun` forgets it to `oneRun`.
 -/
 
 set_option pp.deepTerms false
@@ -109,34 +108,6 @@ theorem monitoredGame_forgets (keyOf : XmssSecurity.HashInput → Option XmssSec
     exact forgets_pure _
   · exact forgets_pure _
 
-set_option maxRecDepth 100000 in
-/-- The monitored one run pays `2^-128` for each keyed call. -/
-theorem potStep_monitoredGame (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (extra : FlatJointState C → (WorldSpec C).Domain → FlatJointState C →
-      OracleComp (Query C →ₒ HashOutput) Unit)
-    (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    PotStep keyOf (monitoredGame prims keyOf extra A x) := by
-  unfold monitoredGame jointGameWith
-  dsimp only
-  have hW := potStep_monitoredWorld prims (σ := OpeningState C) keyOf extra
-  have hsetup : SigningHitProof.ProgramFree (referenceTree (fun oa => SigningSecurityProof.liftFree (tweakable oa))
-      (fun p => SigningSecurityProof.liftFree (prfValue x.2.1 p)) x.1 emptyTop .top) := by
-    rw [show referenceTree (fun oa => SigningSecurityProof.liftFree (tweakable oa))
-        (fun p => SigningSecurityProof.liftFree (prfValue x.2.1 p)) x.1 emptyTop .top =
-        SigningSecurityProof.liftFree (referenceTree tweakable (prfValue x.2.1) x.1 emptyTop .top) from
-      referenceTree_φ _ _ _ _]
-    exact SigningHitProof.programFree_liftFree _
-  refine potStep_bind keyOf (potStep_simulateQ_world keyOf _ hW _ hsetup) fun r => ?_
-  rcases r with _ | (top | tree)
-  · exact potStep_pure keyOf _
-  · refine potStep_bind keyOf (potStep_simulateQ keyOf _
-      (fun t => potStep_flatWith keyOf _ (programFree_openingOracles x top) _ hW t) _) fun a => ?_
-    refine potStep_bind keyOf (potStep_getCarried keyOf) fun s => ?_
-    refine potStep_bind keyOf (potStep_simulateQ_world keyOf _ hW _
-      (programFree_tsigFinishLogged x top s.2.1 _)) fun w => ?_
-    exact potStep_pure keyOf _
-  · exact potStep_pure keyOf _
-
 /-- The initial state of the monitored one run. -/
 def monitoredInit : (SigningHitLaneProof.LoggedState C × Monitor) × OpeningState C :=
   ((SigningHitLaneProof.loggedInit, Monitor.empty), ((SigningCoreProof.tsigInit, false), ∅, []))
@@ -151,62 +122,6 @@ theorem monitoredRun_forget (keyOf : XmssSecurity.HashInput → Option XmssSecur
     (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
     (fun z => (z.1, (z.2.1.1, z.2.2))) <$> monitoredRun prims keyOf A x = oneRun prims A x :=
   monitoredGame_forgets prims keyOf _ A x _ _ _
-
-/-- The hit costs `2^-128` for each keyed call of the log in expectation. -/
-theorem probEvent_hit_le_logKeyed (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    Pr{let z ← monitoredRun prims keyOf A x}[z.2.1.2.hit = true] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * ∑' z, Pr{let y ← monitoredRun prims keyOf A x}[y = z] *
-        (logKeyed keyOf z.2.1.1.2 : ℝ≥0∞) := by
-  classical
-  have hinit : CacheSeen (monitoredInit (C := C)).1.1.1.1 (monitoredInit (C := C)).1.2 :=
-    fun input h => (h rfl).elim
-  have h := (potStep_monitoredGame prims keyOf (jointCachedExtra x.2.1 x.1) A x monitoredInit hinit).2
-  have hrisk : (monitoredInit (C := C)).1.2.risk = 0 := by
-    simp [monitoredInit, Monitor.risk, Monitor.empty,
-      XmssSecurity.CappedEncodingMonitor.State.pendingRisk_empty]
-  have hlog : logKeyed keyOf (monitoredInit (C := C)).1.1.2 = 0 := rfl
-  rw [hrisk, zero_add, hlog] at h
-  simp only [Nat.sub_zero] at h
-  refine le_trans ?_ h
-  rw [OracleComp.prEvent_eq_tsum_ite]
-  refine tsum_le_tsum fun z => ?_
-  split_ifs with hz
-  · have hone : z.2.1.2.risk = 1 := by simp [Monitor.risk, hz]
-    rw [hone, mul_one]
-    exact le_rfl
-  · exact bot_le
-
-/-- The keyed calls of the log of the monitored one run have the law of those of `loggedRun`. -/
-theorem expected_logKeyed_eq (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    ∑' z, Pr{let y ← monitoredRun prims keyOf A x}[y = z] * (logKeyed keyOf z.2.1.1.2 : ℝ≥0∞) =
-      ∑' z, Pr{let y ← SigningCostProof.loggedRun prims A x}[y = z] * (logKeyed keyOf z.2.2 : ℝ≥0∞) := by
-  have h1 := OracleComp.tsum_prEvent_map_mul (monitoredRun prims keyOf A x) (fun z => (z.1, (z.2.1.1, z.2.2)))
-    (fun y => (logKeyed keyOf y.2.1.2 : ℝ≥0∞))
-  rw [monitoredRun_forget] at h1
-  have h2 := OracleComp.tsum_prEvent_map_mul (oneRun prims A x) (fun z => (z.1, z.2.1.1.2, z.2.1.2))
-    (fun y => (logKeyed keyOf y.2.2 : ℝ≥0∞))
-  have h3 := OracleComp.tsum_prEvent_map_mul (SigningUnchargedLoggedProof.jointRun prims A x)
-    (fun z => (z.1, z.2.1.2, z.2.2)) (fun y => (logKeyed keyOf y.2.2 : ℝ≥0∞))
-  have h4 := OracleComp.tsum_prEvent_map_mul (SigningUnchargedLoggedProof.jointRun prims A x)
-    (fun z => (z.1.1, z.2)) (fun y => (logKeyed keyOf y.2.2 : ℝ≥0∞))
-  rw [SigningUnchargedLoggedProof.jointRun_logged] at h4
-  have hlaw := evalDist_oneRun prims A x
-  rw [← h1, h4]
-  refine (h2.symm.trans ?_).trans h3
-  exact tsum_congr fun y => by rw [hlaw.prEvent_eq (· = y)]
-
-/-- The bound of R1 on the one run. The hit costs `2^-128` for each bottom digest call. -/
-theorem r1Hit_bound (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    Pr{let z ← monitoredRun prims (XmssSecurity.encodingInputLeafIndex? x.1) A x}[z.2.1.2.hit = true] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * SigningGuessProof.sourceExpectedCost prims A x
-        (SigningPartnerLinkProof.bottomDigestCost x) := by
-  refine (probEvent_hit_le_logKeyed prims _ A x).trans ?_
-  rw [expected_logKeyed_eq]
-  gcongr
-  exact (expected_logKeyed_le prims _ A x).trans
-    (SigningGuessProof.sourceExpectedCost_mono prims A x _ _ (SigningPartnerBoundProof.keyedCost_le_bottomDigestCost x))
 
 end Monitor
 
@@ -317,15 +232,6 @@ def CachedSelectionAt (z : SplitOutcome C) : Prop :=
 def R1HitRow (z : SplitOutcome C) : Prop :=
   z.2.1.1.2.hit = true
 
-/-- The bound of R1 on the split one run. -/
-theorem split_r1Hit_bound (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    Pr{let z ← splitRunAt prims A x}[R1HitRow z] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * SigningGuessProof.sourceExpectedCost prims A x
-        (SigningPartnerLinkProof.bottomDigestCost x) := by
-  refine le_trans (le_of_eq ?_) (r1Hit_bound prims A x)
-  rw [← splitRunAt_forget, prEvent_map]
-  rfl
-
 end Split
 
 end SigningOneRunProof
@@ -339,14 +245,6 @@ end ThresholdLeanXmssSecurity
 /-- info: 'ThresholdLeanXmssSecurity.SigningOneRunProof.probEvent_oneRun' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.SigningOneRunProof.probEvent_oneRun
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningOneRunProof.r1Hit_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningOneRunProof.r1Hit_bound
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningOneRunProof.split_r1Hit_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningOneRunProof.split_r1Hit_bound
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningOneRunProof.splitRunAt_oneRun' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

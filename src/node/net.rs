@@ -21,20 +21,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::info;
 
+const ABORT: u64 = 1 << 63;
+const _: () = assert!(cfg!(target_endian = "little"));
+
 /// The sender that the read thread uses, and the receiver until a channel takes it.
 type Route = (UnboundedSender<Vec<u64>>, Option<UnboundedReceiver<Vec<u64>>>);
 type Frame = (u64, Vec<u64>);
 type Routes = Arc<Mutex<Option<HashMap<u64, Route>>>>;
 
-const ABORT: u64 = 1 << 63;
-
 pub struct Network {
     pub id: usize,
     pub n: usize,
-    writers: Vec<Option<UnboundedSender<Frame>>>,
-    routes: Vec<Routes>,
     session: u64,
     next: AtomicU64,
+    writers: Vec<Option<UnboundedSender<Frame>>>,
+    routes: Vec<Routes>,
     pub sent: Arc<AtomicU64>,
 }
 
@@ -82,11 +83,11 @@ pub fn connect(id: usize, listener: TcpListener, addresses: Vec<String>) -> Arc<
     Arc::new(Network {
         id,
         n,
-        writers,
-        routes,
         session: 0,
         // Tag 0 carries the session announcements, so the channels of session 0 start at 1.
         next: AtomicU64::new(1),
+        writers,
+        routes,
         sent: Arc::default(),
     })
 }
@@ -152,10 +153,10 @@ impl Network {
         Arc::new(Network {
             id: self.id,
             n: self.n,
-            writers: self.writers.clone(),
-            routes: self.routes.clone(),
             session: session as u64,
             next: AtomicU64::new(0),
+            writers: self.writers.clone(),
+            routes: self.routes.clone(),
             sent: self.sent.clone(),
         })
     }
@@ -176,18 +177,18 @@ impl Network {
 
 pub struct Channel {
     network: Arc<Network>,
-    pub tag: u64,
     receivers: Vec<Option<UnboundedReceiver<Vec<u64>>>>,
+    pub tag: u64,
     pub rounds: u64,
 }
 
 impl Channel {
     fn new(network: &Arc<Network>, tag: u64, members: &[usize]) -> Channel {
         Channel {
+            network: network.clone(),
             receivers: (0..network.n)
                 .map(|j| (j != network.id && members.contains(&j)).then(|| network.receiver(j, tag)))
                 .collect(),
-            network: network.clone(),
             tag,
             rounds: 0,
         }
@@ -271,5 +272,3 @@ pub async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     stream.read_exact(&mut bytes).await.unwrap();
     bytes
 }
-
-const _: () = assert!(cfg!(target_endian = "little"));

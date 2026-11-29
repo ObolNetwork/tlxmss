@@ -1,5 +1,4 @@
-import ThresholdLeanXmss.Statement.Dkg
-import ThresholdLeanXmss.Statement.DkgReduction
+import ThresholdLeanXmss.Statement
 import ThresholdLeanXmssSecurity.Proof.Execution
 import PolyFun.PFunctor.Free.Cost.Value
 

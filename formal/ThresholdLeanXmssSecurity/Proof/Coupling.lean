@@ -17,8 +17,7 @@ This module holds small lemmas on couplings and on counted calls.
   and the signing proof use them.
 * `probEvent_uniform_coord_eq` bounds the probability that one coordinate of uniform secret points
   equals a fixed point. `SeedGenAlias` uses it.
-* `WorldCounted`, `isQueryBoundP_adversary`, `isQueryBoundP_free` and `isQueryBoundP_sequenceFin`
-  count the calls of a world computation. `PrssRand/KeyHop` uses them.
+* `isQueryBoundP_sequenceFin` counts the calls of a world computation. `PrssRand/KeyHop` uses it.
 -/
 
 set_option pp.deepTerms false
@@ -169,40 +168,6 @@ end Hit
 section World
 
 variable (prims : Primitives) {C : Committee}
-
-/-- The calls of a world computation that the budget counts, namely the counted calls of the counted
-copy and its programming queries. -/
-def WorldCounted : (WorldSpec C).Domain → Prop
-  | .inl (.inl u) => Counted u
-  | .inl (.inr _) => True
-  | .inr _ => False
-
-/-- The adversary role keeps the counted calls of a computation. -/
-theorem isQueryBoundP_adversary {β : Type} (oa : OracleComp (LocalSpec C) β) (n : ℕ)
-    (h : IsQueryBoundP oa Counted n) : IsQueryBoundP (worldRoles.adversary oa) WorldCounted n := by
-  induction oa using OracleComp.inductionOn generalizing n with
-  | pure a => trivial
-  | query_bind t k ih =>
-    rw [isQueryBoundP_query_bind_iff] at h
-    have e : worldRoles.adversary (liftM (OracleSpec.query t) >>= k) =
-        worldRoles.adversary (OracleComp.lift (OracleSpec.query t)) >>= fun u => worldRoles.adversary (k u) := by
-      simp only [worldRoles, counted, liftComp_bind]
-      exact simulateQ_bind _ _ _
-    rw [e, adversary_query]
-    exact ⟨h.1, fun u => ih u _ (h.2 u)⟩
-
-/-- The honest role makes no counted call. -/
-theorem isQueryBoundP_free {β : Type} (oa : OracleComp (LocalSpec C) β) (n : ℕ) :
-    IsQueryBoundP (free oa) WorldCounted n := by
-  induction oa using OracleComp.inductionOn generalizing n with
-  | pure a => trivial
-  | query_bind t k ih =>
-    have e : free (liftM (OracleSpec.query t) >>= k) =
-        (liftM ((WorldSpec C).query (.inr t)) : OracleComp (WorldSpec C) _) >>= fun u => free (k u) := by
-      rw [free_bind]
-      rfl
-    rw [e]
-    exact ⟨Or.inl not_false, fun u => ih u _⟩
 
 /-- A sequence of computations without counted calls makes no counted call. -/
 theorem isQueryBoundP_sequenceFin {κ β : Type} {spec : OracleSpec κ} {p : κ → Prop} [DecidablePred p] :

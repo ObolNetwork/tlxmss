@@ -360,7 +360,7 @@ def FinalFacts (z : RealFinal C) (c : CompFinal C) : Prop :=
         some (c.1.1.2.1, realSigning (realEnd z), c.1.1.2.2)), (realEnd z).1.2.2.2 ++ vlog) ∧
       SyncFinal prims x c.1.1.2.1 s pads noise (gOf s pads u) rest vlog (realEnd z) (c.1.2, c.2)
 
-/-- The real event of `CompilerCouplingO1`. -/
+/-- The real event of the O1 coupling. -/
 def RealEvent (z : SigningLaneUnionProof.TraceOutcome C) : Prop :=
   SigningLaneUnionProof.NoFlag (SigningLaneUnionProof.observed z) ∧
     SigningLaneUnionProof.NotChargedLogged prims x (SigningLaneUnionProof.observed z) ∧

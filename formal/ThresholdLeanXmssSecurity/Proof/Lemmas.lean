@@ -1,6 +1,6 @@
 module
 
-public import ThresholdLeanXmss.Ideal
+public import ThresholdLeanXmssSecurity.Base.Functionalities
 public import Mathlib.Algebra.CharP.Algebra
 public import Mathlib.Data.List.GetD
 public import Mathlib.Data.Nat.Bitwise
@@ -22,7 +22,7 @@ The intermediate results of the cited papers, each named after its source. The p
 * Its building-block steps are `F_rand` from PRSS (CDI05), the reshare (GS20, Lemma 4) and the coin (GS20,
   Lemma 3).
 * Its check steps are the digests (CGH+18, Protocol 3.3), the check (GS20, Lemmas 8 to 11), the word
-  weights of `src/check.rs`, and the slice steps (Gruen 2024). The challenges come from
+  weights of `src/dkg/check.rs`, and the slice steps (Gruen 2024). The challenges come from
   `E \ {0, 1}`, so a step with at most two bad challenges fails with probability at most
   `2 / (|E| - 2)`.
 * The outputs open as in MPClan, App. B. The seed generation adds the extraction and programming of CDG+18.
@@ -54,56 +54,11 @@ theorem quorum_sdiff_term_nonempty (J : C.Quorum) (T : C.Term) : (J.1 \ T.1).Non
   rw [J.2, T.2] at h
   omega
 
-/-- A quorum holds every term (PRAWNS, Section 5, first key fact). -/
-theorem prawns_quorum_holds_term (J : C.Quorum) (T : C.Term) : ∃ i ∈ J.1, i ∈ C.holders T := by
-  obtain ⟨i, hi⟩ := quorum_sdiff_term_nonempty J T
-  rw [Finset.mem_sdiff] at hi
-  exact ⟨i, hi.1, by simpa [Committee.holders] using hi.2⟩
-
-/-- Each term goes to exactly one signer of the quorum, so the parts combine (PRAWNS, Section 5). -/
-theorem prawns_L_partition (J : C.Quorum) (T : C.Term) : ∃! i, i ∈ J.1 ∧ T ∈ L J i := by
-  obtain ⟨i, hi⟩ := Finset.min_of_nonempty (quorum_sdiff_term_nonempty J T)
-  refine ⟨i, ⟨(Finset.mem_sdiff.mp (Finset.mem_of_min hi)).1, by simpa [L] using hi⟩, fun j hj => ?_⟩
-  have hj2 := hj.2
-  simp only [L, Finset.mem_filter, Finset.mem_univ, true_and] at hj2
-  exact WithTop.coe_injective (hj2.symm.trans hi)
-
 /-- A coalition lacks a term (PRAWNS, Section 5, second key fact, and CDI05, Section 3). -/
 theorem prawns_coalition_lacks_term (D : C.Coalition) : ∃ T : C.Term, ∀ j ∈ D.1, j ∉ C.holders T := by
   obtain ⟨T, hDT, hT⟩ := Finset.exists_superset_card_eq D.2
     (by simp [Committee.n]; omega)
   exact ⟨⟨T, hT⟩, fun j hj => by simpa [Committee.holders] using hDT hj⟩
-
-/-- Two terms have a common holder, so `pairs_i` exists (CDI05, Section 4, with `2t - 2 < n`). -/
-theorem cdi05_pair_has_holder (A B : C.Term) : ∃ i, i ∈ C.holders A ∧ i ∈ C.holders B := by
-  have hcard : (A.1 ∪ B.1).card < Fintype.card C.Party := by
-    have h := Finset.card_union_le A.1 B.1
-    have := C.one_le_t
-    rw [A.2, B.2] at h
-    simp only [Fintype.card_fin, Committee.n]
-    omega
-  obtain ⟨i, hi⟩ := Finset.exists_mem_notMem_of_card_lt_card (s := A.1 ∪ B.1) (t := Finset.univ)
-    (by simpa using hcard)
-  exact ⟨i, by simp_all [Committee.holders]⟩
-
-omit [Fintype E] [DecidableEq E] in
-/-- The owner of a term is honest, or another holder is honest. This is a local ingredient of
-MPClan, Appendix B, and not its full theorem. -/
-theorem mpclan_honest_holder (K : Constants C E) (D : C.Coalition) (T : C.Term) :
-    K.owner T ∉ D.1 ∨ ∃ h, h ∈ C.holders T ∧ h ∉ D.1 ∧ h ≠ K.owner T := by
-  by_cases hown : K.owner T ∈ D.1
-  · right
-    have hcard : D.1.card < (C.holders T).card := by
-      have hT : (C.holders T).card = C.t := by
-        simp only [Committee.holders, Finset.card_compl, Fintype.card_fin, T.2, Committee.n]
-        have := C.one_le_t
-        omega
-      have := D.2
-      have := C.one_le_t
-      omega
-    obtain ⟨h, hh, hD⟩ := Finset.exists_mem_notMem_of_card_lt_card hcard
-    exact ⟨h, hh, hD, fun heq => hD (heq ▸ hown)⟩
-  · exact Or.inl hown
 
 theorem mem_terms (T : C.Term) : T ∈ C.terms := Finset.mem_toList.2 (Finset.mem_univ T)
 
@@ -185,15 +140,6 @@ theorem sum_sum_pairs {R : Type} [AddCommMonoid R] (K : Constants C E)
   rw [Finset.sum_eq_single i (fun j _ hj => ite_eq_right fun hj' => hj (hunique j hj')) (by simp)]
   exact ite_eq_left hi
 
-omit [Fintype E] [DecidableEq E] in
-/-- The shares of `MulRep` sum to the product. This is a local ingredient of CDI05, Section 4, and
-not its full theorem. -/
-theorem cdi05_mulRep_correct {R : Type} [CommRing R] (K : Constants C E) (x y : C.Term → R) :
-    ∑ i, mulRep K (localContext i) (fun T _ => x T) (fun T _ => y T) 0 = (∑ T, x T) * ∑ T, y T := by
-  simp only [mulRep, localContext]
-  rw [sum_sum_pairs K (fun AB => x AB.1 * y AB.2), Finset.sum_mul_sum,
-    ← Finset.sum_product', Finset.univ_product_univ]
-
 omit [Fintype E] [DecidableEq E] [Algebra Bit E] in
 open Polynomial in
 theorem Lagrange.eval_basis_eq_prod {ι : Type} [DecidableEq ι] (s : Finset ι) (v : ι → E) (i : ι)
@@ -218,26 +164,11 @@ theorem sum_lagrangeAll_mul_eval [CharP E 2] (K : Constants C E) (P : Polynomial
   refine Finset.prod_congr rfl fun j _ => ?_
   rw [zero_sub, CharTwo.neg_eq, CharTwo.sub_eq_add, add_comm]
 
-omit [Fintype E] [DecidableEq E] in
-open Polynomial in
-/-- The shares of `MulSh` sum to the inner product, since the product of two polynomials of degree
-`t - 1` has degree `n - 1` (GS20, Section 3.2). -/
-theorem gs20_mulSh_correct [CharP E 2] (K : Constants C E) (count : ℕ) (X Y : ℕ → Polynomial E)
-    (hX : ∀ g, (X g).natDegree ≤ C.t - 1) (hY : ∀ g, (Y g).natDegree ≤ C.t - 1) :
-    ∑ i, mulSh K (localContext i) (fun g => (X g).eval (K.point i)) (fun g => (Y g).eval (K.point i)) count =
-      ∑ g ∈ range count, (X g).eval 0 * (Y g).eval 0 := by
-  simp only [mulSh, localContext, Finset.mul_sum]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun g _ => ?_
-  have hdeg : (X g * Y g).natDegree ≤ C.n - 1 :=
-    (natDegree_mul_le).trans (by have := hX g; have := hY g; simp only [Committee.n]; omega)
-  simpa [eval_mul] using sum_lagrangeAll_mul_eval K (X g * Y g) hdeg
-
 /-! ## The check -/
 
 omit [Fintype E] [DecidableEq E] in
 /-- A nonzero word of bit differences keeps a nonzero weight, because the weights `x^q` are linearly
-independent over `F_2` (`src/check.rs`). -/
+independent over `F_2` (`src/dkg/check.rs`). -/
 theorem check_word_weight_ne_zero (K : Constants C E) (b : Fin (2 ^ wordBits) → Bit) (hb : b ≠ 0) :
     ∑ q, b q • K.weight q ≠ 0 := by
   intro h
@@ -277,60 +208,6 @@ theorem card_filter_le_two_of_quadratic {P : E → Prop} [DecidablePred P] (c₀
   (card_le_card fun ρ hρ => by simp only [mem_filter] at hρ ⊢; exact ⟨hρ.1, hP ρ hρ.2⟩).trans
     (card_filter_quadratic_eq_zero_le_two c₀ c₁ c₂ h)
 
-omit [Fintype E] [DecidableEq E] [Algebra Bit E] in
-theorem sum_zipWith_fold_eq [CharP E 2] (ρ : E) (lo hi lo' hi' : List E)
-    (hlen : lo.length = hi.length ∧ lo'.length = hi'.length ∧ lo.length = lo'.length) :
-    (List.zipWith (· * ·) (List.zipWith (fun a b => a + ρ * (a + b)) lo hi)
-        (List.zipWith (fun a b => a + ρ * (a + b)) lo' hi')).sum =
-      (List.zipWith (· * ·) lo lo').sum +
-        ((List.zipWith (· * ·) (List.zipWith (· + ·) lo hi) (List.zipWith (· + ·) lo' hi')).sum +
-          (List.zipWith (· * ·) lo lo').sum + (List.zipWith (· * ·) hi hi').sum) * ρ +
-        (List.zipWith (· * ·) (List.zipWith (· + ·) lo hi) (List.zipWith (· + ·) lo' hi')).sum * ρ ^ 2 := by
-  have two : (2 : E) = 0 := CharTwo.two_eq_zero
-  induction lo generalizing hi lo' hi' with
-  | nil =>
-    obtain ⟨h1, h2, h3⟩ := hlen
-    obtain rfl : hi = [] := List.eq_nil_of_length_eq_zero h1.symm
-    obtain rfl : lo' = [] := List.eq_nil_of_length_eq_zero h3.symm
-    obtain rfl : hi' = [] := List.eq_nil_of_length_eq_zero h2.symm
-    simp
-  | cons a lo ih =>
-    obtain ⟨h1, h2, h3⟩ := hlen
-    cases hi with
-    | nil => simp at h1
-    | cons b hi =>
-      cases lo' with
-      | nil => simp at h3
-      | cons a' lo' =>
-        cases hi' with
-        | nil => simp at h2
-        | cons b' hi' =>
-          simp only [List.length_cons, Nat.add_right_cancel_iff] at h1 h2 h3
-          simp only [List.zipWith_cons_cons, List.sum_cons]
-          linear_combination ih hi lo' hi' ⟨h1, h2, h3⟩ - ρ * b * b' * two
-
-omit [Algebra Bit E] in
-/-- A halving step keeps a wrong claim wrong for all but two challenges (GS20, Protocol 14 and Lemma
-9 with `k = 2`). -/
-theorem gs20_lemma9_halving_step [CharP E 2] (lo hi lo' hi' : List E) (claim e0 e2 : E)
-    (hwrong : claim ≠ (List.zipWith (· * ·) lo lo').sum + (List.zipWith (· * ·) hi hi').sum)
-    (hlen : lo.length = hi.length ∧ lo'.length = hi'.length ∧ lo.length = lo'.length) :
-    (univ.filter fun ρ : E =>
-      (List.zipWith (· * ·) lo lo').sum + e0 +
-          (claim + (List.zipWith (· * ·) (List.zipWith (· + ·) lo hi) (List.zipWith (· + ·) lo' hi')).sum + e2) * ρ +
-          ((List.zipWith (· * ·) (List.zipWith (· + ·) lo hi) (List.zipWith (· + ·) lo' hi')).sum + e2) * ρ ^ 2 =
-        (List.zipWith (· * ·) (List.zipWith (fun a b => a + ρ * (a + b)) lo hi)
-          (List.zipWith (fun a b => a + ρ * (a + b)) lo' hi')).sum).card ≤ 2 := by
-  have two : (2 : E) = 0 := CharTwo.two_eq_zero
-  apply card_filter_le_two_of_quadratic e0
-    (claim + e2 - (List.zipWith (· * ·) lo lo').sum - (List.zipWith (· * ·) hi hi').sum) e2
-  · by_contra! h
-    obtain ⟨h0, h1, h2⟩ := h
-    subst h0 h2
-    exact hwrong (by linear_combination h1)
-  · intro ρ h
-    linear_combination h + sum_zipWith_fold_eq ρ lo hi lo' hi' hlen
-
 omit [Algebra Bit E] in
 /-- A slice step keeps a wrong claim wrong for all but two challenges. It keeps the slice coin `c`
 out of `x`, so the claim is `D = t(0) + c t(1)` for the quadratic `t(X) = t₀ + t₁ X + t₂ X²` of the
@@ -351,41 +228,6 @@ theorem gruen_slice_step [CharP E 2] (c D t₀ t₁ t₂ e₀ eInf : E) (hc : c 
     linear_combination h1 - t₀ * two - c * t₀ * two - c * t₂ * two
   · intro r h
     linear_combination h
-
-omit [Algebra Bit E] in
-/-- The final step accepts a wrong claim `D ≠ a b` for at most two challenges (GS20, Protocol 15 and
-Lemma 10). -/
-theorem gs20_lemma10_final_step [CharP E 2] (a b a0 b0 D e0 e2 : E) (hwrong : D ≠ a * b) :
-    (univ.filter fun ρ : E =>
-      (a0 + ρ * (a0 + a)) * (b0 + ρ * (b0 + b)) =
-        (a0 * b0 + e0) + (D + (a0 * b0 + e0) + ((a0 + a) * (b0 + b) + e2)) * ρ +
-          ((a0 + a) * (b0 + b) + e2) * ρ ^ 2).card ≤ 2 := by
-  have two : (2 : E) = 0 := CharTwo.two_eq_zero
-  apply card_filter_le_two_of_quadratic e0 (D + a * b + e0 + e2) e2
-  · by_contra! h
-    obtain ⟨h0, h1, h2⟩ := h
-    apply hwrong
-    linear_combination h1 - h0 - h2 + (-(a*b)) * two
-  · intro ρ h
-    linear_combination (norm := ring_nf) -h
-
-omit [DecidableEq E] [Algebra Bit E] in
-theorem final_opening_bijective [CharP E 2] (a ρ : E) (hρ : ρ ≠ 1) :
-    Function.Bijective fun a0 : E => a0 + ρ * (a0 + a) := by
-  refine Finite.injective_iff_bijective.mp fun x y hxy => ?_
-  have hunit : (1 + ρ) ≠ 0 := by
-    intro h
-    exact hρ (by linear_combination h - CharTwo.add_self_eq_zero (1 : E))
-  have : (1 + ρ) * (x - y) = 0 := by linear_combination hxy
-  exact sub_eq_zero.mp ((mul_eq_zero.mp this).resolve_left hunit)
-
-omit [DecidableEq E] [Algebra Bit E] in
-/-- With a uniform mask and `ρ ≠ 1`, the opened `a^(0) + ρ (a^(0) + a)` is uniform, so it hides `a`
-(GS20, Lemma 11, Hybrid 2). -/
-theorem gs20_lemma11_final_hides [CharP E 2] (a a' ρ : E) (hρ : ρ ≠ 1) :
-    (fun a0 : E => a0 + ρ * (a0 + a)) <$> ($ᵗ E) =ᵈ (fun a0 : E => a0 + ρ * (a0 + a')) <$> ($ᵗ E) :=
-  (SampleableType.map_uniformSample_evalDistEq_of_bijective (final_opening_bijective a ρ hρ)).trans
-    (SampleableType.map_uniformSample_evalDistEq_of_bijective (final_opening_bijective a' ρ hρ)).symm
 
 section Weights
 
@@ -583,34 +425,6 @@ end Weights
 
 /-! ## Signing -/
 
-/-- A uniform guess of the `t - 1` corrupt operators is right with probability `1 / C(n, t - 1)`,
-independently of the game. This is the second fact of the proof of PRAWNS, Lemma 5.2, and not the
-full lemma. -/
-theorem prawns_lemma52_guess (game : ProbComp (Bool × C.Term)) [Nonempty C.Term] :
-    letI := SampleableType.ofFintype C.Term
-    Pr{let r ← (do let g ← game; let T ← $ᵗ C.Term; pure (g, T))}[r.1.1 = true ∧ r.2 = r.1.2] *
-        (C.n.choose (C.t - 1) : ℝ≥0∞) = Pr{let g ← game}[g.1 = true] := by
-  let := SampleableType.ofFintype C.Term
-  have hcard : (Fintype.card C.Term : ℝ≥0∞) = C.n.choose (C.t - 1) := by
-    simp [Committee.Term, Fintype.card_finset_len]
-  have hpos : (C.n.choose (C.t - 1) : ℝ≥0∞) ≠ 0 := by
-    rw [← hcard]; exact_mod_cast Fintype.card_ne_zero
-  have hguess : ∀ g : Bool × C.Term,
-      Pr{let r ← (fun T => (g, T)) <$> ($ᵗ C.Term)}[r.1.1 = true ∧ r.2 = r.1.2] *
-        (C.n.choose (C.t - 1) : ℝ≥0∞) = if g.1 = true then 1 else 0 := by
-    intro g
-    rw [prEvent_map]
-    by_cases hg : g.1 = true
-    · simp only [hg, true_and, ite_true]
-      rw [SampleableType.prEvent_uniformSample_eq_singleton, hcard]
-      exact ENNReal.inv_mul_cancel hpos (ENNReal.natCast_ne_top _)
-    · simp [hg]
-  simp only [bind_pure_comp]
-  rw [OracleComp.prEvent_bind_eq_tsum, ← ENNReal.tsum_mul_right, OracleComp.prEvent_eq_tsum_ite]
-  refine tsum_congr fun g => ?_
-  rw [mul_assoc, hguess]
-  split_ifs <;> simp
-
 /-! ## Lists -/
 
 /-- `sequenceFin` and the protocol's list traversal use the same draw order. -/
@@ -628,62 +442,22 @@ theorem treeSim_sequenceFin_mapM {m : Type → Type} [Monad m] [LawfulMonad m] {
 
 end ThresholdLeanXmssSecurity
 
-/-- info: 'ThresholdLeanXmssSecurity.prawns_quorum_holds_term' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.prawns_quorum_holds_term
-
-/-- info: 'ThresholdLeanXmssSecurity.prawns_L_partition' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.prawns_L_partition
-
 /-- info: 'ThresholdLeanXmssSecurity.prawns_coalition_lacks_term' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.prawns_coalition_lacks_term
-
-/-- info: 'ThresholdLeanXmssSecurity.cdi05_pair_has_holder' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.cdi05_pair_has_holder
-
-/-- info: 'ThresholdLeanXmssSecurity.mpclan_honest_holder' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.mpclan_honest_holder
 
 /-- info: 'ThresholdLeanXmssSecurity.cdi05_conv_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.cdi05_conv_correct
 
-/-- info: 'ThresholdLeanXmssSecurity.cdi05_mulRep_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.cdi05_mulRep_correct
-
-/-- info: 'ThresholdLeanXmssSecurity.gs20_mulSh_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.gs20_mulSh_correct
-
 /-- info: 'ThresholdLeanXmssSecurity.check_word_weight_ne_zero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.check_word_weight_ne_zero
-
-/-- info: 'ThresholdLeanXmssSecurity.gs20_lemma9_halving_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.gs20_lemma9_halving_step
 
 /-- info: 'ThresholdLeanXmssSecurity.gruen_slice_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.gruen_slice_step
 
-/-- info: 'ThresholdLeanXmssSecurity.gs20_lemma10_final_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.gs20_lemma10_final_step
-
-/-- info: 'ThresholdLeanXmssSecurity.gs20_lemma11_final_hides' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.gs20_lemma11_final_hides
-
 /-- info: 'ThresholdLeanXmssSecurity.gs20_lemma8_delinearization' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.gs20_lemma8_delinearization
-
-/-- info: 'ThresholdLeanXmssSecurity.prawns_lemma52_guess' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.prawns_lemma52_guess

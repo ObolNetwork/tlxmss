@@ -3,7 +3,7 @@ import ThresholdLeanXmssSecurity.Proof.SigningOpening
 /-!
 # The capped hit bound with a ledger
 
-This module holds the form of `SigningCappedExpectProof.probEvent_capped_expect_le` whose count is
+This module holds the capped expectation bound whose count is
 a ledger in a ghost state. The ledger reads the query, the state and the revealed secrets. So a
 call can be charged in one state and free in another.
 
@@ -15,9 +15,6 @@ call can be charged in one state and free in another.
   `f + (B - ledger g) / |T|`.
 * `probEvent_ledger_expect_le` bounds the flag or `E`, with the ledger within `B`, by `B / |T|`.
 
-The proofs copy those of `SigningCappedExpectProof.expectedFinal_flag_le`,
-`SigningCappedExpectProof.expectedFinal_capped_le_aux` and
-`SigningCappedExpectProof.probEvent_capped_expect_le`.
 -/
 
 set_option pp.deepTerms false
@@ -157,7 +154,7 @@ theorem expectedFinal_ledger_flag_le (charged : κ → σ × (K → Option T) �
     · rw [ledgerHybrid_inr_run, ledgerHybrid_inr_run]
       exact ih _ _ _ _ _
 
-/-- The ledger form of `SigningCappedExpectProof.expectedFinal_capped_le_aux`. The averaged
+/-- The ledger bound of the capped hybrid. The averaged
 expected potential is at most `f + (B - ledger g) / |T|`. -/
 theorem expectedFinal_ledger_le_aux (charged : κ → σ × (K → Option T) → G → Prop)
     (ledger : G → ℕ) (B : ℕ) (Inv : σ × G → Prop) (f : σ × G → ℝ≥0∞)

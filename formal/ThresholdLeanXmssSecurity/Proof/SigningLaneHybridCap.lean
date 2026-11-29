@@ -15,8 +15,6 @@ top signatures, and a successful tree request reveals their canonical suffixes.
 this backend. Silent planting is restricted to non-message inputs. The total
 lane-two potential is stopped when the stale bit rises.
 
-`laneTraceCap_of_compiler` reduces the original guarded union cap to a local
-non-stale potential step and a coupling to this one fixed source/backend pair.
 The coupling includes adaptive PRF programming, candidate coverage and count
 transport. It does not accept a separately chosen program or implementation.
 -/
@@ -829,23 +827,6 @@ def sourceHonestSignature (prims : Primitives) (x : Keys3 C) (top : TopTree)
   let topPart : LayerSignature := ⟨tree.topSignature.randomness, topValues, tree.topSignature.path⟩
   pure (some ⟨e, fun lay => if lay = bottomLayer then ⟨randomness, values, path⟩ else topPart⟩)
 
-/-- The fixed setup, adversary and verification program over the capped backend. -/
-def sourceGame (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C) :
-    SourceM C (Bool × TopTree × Forgery) := do
-  let top ← sourceTopTree x.1 x.2.1
-  let forgery ← simulateQ (sourceOracles prims x top) (A ⟨top.root, x.1⟩ top)
-  let st ← get
-  let verifyImpl : QueryImpl HashSpec (SourceM C) := fun input => do
-    let value ← sourceHash x.1 x.2.1 (.hash input)
-    modify fun (s : SourceState C) => { s with candidates := s.candidates ++ SigningGuessLinkProof.callCandidates x.1 st.signing st.exposed input }
-    pure value
-  let verified ← simulateQ verifyImpl (Verification.verifyWithHash ⟨top.root, x.1⟩ forgery.message forgery.signature)
-  let fresh ← if (signersAt st.signing forgery.signature.leafIndex forgery.message).card < C.t then
-    pure true else do
-      let honest ← sourceHonestSignature prims x top forgery.signature.leafIndex forgery.message
-      pure (decide (honest ≠ some forgery.signature))
-  pure (verified && fresh, top, forgery)
-
 /-- The capped kernel carries the same cached-randomizer trace and stale bit as
 `traceRun`, plus the symbolic backend. Its binding map is write-once. -/
 structure CompilerBackend (C : Committee) where
@@ -899,48 +880,6 @@ def compilerPotential (P : PublicParameter) (q : ℕ) (st : CompilerBackend C ×
 def compilerEvent (P : PublicParameter) (q : ℕ) (st : CompilerBackend C × ℕ) : Prop :=
   st.1.trace.2 = false ∧
     SigningLane2Proof.ghostEvent (SigningLane2FlatProof.laneKey P) compilerView st ∧ st.2 ≤ q
-
-/-- The full compiled source, including setup and verification. -/
-def sourceProgram (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C) :
-    OracleComp (DeferredSpec C + RevealSpec HiddenKey Digest)
-      ((Bool × TopTree × Forgery) × SourceState C) :=
-  (sourceGame prims A x).run sourceInit
-
-abbrev CompilerOutcome (C : Committee) :=
-  ((Bool × TopTree × Forgery) × SourceState C) ×
-    ((CompilerBackend C × ℕ) × (HiddenKey → Option Digest) × Bool)
-
-/-- One capped experiment for the fixed source and the fixed eager backend. -/
-def compilerRun (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C) (q : ℕ) :
-    ProbComp (CompilerOutcome C) := do
-  let s ← $ᵗ (HiddenKey → Digest)
-  (simulateQ (SigningCappedExpectProof.cappedHybrid (compilerImpl x.1 x.2.1)
-    (deferredInputSide x.1) deferredCounted (deferredKey x.1) (deferredPoint x.1) q s)
-    (sourceProgram prims A x)).run ((compilerInit, 0), fun _ => none, false)
-
-/-- The total stopped potential, rather than four individually stopped ghost
-terms, supplies the local capped-expectation step. -/
-def CompilerPotentialStep : Prop :=
-  ∀ (x : Keys3 C) (q : ℕ), q < 2 ^ 127 →
-    ∀ (t : DeferredQuery C) (st : CompilerBackend C × ℕ), CompilerReachable x.1 x.2.1 st →
-      st.1.trace.2 = false → ∑' r, Pr{let z ← (countImpl (compilerImpl x.1 x.2.1) deferredCounted t).run st}[z = r] *
-        compilerPotential x.1 q r.2 ≤ compilerPotential x.1 q st +
-          if cappedCall deferredCounted q t st ∧ ¬deferredInputSide x.1 t then
-            (2 ^ 128 : ℝ≥0∞)⁻¹ else 0
-
-/-- The real guarded union and the one compiled experiment. The cap flag pays for
-input hits and stale bases; the stopped ghost event pays for lane two. -/
-def CompilerCoupling (prims : Primitives) : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ) (x : Keys3 C),
-    x ∈ support (TprfSecurityProof.keyGen3 (C := C)) →
-    ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2 →
-    (∀ r ∈ support (runSigningWorld prims (gameAfter A x)), r.2 ≤ q) → q < 2 ^ 127 →
-    Pr{let z ←
-      SigningLaneUnionProof.traceRun prims A x}[SigningLaneUnionProof.NoFlag (SigningLaneUnionProof.observed z) ∧
-      SigningLaneUnionProof.NotChargedLogged prims x (SigningLaneUnionProof.observed z) ∧
-      (SigningLaneUnionProof.LoggedInputHit prims x (SigningLaneUnionProof.observed z) ∨
-        SigningLaneUnionProof.StaleBaseAt z ∨ SigningLaneUnionProof.GhostAt x z)] ≤
-        Pr{let r ← compilerRun prims A x q}[r.2.2.2 = true ∨ compilerEvent x.1 q r.2.1]
 
 private theorem randomOracle_cache_le (oa : OracleComp (Query C →ₒ HashOutput) Unit)
     (cache : HashCache C) (r : Unit × HashCache C)
@@ -1037,24 +976,6 @@ theorem compilerImpl_stale (P : PublicParameter) (seeds : C.Term → HashOutput)
       obtain ⟨a, _, rfl⟩ := hr
       exact hs
 
-/-- The total potential has the correct step inequality on every already-stale
-state, without imposing a false lower bound on a stopped compensator. -/
-theorem compilerPotential_step_stale (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (t : DeferredQuery C) (st : CompilerBackend C × ℕ) (hs : st.1.trace.2 = true) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st +
-        if cappedCall deferredCounted q t st ∧ ¬deferredInputSide P t then
-          (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 := by
-  have hz : ∀ r ∈ support ((countImpl (compilerImpl P seeds) deferredCounted t).run st),
-      compilerPotential P q r.2 = 0 := by
-    intro r hr
-    simp only [countImpl, StateT.run_mk, support_map] at hr
-    obtain ⟨a, ha, rfl⟩ := hr
-    simp only [compilerPotential, ite_eq_left (compilerImpl_stale P seeds t st.1 hs a ha)]
-  rw [SigningLane2Proof.tsum_congr_support _ _ (fun _ => 0) hz]
-  simp only [mul_zero, tsum_zero]
-  exact zero_le
-
 theorem compilerView_initial : compilerView (compilerInit (C := C)) = (∅, []) := by
   apply Prod.ext
   · refine QueryCache.ext fun input => ?_
@@ -1074,58 +995,6 @@ theorem compilerPotential_initial (P : PublicParameter) (q : ℕ) :
     ite_eq_left (Nat.zero_le q), SigningLane2Proof.lane2Sum]
   simp only [compilerView_initial, h1, h3, zero_tsub, zero_add]
   simp [XmssSecurity.Ghost.f4, XmssSecurity.Ghost.postPot_nil]
-
-/-- The stopped ghost event is dominated by the total potential. -/
-theorem compilerEvent_le_potential (P : PublicParameter) (q : ℕ) (st : CompilerBackend C × ℕ)
-    (he : compilerEvent P q st) : 1 ≤ compilerPotential P q st := by
-  obtain ⟨hs, he, hq⟩ := he
-  have hN : (((2 ^ XmssSecurity.digestBits : ℕ) : ℝ≥0∞)) = (2 ^ 128 : ℝ≥0∞) := by
-    norm_num [XmssSecurity.digestBits]
-  have hbad : (2 ^ 128 : ℝ≥0∞) * 2 ^ 128 ≤
-      XmssSecurity.Ghost.f1 (SigningLane2FlatProof.laneKey P) (compilerView st.1, st.2) +
-        XmssSecurity.Ghost.f4 (SigningLane2FlatProof.laneKey P) (compilerView st.1, st.2) := by
-    rcases he with he | he
-    · refine le_trans ?_ le_self_add
-      unfold XmssSecurity.Ghost.f1
-      rw [ite_eq_left he, mul_one, hN]
-      exact le_self_add
-    · refine le_trans ?_ le_add_self
-      unfold XmssSecurity.Ghost.f4 XmssSecurity.Ghost.postPot
-      rw [ite_eq_left he, mul_one, hN]
-  rw [compilerPotential, ite_eq_right (by simp [hs]), SigningLane2Proof.lane2Potential,
-    ite_eq_left hq, SigningLane2Proof.lane2Sum]
-  calc (1 : ℝ≥0∞) = (2 ^ 128 * 2 ^ 128) * (2 ^ 128 * 2 ^ 128)⁻¹ :=
-      (ENNReal.mul_inv_cancel (by norm_num) (by norm_num)).symm
-    _ ≤ _ := by
-      refine mul_le_mul' (hbad.trans ?_) le_rfl
-      rw [add_right_comm]
-      exact le_self_add
-
-/-- The fixed compiler's local potential step and real-to-compiler coupling imply
-the original `LaneTraceCap`, with its original keys, support and budget hypotheses. -/
-theorem laneTraceCap_of_compiler (prims : Primitives)
-    (hstep : CompilerPotentialStep (C := C)) (hcouple : CompilerCoupling (C := C) prims) :
-    SigningLaneUnionProof.LaneTraceCap (C := C) prims := by
-  intro A q x hx hkeys hq hsmall
-  exact SigningCappedExpectProof.probEvent_le_of_capped_expect
-    (impl := compilerImpl x.1 x.2.1) (inputSide := deferredInputSide x.1) (p := deferredCounted)
-    (run := SigningLaneUnionProof.traceRun prims A x)
-    (event := fun z => SigningLaneUnionProof.NoFlag (SigningLaneUnionProof.observed z) ∧
-      SigningLaneUnionProof.NotChargedLogged prims x (SigningLaneUnionProof.observed z) ∧
-      (SigningLaneUnionProof.LoggedInputHit prims x (SigningLaneUnionProof.observed z) ∨
-        SigningLaneUnionProof.StaleBaseAt z ∨ SigningLaneUnionProof.GhostAt x z))
-    (keyOf := deferredKey x.1) (point := deferredPoint x.1) (q := q)
-    (Inv := CompilerReachable x.1 x.2.1) (f := compilerPotential x.1 q)
-    (hinv := fun t st hs r hr => CompilerReachable.step t st r hs hr)
-    (hstep := fun t st hs => by
-      cases hb : st.1.trace.2 with
-      | false => exact hstep x q hsmall t st hs hb
-      | true => exact compilerPotential_step_stale x.1 x.2.1 q t st hb)
-    (E := compilerEvent x.1 q)
-    (hE := compilerEvent_le_potential x.1 q) (oa := sourceProgram prims A x)
-    (σ₀ := compilerInit) (hσ₀ := CompilerReachable.initial)
-    (hf₀ := compilerPotential_initial x.1 q)
-    (hcouple := hcouple A q x hx hkeys hq hsmall)
 
 /-- Silent presampling and recording cannot add a message-digest cache entry. -/
 theorem deferredImpl_keptView_uncounted (t : DeferredQuery C)
@@ -1197,56 +1066,6 @@ theorem compilerImpl_view_uncounted (P : PublicParameter) (seeds : C.Term → Ha
       obtain ⟨a, ha, rfl⟩ := hr
       exact ⟨Prod.ext (deferredImpl_keptView_uncounted _ ht st.data a ha) rfl, rfl⟩
 
-/-- The potential depends only on the public cache/trace view, the stopped bit,
-and the number of counted calls. -/
-theorem compilerPotential_congr (P : PublicParameter) (q : ℕ)
-    (s t : CompilerBackend C × ℕ) (hv : compilerView s.1 = compilerView t.1)
-    (hs : s.1.trace.2 = t.1.trace.2) (hc : s.2 = t.2) :
-    compilerPotential P q s = compilerPotential P q t := by
-  simp only [compilerPotential, SigningLane2Proof.lane2Potential,
-    SigningLane2Proof.lane2Sum, hv, hs, hc]
-
-/-- All uncounted local cases of `CompilerPotentialStep` hold without a
-reachability or non-stale hypothesis. -/
-theorem compilerPotential_step_uncounted (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (t : DeferredQuery C) (ht : ¬deferredCounted t)
-    (st : CompilerBackend C × ℕ) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st +
-        if cappedCall deferredCounted q t st ∧ ¬deferredInputSide P t then
-          (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 := by
-  have heq : ∀ r ∈ support ((countImpl (compilerImpl P seeds) deferredCounted t).run st),
-      compilerPotential P q r.2 = compilerPotential P q st := by
-    intro r hr
-    simp only [countImpl, StateT.run_mk, support_map] at hr
-    obtain ⟨a, ha, rfl⟩ := hr
-    obtain ⟨hv, hs⟩ := compilerImpl_view_uncounted P seeds t ht st.1 a ha
-    exact compilerPotential_congr P q _ st hv hs (by simp [ht])
-  rw [SigningLane2Proof.tsum_congr_support _ _ (fun _ => compilerPotential P q st) heq,
-    ENNReal.tsum_mul_right]
-  exact (mul_le_of_le_one_left' (OracleComp.tsum_prEvent_le_one _)).trans le_self_add
-
-/-- Advancing the count while keeping the view cannot increase the stopped
-potential. The moment term decreases with the remaining budget. -/
-theorem compilerPotential_tick (P : PublicParameter) (q : ℕ) (st : CompilerBackend C)
-    (k : ℕ) : compilerPotential P q (st, k + 1) ≤ compilerPotential P q (st, k) := by
-  by_cases hs : st.trace.2 = true
-  · simp only [compilerPotential, ite_eq_left hs, le_refl]
-  simp only [compilerPotential, ite_eq_right hs, SigningLane2Proof.lane2Potential]
-  by_cases hk : k + 1 ≤ q
-  · rw [ite_eq_left hk, ite_eq_left (by omega : k ≤ q)]
-    dsimp only [SigningLane2Proof.lane2Sum]
-    have h3 : XmssSecurity.Ghost.f3 (SigningLane2FlatProof.laneKey P) q
-        (compilerView st, k + 1) ≤
-        XmssSecurity.Ghost.f3 (SigningLane2FlatProof.laneKey P) q (compilerView st, k) :=
-      XmssSecurity.Partner.F3_budget (by omega)
-    refine mul_le_mul' ?_ le_rfl
-    refine add_le_add ?_ le_rfl
-    refine add_le_add le_rfl ?_
-    exact tsub_le_tsub_right h3 _
-  · rw [ite_eq_right hk]
-    exact zero_le
-
 /-- A pending hash answer changes only the symbolic table. -/
 theorem compilerImpl_view_pending (P : PublicParameter) (seeds : C.Term → HashOutput)
     (p : PendingInput) (st : CompilerBackend C)
@@ -1277,66 +1096,6 @@ theorem compilerImpl_view_virtual (P : PublicParameter) (seeds : C.Term → Hash
   simp only [deferredImpl, mem_support_pure_iff] at ha
   subst a
   exact ⟨rfl, rfl⟩
-
-/-- A counted call that keeps the view satisfies the potential step with no
-increase, even when it crosses the cap. -/
-theorem compilerPotential_step_of_sameView (P : PublicParameter)
-    (seeds : C.Term → HashOutput) (q : ℕ) (t : DeferredQuery C)
-    (ht : deferredCounted t) (st : CompilerBackend C × ℕ)
-    (hview : ∀ r ∈ support ((compilerImpl P seeds t).run st.1),
-      compilerView r.2 = compilerView st.1 ∧ r.2.trace.2 = st.1.trace.2) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st +
-        if cappedCall deferredCounted q t st ∧ ¬deferredInputSide P t then
-          (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 := by
-  refine (XmssSecurity.Ghost.tsum_le_of_support _ _ _ ?_).trans le_self_add
-  intro r hr
-  simp only [countImpl, StateT.run_mk, support_map] at hr
-  obtain ⟨a, ha, rfl⟩ := hr
-  obtain ⟨hv, hs⟩ := hview a ha
-  rw [compilerPotential_congr P q _ (st.1, st.2 + 1) hv hs (by simp [ht])]
-  exact compilerPotential_tick P q st.1 st.2
-
-/-- The pending-call case of the fixed local potential contract is unconditional. -/
-theorem compilerPotential_step_pending (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (p : PendingInput) (st : CompilerBackend C × ℕ) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted (.pending p)).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st +
-        if cappedCall (deferredCounted (C := C)) q (.pending p) st ∧
-            ¬deferredInputSide (C := C) P (.pending p) then
-          (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 :=
-  compilerPotential_step_of_sameView P seeds q (.pending p) trivial st
-    (compilerImpl_view_pending P seeds p st.1)
-
-/-- The virtual-PRF case of the fixed local potential contract is unconditional. -/
-theorem compilerPotential_step_virtual (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (T : C.Term) (p : Point) (st : CompilerBackend C × ℕ) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted (.virtual T p)).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st +
-        if cappedCall deferredCounted q (.virtual T p) st ∧ ¬deferredInputSide P (.virtual T p) then
-          (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 :=
-  compilerPotential_step_of_sameView P seeds q (.virtual T p) trivial st
-    (compilerImpl_view_virtual P seeds T p st.1)
-
-/-- After the concrete bookkeeping, pending and virtual cases, the local
-contract is exactly its actual hash/PRF-call cases. -/
-theorem compilerPotentialStep_iff_hash : CompilerPotentialStep (C := C) ↔
-    ∀ (x : Keys3 C) (q : ℕ), q < 2 ^ 127 →
-      ∀ (t : Query C) (st : CompilerBackend C × ℕ),
-        CompilerReachable x.1 x.2.1 st → st.1.trace.2 = false →
-        ∑' r, Pr{let z ← (countImpl (compilerImpl x.1 x.2.1) deferredCounted (.hash t)).run st}[z = r] *
-          compilerPotential x.1 q r.2 ≤ compilerPotential x.1 q st +
-            if cappedCall deferredCounted q (.hash t) st ∧ ¬deferredInputSide x.1 (.hash t) then
-              (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 := by
-  constructor
-  · intro h x q hq t st hst hs
-    exact h x q hq (.hash t) st hst hs
-  · intro h x q hq t st hst hs
-    cases t with
-    | hash t => exact h x q hq t st hst hs
-    | pending p => exact compilerPotential_step_pending x.1 x.2.1 q p st
-    | virtual T p => exact compilerPotential_step_virtual x.1 x.2.1 q T p st
-    | _ => exact compilerPotential_step_uncounted x.1 x.2.1 q _ (by simp [deferredCounted]) st
 
 /-- A non-`Th` query, including a PRF, mask or stream-key query, has no input
 in the message hash cache. -/
@@ -1389,41 +1148,6 @@ theorem compilerImpl_view_not_hash (P : PublicParameter) (seeds : C.Term → Has
   simp only [compilerView, SigningLaneUnionProof.traceStepAt,
     dite_eq_right (hn st.data.cache (compilerSigning st))]
   exact ⟨Prod.ext (deferredImpl_keptView_not_hash t ht st.data a ha) rfl, trivial⟩
-
-/-- All concrete non-`Th` cases of the local contract have zero potential increase. -/
-theorem compilerPotential_step_not_hash (P : PublicParameter)
-    (seeds : C.Term → HashOutput) (q : ℕ) (t : Query C)
-    (ht : ∀ input, t ≠ .hash input) (st : CompilerBackend C × ℕ) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted (.hash t)).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st +
-        if cappedCall deferredCounted q (.hash t) st ∧ ¬deferredInputSide P (.hash t) then
-          (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 :=
-  compilerPotential_step_of_sameView P seeds q (.hash t) trivial st
-    (compilerImpl_view_not_hash P seeds (.hash t) ⟨t, rfl, ht⟩ st.1)
-
-/-- The only remaining local cases are concrete calls to `Th`; the real PRF,
-mask, stream-key and ceremony calls have already been discharged. -/
-theorem compilerPotentialStep_iff_hashInput : CompilerPotentialStep (C := C) ↔
-    ∀ (x : Keys3 C) (q : ℕ), q < 2 ^ 127 →
-      ∀ (input : HashInput) (st : CompilerBackend C × ℕ),
-        CompilerReachable x.1 x.2.1 st → st.1.trace.2 = false →
-        ∑' r, Pr{let z ← ((countImpl (compilerImpl x.1 x.2.1) deferredCounted
-          (.hash (.hash input))).run st)}[z = r] *
-          compilerPotential x.1 q r.2 ≤ compilerPotential x.1 q st +
-            if cappedCall (deferredCounted (C := C)) q (.hash (.hash input)) st ∧
-                ¬deferredInputSide (C := C) x.1 (.hash (.hash input)) then
-              (2 ^ 128 : ℝ≥0∞)⁻¹ else 0 := by
-  constructor
-  · intro h x q hq input st hst hs
-    exact h x q hq (.hash (.hash input)) st hst hs
-  · intro h
-    apply compilerPotentialStep_iff_hash.mpr
-    intro x q hq t st hst hs
-    cases t with
-    | hash input => exact h x q hq input st hst hs
-    | _ =>
-        exact compilerPotential_step_not_hash x.1 x.2.1 q _
-          (by intro input he; cases he) st
 
 /-- Conservative planting and all other symbolic operations preserve every
 already materialized oracle answer. -/
@@ -1599,40 +1323,10 @@ end SigningLaneHybridCapProof
 /-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerImpl_stale' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms SigningLaneHybridCapProof.compilerImpl_stale
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_step_stale' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotential_step_stale
 /-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_initial' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms SigningLaneHybridCapProof.compilerPotential_initial
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerEvent_le_potential' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerEvent_le_potential
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.laneTraceCap_of_compiler' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.laneTraceCap_of_compiler
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_step_uncounted' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotential_step_uncounted
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_tick' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotential_tick
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_step_pending' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotential_step_pending
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_step_virtual' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotential_step_virtual
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotentialStep_iff_hash' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotentialStep_iff_hash
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotential_step_not_hash' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotential_step_not_hash
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.compilerPotentialStep_iff_hashInput' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms SigningLaneHybridCapProof.compilerPotentialStep_iff_hashInput
 /-- info: 'ThresholdLeanXmssSecurity.SigningLaneHybridCapProof.deferredImpl_cache_le' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms SigningLaneHybridCapProof.deferredImpl_cache_le

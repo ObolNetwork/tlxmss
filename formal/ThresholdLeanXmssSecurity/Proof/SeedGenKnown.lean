@@ -579,15 +579,6 @@ section Reduction
 
 variable {C : Committee} {E : Type} (prims : Primitives)
 
-/-- The dealer of the PRSS setup has the parameter `0`. The support of the known game gives the
-hypothesis `phase = .prss → parameter = 0` from this normal form. -/
-theorem setupDealerSamples_prss :
-    setupDealerSamples (C := C) .prss = (do
-      let seeds ← $ᵗ (C.Term → HashOutput)
-      let pairs ← $ᵗ (C.Pair → HashOutput)
-      pure ((0 : PublicParameter), seeds, pairs)) := by
-  simp only [setupDealerSamples, setupParameterSample, pure_bind]
-
 /-- The dealer of the PRSS setup has the parameter `0`. -/
 theorem setupDealerSamples_run_zero (phase : Phase) (prims : Primitives) (s : HashCache C)
     (p : (PublicParameter × (C.Term → HashOutput) × (C.Pair → HashOutput)) × HashCache C)

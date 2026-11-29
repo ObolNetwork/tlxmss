@@ -371,30 +371,6 @@ end Digests
 
 /-! ## The copy hashes of an opening of the first ceremony -/
 
-section Opening
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E]
-
-attribute [local instance] inhabitedField
-
-variable (K : Constants C E) (circuits : Circuits) (settings : Settings) (prims : Primitives)
-  (budget : StartBudget)
-
-/-- The exchange of `OpenRep` of batch `k` at operator `j` after the answers `hist` of `H`. It is
-`LiveRounds.OpenWait` with the copy hashes of the outbox as answers of `H` in `hist` at the copies of
-the sharing of the start `b`. -/
-def OpenWaitH (j : C.Party) (k : ℕ) (hist : List (Query C × HashOutput)) (out : Mail C E)
-    (resume : Mail C E → OracleComp (PartySpec C E RealSpec) (Option TreeOutput × Record C E)) : Prop :=
-  (∃ (b : BatchStart C) (digests : List HashOutput),
-      out = repOutbox K j b.v' (outputsOf b.circuits).length digests ∧
-      List.Forall₂ (fun T d => ((.copy (vector (outputsOf b.circuits).length (b.v' T)) : Query C), d) ∈ hist)
-        C.terms digests ∧
-      ∀ inbox, ∀ x ∈ support (resume inbox), (startsOf x.2)[k]? = some b) ∧
-    ∀ inbox, ∀ x ∈ support (resume inbox), ∀ v inbox', (openingsOf x.2)[k]? = some (v, inbox') →
-      inbox' = inbox ∧ ∀ c, inbox c ≠ some .abort
-
-end Opening
-
 end CachedOpening
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
@@ -640,14 +616,6 @@ theorem reachH_recBind_left {j : C.Party} {k n : ℕ} {hist : List (Query C × H
   rcases y with ⟨_ | a, w⟩
   · exact ⟨(none, w), rfl, rfl, hy.2⟩
   · exact absurd hy.1 (by simp)
-
-omit [Fintype E] [DecidableEq E] in
-/-- A map of the result keeps the stable wait. -/
-theorem reachH_recMap {j : C.Party} {k n : ℕ} {hist : List (Query C × HashOutput)} {x : RecM C E α}
-    (g : α → β) (hx : ReachH (Stop k) (WaitAtH K j k) n hist x.run.run) :
-    ReachH (Stop k) (WaitAtH K j k) n hist (g <$> x).run.run := by
-  rw [map_eq_bind_pure_comp]
-  exact reachH_recBind_left K _ hx
 
 omit [Fintype E] [DecidableEq E] in
 /-- A timed recorded prefix with `k'` starts and `k'` openings, and then a continuation that reaches

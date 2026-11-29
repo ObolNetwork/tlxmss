@@ -483,17 +483,6 @@ private theorem support_of_two_projections {α β γ : Type} {src : ProbComp α}
     {c : γ} (hc : g (f a) = c) : c ∈ support dst :=
   support_of_projection g (EvalDistEq.of_eq project) (support_of_projection f law ha rfl) hc
 
-set_option backward.isDefEq.respectTransparency true in
-/-- Forgetting a sign step's sampled base retains its signing support. -/
-theorem signWithBaseStep_sign_support (key : XmssSecurity.SecretKey)
-    (request : XmssSecurity.SignRequest) (initial completed : XmssSecurity.HashSpec.QueryCache)
-    (base : XmssSecurity.Randomness) (signature : Option XmssSecurity.Signature)
-    (h : ((base, signature), ((completed, [⟨request, signature, initial, completed⟩]), 0)) ∈ support
-      ((SigningLane2Proof.signWithBaseStep key request).run ((initial, []), 0))) :
-    (signature, completed) ∈ support ((simulateQ XmssSecurity.romImpl
-      (XmssSecurity.Concrete.scheme.sign key request.leafIndex request.message)).run initial) := by
-  exact support_of_projection _ (EvalDistEq.of_eq (project_sign_step key request initial)) h rfl
-
 /-- A property of every signing request holds for each leaf index and message. -/
 theorem of_sign_request {I : KeyIndex → Message → Prop}
     (run : ∀ r : XmssSecurity.SignRequest, I r.leafIndex r.message) : ∀ e message, I e message :=

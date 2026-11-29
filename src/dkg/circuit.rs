@@ -10,8 +10,8 @@ use std::ops::BitXor;
 
 use primitives::hash;
 
-use crate::mpc::{Additive, LANES, Lane, Party, Replicated, Terms, Tuples, Word, mul, xor_into};
-use crate::net::Channel;
+use crate::dkg::mpc::{Additive, LANES, Lane, Party, Replicated, Terms, Tuples, Word, mul, xor_into};
+use crate::node::net::Channel;
 
 /// The public lanes of a chain step, `P` and the chain address, and then the chain number.
 pub type HashPublic = ([u64; 4], [u64; 2]);
@@ -287,10 +287,10 @@ pub async fn hash(
 mod tests {
     use std::iter;
 
-    use crate::check;
-    use crate::circuit::*;
-    use crate::mpc::Reshare;
-    use crate::mpc::tests::local_parties;
+    use crate::dkg::check;
+    use crate::dkg::circuit::*;
+    use crate::dkg::mpc::reshare::Reshare;
+    use crate::dkg::mpc::tests::local_parties;
 
     #[test]
     fn shared_keccak_f_matches_keccak_f() {

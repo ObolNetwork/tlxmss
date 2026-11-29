@@ -1644,17 +1644,6 @@ theorem hashQuery_queryBound (q : Query C) :
   change IsQueryBoundP (liftM (OracleSpec.query (spec := RoSpec C) (.inl q))) _ 1
   exact (isQueryBoundP_query_iff _ _ _).2 (by omega)
 
-/-- Two hashes for each term suffice for the salted digest list. -/
-theorem digestQuery_queryBound (i : C.Party) (salts : Shares C Bit) (h : C.Term → List Bit) :
-    IsQueryBoundP (digestQuery i salts h) (fun _ => True) (2 * C.terms.length) := by
-  unfold digestQuery
-  rw [Nat.mul_comm]
-  apply queryBound_mapM
-  intro T _
-  split_ifs
-  · exact isQueryBoundP_bind (hashQuery_queryBound _) (fun u _ => hashQuery_queryBound _)
-  · exact isQueryBoundP_pure _ _ _
-
 /-- Count the local oracle calls in a party program; rounds and hybrid calls are free. -/
 def PartyCounted {ι : Type} {G : OracleSpec ι} : (PartySpec C E G).Domain → Prop
   | .inl (.inl (.inr _)) => True
@@ -1706,13 +1695,6 @@ lemma PartyBound.require (p : Prop) : PartyBound (require p : PartyM C E G Unit)
 lemma PartyBound.call (input : ι) : PartyBound (call input : PartyM C E G _) 0 :=
   PartyBound.liftQuery _ (by simp [PartyCounted])
 
-lemma PartyBound.exchange (outbox : Mail C E) : PartyBound (exchange outbox : PartyM C E G _) 0 := by
-  unfold ThresholdLeanXmss.exchange
-  apply (PartyBound.bind (m := 0) (PartyBound.liftQuery _ (by simp [PartyCounted])) (fun inbox => ?_)).mono (by omega)
-  split_ifs
-  · exact PartyBound.failure
-  · exact PartyBound.pure _
-
 lemma RunBound.pure (a : α) : RunBound (pure a : RunM C E G α) 0 :=
   fun _ => PartyBound.pure _
 
@@ -1738,37 +1720,6 @@ lemma RunBound.modifyGet (f : RunState C → α × RunState C) :
 
 lemma RunBound.modify (f : RunState C → RunState C) :
     RunBound (modify f : RunM C E G Unit) 0 := fun _ => PartyBound.pure _
-
-lemma RunBound.foldlM {γ : Type} (f : α → γ → RunM C E G α) (n : ℕ)
-    (hf : ∀ a g, RunBound (f a g) n) : ∀ (xs : List γ) (a : α),
-    RunBound (xs.foldlM f a) (xs.length * n)
-  | [], a => by simpa using RunBound.pure a
-  | g :: xs, a => by
-    rw [List.foldlM_cons]
-    simpa [Nat.succ_mul, Nat.add_comm] using (hf a g).bind (fun a' => RunBound.foldlM f n hf xs a')
-
-lemma oracleStep_queryBound {oa : OracleComp (RoSpec C) α} {n : ℕ}
-    (h : IsQueryBoundP oa (fun _ => True) n) : PartyBound (oracleStep oa : PartyM C E G α) n := by
-  unfold PartyBound oracleStep localStep
-  change IsQueryBoundP (liftComp (liftComp oa (LocalSpec C)) (PartySpec C E G) >>= pure ∘ some) (PartyCounted (G := G)) n
-  rw [← map_eq_bind_pure_comp, isQueryBoundP_map_iff]
-  induction oa using OracleComp.inductionOn generalizing n with
-  | pure a => simp
-  | query_bind t k ih =>
-    rw [isQueryBoundP_query_bind_iff] at h
-    simp only [liftComp_bind]
-    have e : liftComp (liftComp (liftM (OracleSpec.query (spec := RoSpec C) t) : OracleComp (RoSpec C) _) (LocalSpec C)) (PartySpec C E G) =
-        (liftM (OracleSpec.query (spec := PartySpec C E G) (.inl (.inl (.inr t)))) : OracleComp (PartySpec C E G) _) := by
-      rcases t with q | p <;> rfl
-    rw [e]
-    erw [isQueryBoundP_query_bind_iff]
-    simpa [PartyCounted] using And.intro (h.1) (fun u => ih u (h.2 u))
-
-lemma RunBound.openSh (K : Constants C E) (ctx : Context C) (v : ℕ → E) (count : ℕ) :
-    PartyBound (openSh K ctx v count : PartyM C E G _) 0 := by
-  unfold ThresholdLeanXmss.openSh
-  exact ((PartyBound.exchange _).bind (fun inbox =>
-    (PartyBound.require _).bind (fun _ => PartyBound.pure _))).mono (by omega)
 
 lemma RunBound.freshLabel : RunBound (freshLabel : RunM C E G ℕ) 0 :=
   RunBound.modifyGet _
@@ -1808,14 +1759,6 @@ lemma hybrid_randElements_queryBound (count : ℕ) :
   split
   · exact RunBound.pure _
   · exact RunBound.lift PartyBound.failure
-
-lemma compareDigests_queryBound {ι : Type} {G : OracleSpec ι} (salts : Shares C Bit) :
-    RunBound (compareDigests (localContext i) salts : RunM C E G Unit) (2 * C.terms.length) := by
-  unfold compareDigests
-  refine ((RunBound.get).bind (fun st =>
-    (RunBound.lift (oracleStep_queryBound (digestQuery_queryBound i salts st.history))).bind (fun ds =>
-      (RunBound.lift (PartyBound.exchange _)).bind (fun inbox =>
-        RunBound.lift (PartyBound.require _))))).mono (by omega)
 
 end CheckBounds
 
@@ -2034,32 +1977,11 @@ lemma check_terms_length : C.terms.length = C.n.choose (C.t - 1) := by
   convert Fintype.card_finset_len (α := C.Party) (C.t - 1) using 1
   simp
 
-/-- The deterministic leak of the check functionality. -/
-def multVerifyLeak (D : C.Coalition) (inputs : C.Party → Option (List (Tuple C))) :
-    (C.Party → Option (List (Tuple C))) × List (ℕ → Bit) × Bool :=
-  let count := (firstInput inputs).length
-  let tuples := (List.range count).map (tupleAt inputs)
-  let differences := tuples.map fun τ g =>
-    if g < τ.count then shareValue τ.z g - shareValue τ.x g * shareValue τ.y g else 0
-  let agree := ∀ k < count, ∀ T, ∀ i ∈ C.holders T, ∀ j ∈ C.holders T, i ∉ D.1 → j ∉ D.1 →
-    ∀ g < (tuples.getD k ⟨fun _ _ => 0, fun _ _ => 0, fun _ _ => 0, 0, .peer⟩).count,
-      ((inputs i).bind (·[k]?)).map (fun τ => (τ.x T g, τ.y T g, τ.z T g)) =
-        ((inputs j).bind (·[k]?)).map fun τ => (τ.x T g, τ.y T g, τ.z T g)
-  let accept := decide (agree ∧ ∀ τ ∈ tuples, ∀ g < τ.count, shareValue τ.z g = shareValue τ.x g * shareValue τ.y g)
-  let known := fun i => if i ∈ D.1 then none else (inputs i).map fun views =>
-    views.map fun τ => (⟨knownView D.1 τ.count τ.x, knownView D.1 τ.count τ.y, knownView D.1 τ.count τ.z,
-      τ.count, τ.mode⟩ : Tuple C)
-  (known, (if agree then differences else []), accept)
-
 lemma adversary_bind {α β : Type} (oa : OracleComp (LocalSpec C) α)
     (k : α → OracleComp (LocalSpec C) β) :
     worldRoles.adversary (oa >>= k) = worldRoles.adversary oa >>= fun a => worldRoles.adversary (k a) := by
   change counted (liftComp (oa >>= k) (SimulatorSpec C)) = _
   rw [liftComp_bind, counted_bind]
-  rfl
-
-lemma adversary_pure {α : Type} (a : α) :
-    worldRoles.adversary (pure a : OracleComp (LocalSpec C) α) = pure a := by
   rfl
 
 end ThresholdLeanXmssSecurity

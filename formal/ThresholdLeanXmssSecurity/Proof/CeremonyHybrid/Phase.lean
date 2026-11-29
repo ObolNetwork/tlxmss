@@ -13,8 +13,6 @@ the second phase.
   not abort.
 * `executePhase_bind` splits a run at the end of a timed phase. The split holds in distribution from
   every cache (`SameRun`), because the local work at the boundary changes its order.
-* `executePhase_partial` is the run after a partial abort. If an honest operator did not start, each
-  other honest operator stops at its first call, and the adversary gets no step.
 
 Each lemma holds for every hybrid model, every adversary and every coalition.
 -/
@@ -564,30 +562,6 @@ theorem executePhase_bind (a b : ℕ) (st : A.State) (p : C.Party → PartyM C E
       funext fun i => continueStep_attach _ _ (output_none_of_timed D hD0 ht0 i)
     rw [hattach, sequenceFin_pure, pure_bind]
     exact executeRounds_attach prims D A F b k n st s0 hD0 ht0
-
-/-- The run after a partial abort. An honest operator does not start. Each other honest operator
-does its local work and stops at a call, or aborts. Then the functionality does not run, every
-operator aborts, and the adversary gets no step. -/
-theorem executePhase_partial (fuel : ℕ) (st : A.State) (p : C.Party → PartyM C E (CallSpec I O) α)
-    (hdead : ∃ i ∉ D.1, p i = failure)
-    (hcall : ∀ i ∉ D.1, ∀ step ∈ support (advance (p i).run), step = .done none ∨
-      ∃ input resume, step = .call input resume ∧ advance (resume none) = pure (.done none)) :
-    SameRun prims (executePhase localRoles D A F fuel st p)
-      (startSteps localRoles D p >>= fun _ => pure (st, fun _ => none)) := by
-  unfold executePhase
-  refine SameRun.bind_support prims _ fun s0 hs0 => SameRun.of_eq ?_
-  have hmem := mem_support_sequenceFin_local _ _ hs0
-  obtain ⟨i₀, hi₀, hfail⟩ := hdead
-  refine stages_executeRounds_abort D A F fuel st s0 (fun i hi => ?_) (fun i hi => ?_) ⟨i₀, hi₀, ?_⟩
-  · have h := hmem i
-    simpa [hi] using h
-  · have h := hmem i
-    simp only [hi, ↓reduceIte, localRoles] at h
-    exact hcall i hi _ h
-  · have h := hmem i₀
-    simp only [hi₀, ↓reduceIte, localRoles, hfail] at h
-    rw [advance_run_failure, support_pure, Set.mem_singleton_iff] at h
-    exact h
 
 /-- A run depends only on the programs of the honest operators. -/
 theorem executePhase_congr (fuel : ℕ) (st : A.State) (p p' : C.Party → PartyM C E (CallSpec I O) α)

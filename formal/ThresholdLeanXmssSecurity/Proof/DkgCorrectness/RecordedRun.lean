@@ -10,7 +10,7 @@ dropped. `recCheckOpenWith`, `recBatchAt` and `recRunAt` take the place of the o
 an argument `early`. With `early` the pass of a check is recorded before the exchange of `OpenRep`,
 and with `early = false` they are `recCheckOpen`, `recBatch` and `recRun`. `startsOf`, `openingsOf`
 and `batchOutputsOf` read the record. The section `Fuel` bounds
-the rounds that an honest program uses (`Within`, `RunWithin`, `within_newTree`).
+the rounds that an honest program uses (`Within`, `RunWithin`).
 -/
 
 section
@@ -533,21 +533,6 @@ def batchOutputsOf (record : Record C E) : List (List (List Bit)) :=
     | .output o => some o
     | _ => none
 
-/-- The record of operator `i` at the end of a ghost run. -/
-def recordOf (steps : GhostSteps C E) (i : C.Party) : Record C E := (steps i).record []
-
-/-- Each honest operator recorded the start of the check of batch `k`. -/
-def AllStartedAt (D : C.Coalition) (k : ℕ) (steps : GhostSteps C E) : Prop :=
-  ∀ i, i ∉ D.1 → ((startsOf (recordOf steps i))[k]?).isSome
-
-/-- An honest operator with an output recorded a batch `k` whose output is not right, for a good `H`
-that agrees with the final hash cache, on the seeds of the game. -/
-def WrongBatchAt (D : C.Coalition) {σ : Type} (s : RealState C σ) (k : ℕ)
-    (ω : ((σ × GhostSteps C E) × Bool) × StreamState C) : Prop :=
-  ∃ i, i ∉ D.1 ∧ (ω.1.1.2 i).output.isSome ∧ ∃ b out h, (startsOf (recordOf ω.1.1.2 i))[k]? = some b ∧
-    (batchOutputsOf (recordOf ω.1.1.2 i))[k]? = some out ∧ Good prims h ∧ Agrees h ω.2.1 ∧
-    ¬ RightBatch prims circuits h b.parameter (gameSeeds D fun j => (s.operators j).keys) b.jobs (some out)
-
 end Run
 
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
@@ -854,58 +839,6 @@ theorem runWithin_ceremonyOutput_bottom
 variable [Field E] [Algebra Bit E] [Fintype E] [DecidableEq E] (K : Constants C E) (circuits : Circuits)
   (settings : Settings)
 
-omit [Fintype E] [DecidableEq E] in
-/-- `newTree` takes at most the rounds of its ceremonies. -/
-theorem within_newTree (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) (n : ℕ)
-    (h : RunWithin n (ceremonyOutput (m := StateT (ℕ × ℕ) (PartyM C E RealSpec))
-      (fun oa => StateT.lift (oracleStep (tweakable oa))) keys.parameter
-      (ceremonyRun K circuits settings (fun ctx _ _ => realRunBuildingBlocks K ctx settings.mode) i keys) top tree)) :
-    Within n (newTree K circuits settings i keys top tree : PartyM C E RealSpec TreeOutput).run := by
-  unfold newTree
-  refine (Within.bind (m := n) (n := 0) ?_ fun o => ?_).mono (by omega)
-  · rw [StateT.run'_eq, map_eq_bind_pure_comp]
-    exact (h (0, 0)).bind (n := 0) fun p => Within.ret 0 (some p.1)
-  · rcases o with _ | output
-    · exact Within.ret 0 none
-    · exact Within.ret 0 (some output)
-
-/-- The program of each operator for each tree takes at most `treeFuel` rounds. -/
-theorem within_treeProgram (i : C.Party) (operator : OperatorState C) (tree : Tree) :
-    Within (treeFuel circuits settings) (treeProgram K circuits settings i operator tree).run := by
-  have hlift : ∀ {β : Type} (oa : OracleComp HashSpec β),
-      RunWithin 0 (StateT.lift (oracleStep (tweakable oa)) : StateT (ℕ × ℕ) (PartyM C E RealSpec) β) :=
-    fun oa => RunWithin.of_runTimed (RunTimed.lift (timed_oracleStep _))
-  cases tree with
-  | top =>
-    unfold treeProgram
-    rcases operator.keys with _ | keys
-    · exact Within.ret _ none
-    refine within_newTree K circuits settings i keys emptyTop .top _ ?_
-    refine (runWithin_ceremonyOutput_top _ hlift _ _ _
-      (RunWithin.of_runTimed (runTimed_ceremonyRun K circuits settings i keys topJobs)) _).mono ?_
-    have := topRounds_le circuits settings keys.parameter
-    unfold treeFuel batchesRounds
-    omega
-  | bottom b =>
-    unfold treeProgram
-    rcases operator.keys with _ | keys <;> rcases operator.top with _ | top
-    · exact Within.ret _ none
-    · exact Within.ret _ none
-    · exact Within.ret _ none
-    have hb := bottomRounds_le circuits settings keys.parameter b (fun _ => digit 0)
-    refine within_newTree K circuits settings i keys top (.bottom b) _ ?_
-    refine (runWithin_ceremonyOutput_bottom _ hlift _ _ b
-      (setupRounds + batchesRounds circuits settings keys.parameter (bottomJobs b))
-      (treeFuel circuits settings - (setupRounds + batchesRounds circuits settings keys.parameter (bottomJobs b)))
-      (RunWithin.of_runTimed (runTimed_ceremonyRun K circuits settings i keys (bottomJobs b)))
-      (fun encoding => (RunWithin.of_runTimed (runTimed_ceremonyRun K circuits settings i keys
-        (signJobs b encoding))).mono ?_) _).mono ?_
-    · have := bottomRounds_le circuits settings keys.parameter b encoding
-      unfold treeFuel batchesRounds at *
-      omega
-    · unfold treeFuel batchesRounds at *
-      omega
-
 end Program
 
 end Fuel
@@ -915,7 +848,3 @@ end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 end
 
 end
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.Fuel.within_newTree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.Fuel.within_newTree

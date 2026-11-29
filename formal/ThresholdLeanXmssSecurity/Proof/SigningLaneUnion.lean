@@ -4,8 +4,7 @@ import ThresholdLeanXmssSecurity.Proof.SigningLane2Flat
 /-!
 # The uncharged lane as one union on one run
 
-`hiddenCoreAt_of_laneUnion` proves `HiddenCoreAt` from `ReleasedLink`, `LaneInputLogged`,
-`Lane2TraceLink` and `LaneTraceCap`. The released partner row and the uncharged row move as one
+`LaneInputLogged` and `Lane2TraceLink` are links of the lanes. The released partner row and the uncharged row move as one
 event to `traceRun`, which is `splitRunAt` with a write-only leanVM trace and a stale bit
 (`traceRun_forget`). There, one cap bounds the input-side hit, the stale base and the lane 2 event
 together by `q / 2^128`, on runs where the hidden-key flag is down (`NoFlag`) and no charged event holds
@@ -156,18 +155,6 @@ def NotChargedLogged (x : SigningSecurityProof.Keys3 C) (r : JointResult C × �
     Prop :=
   ¬SigningGuessProof.ChargedOutput prims x (r.1.1, logCache r.2.2, r.2.1)
 
-/-- The one cap of the uncharged lane on the trace run. With the hidden-key flag down and no
-charged event, an input-side hit, a stale base or the lane 2 event of leanVM has probability at
-most `q / 2^128`. -/
-def LaneTraceCap : Prop :=
-  ∀ (A : TsigAdversary C) (q : ℕ) (x : SigningSecurityProof.Keys3 C),
-    x ∈ support (TprfSecurityProof.keyGen3 (C := C)) →
-    ¬TprfSecurityProof.KeyCollision x.2.1 x.2.2 →
-    (∀ r ∈ support (runSigningWorld prims (SigningSecurityProof.gameAfter A x)), r.2 ≤ q) →
-    q < 2 ^ 127 →
-    Pr{let z ←
-      traceRun prims A x}[NoFlag (observed z) ∧ NotChargedLogged prims x (observed z) ∧ (LoggedInputHit prims x (observed z) ∨ StaleBaseAt z ∨ GhostAt x z)] ≤ (q : ℝ≥0∞) / 2 ^ 128
-
 /-! ## The assembly -/
 
 set_option maxRecDepth 100000 in
@@ -184,79 +171,9 @@ theorem traceRun_count_le (A : TsigAdversary C) (q : ℕ) (x : SigningSecurityPr
     exact ⟨w, hw, rfl⟩
   exact (le_of_eq hcount.symm).trans (SigningGuessLaneProof.loggedRun_count_le prims A x q hq _ hl)
 
-set_option maxRecDepth 100000 in
-/-- `HiddenCoreAt` from the link at a released key and the three parts of the union cap. -/
-theorem hiddenCoreAt_of_laneUnion (hlink : ReleasedLink prims (C := C))
-    (hin : LaneInputLogged prims (C := C)) (hl2 : Lane2TraceLink prims (C := C))
-    (hcap : LaneTraceCap prims (C := C)) : SigningCoreProof.HiddenCoreAt prims C := by
-  intro A q x hx hkeys hq hsmall
-  rw [SigningCostProof.signingHashError_eq, probEvent_core_eq_win]
-  have hcharged := chargedLane_bound_oneRun prims A q x hx hkeys hq hsmall
-  let Ev : JointResult C × ℕ × QueryLog (WorldSpec C) → Prop := fun r =>
-    NoFlag r ∧ NotChargedLogged prims x r ∧ (SigningReleasedTransferProof.LoggedReleasedRow prims x r ∨ LoggedInputHit prims x r)
-  have h1 : Pr{let z ← jointRun prims A x}[Win z] ≤ Pr{let z ← jointRun prims A x}[Charged prims x z] +
-      Pr{let w ← jointRun prims A x}[ReleasedPartnerRow prims x w ∨ UnchargedRow prims x w] :=
-    (prEvent_mono_of_support _ _ _ fun w hw hwin => win_cover_released prims A x w hw hwin).trans (prEvent_or_le _ _ _)
-  have h2 : Pr{let w ← jointRun prims A x}[ReleasedPartnerRow prims x w ∨ UnchargedRow prims x w] ≤
-      Pr{let w ← jointRun prims A x}[Ev (w.1, w.2.1.2, w.2.2)] := by
-    refine prEvent_mono_of_support _ _ _ fun w hw h => ?_
-    have hl : (w.1.1, w.2) ∈ support (SigningCostProof.loggedRun prims A x) := by
-      rw [← jointRun_logged, support_map]
-      exact ⟨w, hw, rfl⟩
-    have hwin : Win w ∧ ¬Charged prims x w := by
-      rcases h with h | h | h | h
-      · exact ⟨h.1.1, h.1.2.1⟩
-      · exact ⟨h.1, h.2.1⟩
-      · exact ⟨h.1, h.2.1⟩
-      · exact ⟨h.1, h.2.1⟩
-    refine ⟨congrArg Prod.snd hwin.1, ?_, ?_⟩
-    · exact (not_congr (SigningPartnerTransferProof.chargedOutput_congr prims x w.1.1 w.2.1.2
-        (loggedRun_cacheFromLog prims A x (w.1.1, w.2) hl))).mp hwin.2
-    rcases h with h | h
-    · left
-      exact (and_congr (SigningPartnerTransferProof.lazyPartnerRow_congr prims x w.1.1 w.1.2
-        w.2.1.2 w.2.2 (loggedRun_cacheFromLog prims A x (w.1.1, w.2) hl)) Iff.rfl).mp h
-    · right
-      exact hin A x w hw (laneInputRow_of_unchargedRow prims A x w hw h)
-  have h3 : Pr{let w ← jointRun prims A x}[Ev (w.1, w.2.1.2, w.2.2)] =
-      Pr{let z ← traceRun prims A x}[Ev (observed z)] := by
-    rw [← probEvent_oneRun prims A x Ev, ← splitRunAt_oneRun, prEvent_map, ← traceRun_forget, prEvent_map]
-    rfl
-  have h4 : Pr{let z ← traceRun prims A x}[Ev (observed z)] ≤
-      Pr{let z ←
-        traceRun prims A x}[SigningOneRunProof.R1HitRow (splitOf z) ∨
-        (NoFlag (observed z) ∧ NotChargedLogged prims x (observed z) ∧ (LoggedInputHit prims x (observed z) ∨ StaleBaseAt z ∨ GhostAt x z))] := by
-    refine prEvent_mono_of_support _ _ _ fun z hz h => ?_
-    obtain ⟨hnf, hnc, h⟩ := h
-    have hs : splitOf z ∈ support (SigningOneRunProof.splitRunAt prims A x) := by
-      rw [← traceRun_forget, support_map]
-      exact ⟨z, hz, rfl⟩
-    rcases h with h | h
-    · obtain ⟨hwin, hpartner, hrel, halt⟩ :=
-        SigningReleasedTransferProof.splitRun_released_partner prims A x (splitOf z) hs h
-      by_cases hcached : SigningOneRunProof.CachedSelectionAt (splitOf z)
-      · exact Or.inr ⟨hnf, hnc, Or.inr (hl2 A x z hz ⟨hwin, hpartner, hrel, hcached⟩)⟩
-      · rcases hlink A x (splitOf z) hs hwin hpartner hrel hcached with hhit | hcommit
-        · exact Or.inl hhit
-        · exact (halt hcommit).elim
-    · exact Or.inr ⟨hnf, hnc, Or.inl h⟩
-  have h5 : Pr{let z ←
-        traceRun prims A x}[SigningOneRunProof.R1HitRow (splitOf z) ∨
-        (NoFlag (observed z) ∧ NotChargedLogged prims x (observed z) ∧ (LoggedInputHit prims x (observed z) ∨ StaleBaseAt z ∨ GhostAt x z))] ≤
-      Pr{let z ← SigningOneRunProof.splitRunAt prims A x}[SigningOneRunProof.R1HitRow z] + (q : ℝ≥0∞) / 2 ^ 128 := by
-    refine (prEvent_or_le _ _ _).trans (add_le_add (le_of_eq ?_) (hcap A q x hx hkeys hq hsmall))
-    rw [← traceRun_forget, prEvent_map]
-  refine h1.trans ((add_le_add le_rfl (h2.trans ((le_of_eq h3).trans (h4.trans h5)))).trans ?_)
-  refine le_trans (le_of_eq ?_) (add_le_add hcharged le_rfl)
-  ring
-
 end SigningLaneUnionProof
 
 end ThresholdLeanXmssSecurity
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningLaneUnionProof.hiddenCoreAt_of_laneUnion' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningLaneUnionProof.hiddenCoreAt_of_laneUnion
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningLaneUnionProof.traceRun_forget' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

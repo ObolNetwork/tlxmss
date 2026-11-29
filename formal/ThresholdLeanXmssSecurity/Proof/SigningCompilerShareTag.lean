@@ -16,7 +16,7 @@ open SigningCompilerCouplingProof SigningCompilerShare
 variable {C : Committee} {Tag Tag' : Type}
 attribute [local instance] Classical.propDecidable
 set_option backward.isDefEq.respectTransparency false
-attribute [local irreducible] sourceProgramX sourceProgram sourceGameX sourceGame SigningCompilerShare.route
+attribute [local irreducible] SigningCompilerShare.route
 
 abbrev RunSpecT (C : Committee) (Tag : Type) :=
   unifSpec + SigningShareLazy.ShareSpec C.Term CPoint Tag
@@ -62,23 +62,9 @@ def shareBackendTag (tagOf : CappedCompilerState C × Bool → Tag) (P : PublicP
         pure (value, st)
       else pure (false, st)
 
-/-- The full compiler outcome; only share metadata remains in the outer state. -/
-def shareRunTag (tagOf : CappedCompilerState C × Bool → Tag) (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C)
-    (q : ℕ) (s : HiddenKey → Digest) (pads : Point → Digest) :
-    OracleComp (RunSpecT C Tag) (CompilerOutcome C) := do
-  let result ← (simulateQ (shareBackendTag tagOf x.1 x.2.1 q s pads)
-    (sourceProgramX prims A x)).run (((compilerInit, 0), fun _ => none, false), false)
-  let view ← shareQueryTag (C := C) .view
-  pure (result.1, merged x.2.1 result.2.1 view.1)
-
-
 @[simp] theorem shareBackendTag_snd (P : PublicParameter) (seeds : C.Term → HashOutput)
     (q : ℕ) (s : HiddenKey → Digest) (pads : Point → Digest) :
     shareBackendTag Prod.snd P seeds q s pads = shareBackend P seeds q s pads := rfl
-
-@[simp] theorem shareRunTag_snd (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C)
-    (q : ℕ) (s : HiddenKey → Digest) (pads : Point → Digest) :
-    shareRunTag Prod.snd prims A x q s pads = shareRun prims A x q s pads := rfl
 
 /-- Relabel queries and forward every uniform draw unchanged. -/
 def retag (f : Tag → Tag') : QueryImpl (RunSpecT C Tag) (OracleComp (RunSpecT C Tag'))

@@ -1,5 +1,5 @@
-import ThresholdLeanXmss.Ideal
-import ThresholdLeanXmss.Statement.Execution
+import ThresholdLeanXmssSecurity.Base.Functionalities
+import ThresholdLeanXmss.Games
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.CutRun
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.RecordedRun
 import ThresholdLeanXmssSecurity.Proof.Pilot.Final

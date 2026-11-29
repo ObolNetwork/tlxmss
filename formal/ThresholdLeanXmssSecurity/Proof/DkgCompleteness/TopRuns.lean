@@ -348,13 +348,6 @@ theorem seedGen_dealt (prims : Primitives) (z : (C.Party → Option (Keys C)) ×
   exact ⟨truncateHash (h (parameterInput parts)), fun T => h (termInput .seedGen parts T),
     fun p => h (pairInput .seedGen parts p), hparts⟩
 
-omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
-/-- `SeedGenEnd` from the frame of the seed generation. It reduces the premise to the fact that the
-seed generation writes no coin key and no expansion. -/
-theorem seedGenEnd_of_frame (prims : Primitives) (frame : FrameL prims (seedGenLocal (C := C) (E := E))) :
-    SeedGenEnd (C := C) (E := E) prims := fun z hz =>
-  ⟨(localRun_support _ ∅ z hz).2.1 noMpc_empty, cacheOK_of_frame cacheOK_empty (frame ∅ z hz)⟩
-
 /-! ## The run of a tree on dealt keys -/
 
 omit [Fintype E] [DecidableEq E] in

@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Statement.Theorems
+import ThresholdLeanXmss.Statement
 import ThresholdLeanXmssSecurity.Proof.StreamWorld
 import ThresholdLeanXmssSecurity.Proof.SeedGenAlias
 
@@ -13,7 +13,7 @@ The games between `dkgTsigGame` and `tsigGame (dkgReduction …)`, as programs o
 * `dealtGame m` has the seed generation of the simulator with the keys of `prawnsKeyGen`
   (`worldSeedGen`) and then the same rest. The mode `m` says if a bottom tree runs only after a
   search of the dealer that succeeds, and how many first runs of each tree are emulated runs with the
-  shifted building blocks of `DkgReduction.lean`.
+  shifted building blocks of `Reduction.lean`.
 * `tableNet` and `tableRest` are the adversary and the distinguisher of the seed generation claim
   with a private table for each cell outside the class of the seed generation.
 
@@ -68,7 +68,7 @@ def dealerTree {σ : Type} (dealer : Dealt C (RealM C σ)) (b : Fin (2 ^ layerHe
 
 /-! ## The runs -/
 
-/-- One emulated run of `tree` in the world, as `emulatedRun` of `DkgReduction.lean`, with its vote.
+/-- One emulated run of `tree` in the world, as `emulatedRun` of `Reduction.lean`, with its vote.
 The emulated operator `i` has the keys `emu i` and the kept outputs of operator `i`. -/
 def worldEmulatedRun (D : C.Coalition) (net : Adversary C E Unit PEmpty PEmpty)
     (emu : C.Party → Option (Keys C)) (openings : List (List (List Bit))) (randomizer : Randomizer)

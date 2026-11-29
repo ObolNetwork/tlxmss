@@ -4,8 +4,8 @@ import ThresholdLeanXmssSecurity.Proof.SigningPartnerLink
 # The bound of the fresh bottom partner
 
 This module defines the pending-risk monitor of leanVM on a logged run. It bounds the rise of the
-monitor risk at each call by `2^-128` for each bottom digest call. `r1Hit_bound` in `SigningOneRun`
-and `units_le` in `SigningOwnForger` use it.
+monitor risk at each call by `2^-128` for each bottom digest call. `units_le` in `SigningOwnForger`
+uses it.
 
 ## The recording run
 

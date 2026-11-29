@@ -5,8 +5,7 @@ import ThresholdLeanXmssSecurity.Proof.Check
 
 `mapRoles` runs both network roles through one oracle implementation, and
 `simulateQ_executePhase_mapRoles` moves an oracle implementation through a whole phase. `mapRoles_world`
-lets the counted and the free copy answer from one cache. `checkRealRun` is the real run of the check
-on the shared cache, and `CheckSoundStage` states the soundness step of the check as a named `Prop`.
+lets the counted and the free copy answer from one cache.
 When the honest copies agree but a tuple is wrong, an honest operator of the real run outputs with
 probability at most the soundness error plus the coin-key collisions.
 -/
@@ -232,13 +231,6 @@ section Masked
 variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] [SampleableType E]
 attribute [local instance] inhabitedField
 
-/-- The real run of the check on the shared cache, before the distinguisher. -/
-def checkRealRun (K : Constants C E) (fuel : ℕ) (D : C.Coalition) (A : CheckAdversary C E (List (Tuple C)))
-    (x : C.Party → List (Tuple C)) (z : Aux) :
-    OracleComp (LocalSpec C) (A.State × (C.Party → Option Unit)) := do
-  let st ← A.start (corruptInputs D x) z
-  executePhase localRoles D A (checkFunctionalities K) fuel st fun i => checkProtocol K i (x i)
-
 /-- The honest holders agree on every copy, the first conjunct of the accept bit of `F_multVerify`. -/
 def MultVerifyAgree (D : C.Coalition) (inputs : C.Party → Option (List (Tuple C))) : Prop :=
   ∀ k < (firstInput inputs).length, ∀ T, ∀ i ∈ C.holders T, ∀ j ∈ C.holders T, i ∉ D.1 → j ∉ D.1 →
@@ -261,27 +253,6 @@ lemma soundHashError_nonneg (count q : ℕ) : 0 ≤ soundHashError count q := by
 end Budget
 
 /-! ## The soundness stage -/
-
-section Assembly
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] [SampleableType E]
-attribute [local instance] inhabitedField
-
-/-- When the honest copies agree but a tuple is wrong, an honest operator of the real run
-outputs with probability at most the soundness error of GS20, Lemmas 8 to 10, plus the coin-key
-collisions. -/
-def CheckSoundStage (prims : Primitives) (K : Constants C E) : Prop :=
-  ∀ (counts : List ℕ) (D : C.Coalition) (A : CheckAdversary C E (List (Tuple C)))
-    (x : C.Party → List (Tuple C)) (z : Aux) (Z : Distinguisher C A.State Unit) (q : ℕ),
-    TupleInputs K counts D x → IsQueryBounded A Z (checkRounds counts.sum) q →
-    counts.sum ≠ 0 → q < 2 ^ 128 →
-    MultVerifyAgree D (fun i => if i ∈ D.1 then none else some (x i)) →
-    (multVerifyLeak D (fun i => if i ∈ D.1 then none else some (x i))).2.2 = false →
-    (Pr{let r ←
-      (simulateQ (localAnswer prims) (checkRealRun K (checkRounds counts.sum) D A x z)).run' ∅}[∃ i, i ∉ D.1 ∧ r.2 i = some ()]).toReal ≤
-      checkErrorOf (E := E) (coins counts.sum) (halvings counts.sum) q + soundHashError counts.sum q
-
-end Assembly
 
 end ThresholdLeanXmssSecurity
 

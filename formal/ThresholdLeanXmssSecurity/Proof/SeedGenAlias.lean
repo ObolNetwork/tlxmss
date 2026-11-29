@@ -1012,12 +1012,6 @@ theorem seedGenSecurity (prims : Primitives) :
     SeedGenSecurityStatement (C := C) (E := E) prims :=
   seedGenSecurity_of_setup prims (setupSecurityDistance prims .seedGen)
 
-/-- The PRSS setup meets `PrssSetupSecurityStatement`. The proof is `setupSecurityDistance` at the
-phase `.prss`. -/
-theorem prssSetupSecurity (prims : Primitives) :
-    PrssSetupSecurityStatement (C := C) (E := E) prims :=
-  prssSetupSecurity_of_setup prims (setupSecurityDistance prims .prss)
-
 end ThresholdLeanXmssSecurity
 
 /-- info: 'ThresholdLeanXmssSecurity.setupProgramAliasBound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -1031,7 +1025,3 @@ end ThresholdLeanXmssSecurity
 /-- info: 'ThresholdLeanXmssSecurity.seedGenSecurity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.seedGenSecurity
-
-/-- info: 'ThresholdLeanXmssSecurity.prssSetupSecurity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.prssSetupSecurity

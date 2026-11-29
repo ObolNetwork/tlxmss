@@ -43,21 +43,4 @@ def idealExecution {κ : Type} {S : OracleSpec κ} {I O L R σ : Type}
   let (outputs, state) ← (simulateQ impl (F.run D fun i => if i ∈ D.1 then none else some (x i))).run state
   pure (← lift (Sim.output state), outputs)
 
-/-- The simulator of an honest run, which replies `reply` to each leak. -/
-def honestSimulator {κ : Type} {S : OracleSpec κ} {I L R : Type} (reply : L → R) :
-    Simulator (C := C) S I L R Unit :=
-  ⟨Unit, fun _ _ => pure (), fun _ l => pure ((), reply l), fun _ => pure ()⟩
-
-/-- An honest run of `program` in the `Fh`-hybrid model gives the outputs of `F` on the valid inputs,
-up to `ε` in statistical distance. Each functionality gets the reply of an honest adversary. -/
-def Completes {I O L R Ih Oh Lh Rh : Type} (program : C.Party → I → PartyM C E (CallSpec Ih Oh) O)
-    (fuel : ℕ) (Fh : Functionality C Ih Oh Lh Rh) (replyH : Lh → Rh) (F : Functionality C I O L R)
-    (reply : L → R) (valid : C.Coalition → (C.Party → I) → Prop) (ε : ℝ) : Prop :=
-  ∀ x : C.Party → I, valid noCoalition x →
-    letI : MeasurableSpace (C.Party → Option O) := ⊤
-    measureTVDist ((fun r => r.1.2) <$> runWorld prims
-        (realExecution noCoalition (honestAdversary replyH) Fh fuel program x []))
-      ((fun r => r.1.2) <$> runWorld prims
-        (idealExecution (fun oa => oa) noCoalition F (honestSimulator reply) x [])) ≤ ε
-
 end ThresholdLeanXmss

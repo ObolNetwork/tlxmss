@@ -13,8 +13,7 @@ This module reduces the distance claim `SetupSecurityDistance` of a setup to its
    domain. On distinct canonical inputs, the hidden oracle cells and an independent dealer table
    exchange (the relabeling). So the hidden-half hypothesis `SetupHiddenFresh` reduces to the
    relabeled reference runs (`setupSwappedMixture`).
-3. `seedGenSecurity_of_setup` and `prssSetupSecurity_of_setup` give the claims of the two setups from
-   the distance claim.
+3. `seedGenSecurity_of_setup` gives the claim of the seed generation from the distance claim.
 -/
 
 open OracleComp OracleSpec HashSig LeanXmss ThresholdLeanXmss
@@ -173,32 +172,6 @@ theorem seedGenSecurityDistance_of_setup (prims : Primitives) (h : SetupSecurity
 theorem seedGenSecurity_of_setup (prims : Primitives) (h : SetupSecurityDistance (C := C) (E := E) .seedGen prims) :
     SeedGenSecurityStatement (C := C) (E := E) prims :=
   seedGenSecurity_of_distance prims (seedGenSecurityDistance_of_setup prims h)
-
-/-- `PrssSetupSecurityStatement` from the distance claim of a setup. -/
-theorem prssSetupSecurity_of_setup (prims : Primitives) (h : SetupSecurityDistance (C := C) (E := E) .prss prims) :
-    PrssSetupSecurityStatement (C := C) (E := E) prims := by
-  intro D A x z Z q _ hq
-  refine ⟨prssSetupSimulator_queryBound prims D A x z Z q hq, ?_⟩
-  let Z' : Distinguisher C A.State (Keys C) := fun r => Z (r.1, fun i => (r.2 i).map carrierPrssKeys)
-  have hq' : IsQueryBounded A Z' setupRounds q := by
-    obtain ⟨start, step, final, hsum, hs, hr, ha, hz⟩ := hq
-    exact ⟨start, step, final, hsum, hs, hr, ha, fun r => hz _⟩
-  have hd := h D A x z Z' q hq'
-  rw [setupHashError_prss] at hd
-  have hreal : distinguish (realExecution D A noFunctionality setupRounds
-      (fun i (_ : Unit) => (prssSetup i : PartyM C E RealSpec (PrssKeys C))) x z) Z =
-      distinguish (realExecution D A noFunctionality setupRounds
-        (fun i (_ : Unit) => (setupKeys .prss i : PartyM C E RealSpec (Keys C))) x z) Z' := by
-    rw [realExecution_prssSetup]
-    simp only [distinguish, bind_map_left]
-    rfl
-  have hideal : distinguish (idealExecution (fun oa => oa) D FprssKeys (prssSetupSimulator D A) x z) Z =
-      distinguish (seedGenIdealProjection D <$> setupCommonGame .prss D A x z) Z' := by
-    rw [← setupCommonGame_prss_ideal]
-    simp only [distinguish, bind_map_left]
-    rfl
-  rw [hreal, hideal]
-  exact hd
 
 end Hybrid
 
@@ -573,12 +546,6 @@ theorem evalDist_setupReferenceMixture_swap (phase : Phase) (prims : Primitives)
 end RealHidden
 
 /-! ## The claim from the two hybrid halves -/
-
-section Main
-
-variable {E : Type} (prims : Primitives)
-
-end Main
 
 end ThresholdLeanXmssSecurity
 

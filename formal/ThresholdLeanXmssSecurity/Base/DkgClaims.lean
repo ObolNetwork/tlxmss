@@ -1,5 +1,5 @@
-import ThresholdLeanXmssSecurity.Base.Dkg
-import ThresholdLeanXmss.Statement.Dkg
+import ThresholdLeanXmssSecurity.Base.SecureComputation
+import ThresholdLeanXmss.Statement
 import VCVio.EvalDist.EvalDistEq
 
 /-!
@@ -71,28 +71,5 @@ def MainInputs (jobs : List Circuit) (D : C.Coalition) (x : C.Party → List (C.
     (∀ i, i ∉ D.1 → (x i).length = jobs.length ∧ ∀ k < jobs.length, ∀ T,
       ((((x i)[k]?).getD fun _ => []) T).length = if i ∈ C.holders T then widths.getD k 0 else 0) ∧
     ∀ k : ℕ, Consistent noCoalition fun i T => (((x i)[k]?).getD fun _ => []) T
-
-/-- When the circuits compute `Th`, the dealer of `F_tree` gives the trees of `KeyGen` of the signing
-claims, namely `referenceTree` with the PRF values of the seeds. The two runs have the same
-distribution of the tree and of the next cache of `H`, from every cache. -/
-def DealerTreeCorrectnessStatement (C : Committee) : Prop :=
-  CircuitsCompute circuits prims.Th → 0 < settings.batchSize →
-    ∀ (parameter : PublicParameter) (seeds : C.Term → HashOutput) (top : TopTree) (tree : Tree)
-      (cache : HashCache C),
-      (simulateQ (localAnswer prims)
-          (liftComp (Prod.fst <$> dealerCeremony circuits settings parameter seeds top tree) (LocalSpec C))).run cache =ᵈ
-        (simulateQ (localAnswer prims)
-          (liftComp (referenceTree (fun oa => tweakable oa) (prfValue seeds) parameter top tree) (LocalSpec C))).run cache
-
-/-- When the circuits compute `Th`, the dealer of `F_tree` gives the top tree, and then a bottom
-tree `b` on that top tree, except with probability `(1 - p)^L` for the randomizer search of its top
-signature. -/
-def DealerTreeSuccessStatement (C : Committee) : Prop :=
-  CircuitsCompute circuits prims.Th → 0 < settings.batchSize →
-    ∀ (parameter : PublicParameter) (seeds : C.Term → HashOutput) (b : Fin (2 ^ layerHeight)),
-      (Pr{let r ← runWorld prims (free (C := C) (liftComp (do
-        let (output, _) ← dealerCeremony circuits settings parameter seeds emptyTop .top
-        let some top := TreeOutput.topTree output | pure none
-        Prod.fst <$> dealerCeremony circuits settings parameter seeds top (.bottom b)) _))}[r.1 = none]).toReal ≤ searchFailure
 
 end ThresholdLeanXmss

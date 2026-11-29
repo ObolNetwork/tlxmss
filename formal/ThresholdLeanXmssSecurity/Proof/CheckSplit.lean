@@ -341,19 +341,6 @@ lemma splitRegion_random_bind {α : Type} (P : Query C → Prop) (q : Query C)
       · simpa only [splitRegionCache_insert_irrelevant P cache q u hq] using hno
       · simpa only [splitRegionCache_insert_irrelevant P cache q u hq] using hk
 
-lemma splitRegionCounted_counted (P : Query C → Prop) (t : (LocalSpec C).Domain)
-    (h : SplitRegionCounted P t) : Counted t := by
-  obtain ⟨q, hq, _⟩ := h
-  rcases t with n | r | x
-  · simp [splitLocalHashInput] at hq
-  · cases r <;> simp_all [splitLocalHashInput, Counted, IsFixed]
-  · trivial
-
-lemma counted_splitRegionBound (P : Query C → Prop) {α : Type}
-    {oa : OracleComp (LocalSpec C) α} {n : ℕ} (h : IsQueryBoundP oa Counted n) :
-    IsQueryBoundP oa (SplitRegionCounted P) n :=
-  IsQueryBoundP.of_imp (splitRegionCounted_counted P) h
-
 def SplitHashDomain : Query C → Prop
   | .history _ => True
   | .digest _ _ => True

@@ -1,11 +1,8 @@
-mod check;
-mod circuit;
+#[cfg(test)]
+mod dealer;
 mod dkg;
-mod lean_xmss;
-mod mpc;
-mod net;
+mod node;
 mod prawns;
-mod serve;
 mod wots;
 
 use std::num::NonZeroUsize;
@@ -16,9 +13,11 @@ use std::time::Duration;
 use std::{io, thread};
 
 use clap::{ArgGroup, Parser};
+use dkg::mpc::LANES;
+use dkg::mpc::reshare::Reshare;
 use dkg::{BATCH_SIZE, Settings};
-use mpc::{LANES, Reshare};
-use serve::Session;
+use node::serve::Session;
+use node::{net, serve};
 use tikv_jemallocator::Jemalloc;
 use tokio::net::TcpStream;
 use tracing_forest::ForestLayer;
@@ -54,7 +53,7 @@ enum Command {
             long,
             value_enum,
             default_value_t = Reshare::Collector,
-            help = "peer: 1 round per AND layer; for n = 3 this is Araki et al. CCS'16 (Rep3)."
+            help = "Peer mode for 1 round per AND layer"
         )]
         reshare: Reshare,
         #[arg(
@@ -174,8 +173,8 @@ async fn main() {
             admin, bottom, leaves, ..
         } => {
             let session = match bottom {
-                None => Session::NewTopTree { leaves },
-                Some(bottom) => Session::NewBottomTree { bottom, leaves },
+                None => Session::KeygenTop { leaves },
+                Some(bottom) => Session::KeygenBottom { bottom, leaves },
             };
             println!("{}", hex::encode(request(&admin, session).await))
         }

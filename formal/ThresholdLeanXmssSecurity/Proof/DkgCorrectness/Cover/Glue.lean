@@ -830,20 +830,6 @@ section CutHead
 
 variable (prims : Primitives) (K : Constants C E) (circuits : Circuits) (settings : Settings)
 
-omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
-/-- An outcome of a program on the counters and a continuation, with `H` fixed to `h`, continues from
-a value with `P`. -/
-theorem fixedVal_run_bind (h : Query C → HashOutput) {α β : Type} {P : α → Prop}
-    {y : StateT (ℕ × ℕ) (PartyM C E RealSpec) α} (hy : FixedVal h P y) (st : ℕ × ℕ)
-    (g : α × (ℕ × ℕ) → PartyM C E RealSpec β) (out : β)
-    (hout : some out ∈ support (simulateQ (fixHash h) ((y.run st >>= g).run))) :
-    ∃ a st', P a ∧ some out ∈ support (simulateQ (fixHash h) (g (a, st')).run) := by
-  rw [OptionT.run_bind, Option.elimM, simulateQ_bind, mem_support_bind_iff] at hout
-  obtain ⟨o, ho, hout⟩ := hout
-  rcases o with _ | ⟨a, st'⟩
-  · simp at hout
-  · exact ⟨a, st', hy st _ ho a st' rfl, hout⟩
-
 omit [Fintype E] [DecidableEq E] [Field E] [Algebra Bit E] in
 theorem aliveKeys_eq_some {σ : Type} (s : RealState C σ) (i : C.Party) (k : Keys C) (h : aliveKeys s i = some k) :
     (s.operators i).keys = some k ∧ ∃ top, (s.operators i).top = some top := by

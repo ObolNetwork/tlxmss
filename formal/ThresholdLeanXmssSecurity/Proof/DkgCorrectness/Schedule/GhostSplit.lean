@@ -99,10 +99,6 @@ theorem continueStepR_attach (hg : ∀ record, g (none, record) = pure (none, re
 theorem attachStepR_outbox (step : RStep C E RealSpec α ρ) : (attachStepR g step).outbox = step.outbox := by
   cases step <;> rfl
 
-theorem attachStepR_callInput (step : RStep C E RealSpec α ρ) :
-    (attachStepR g step).callInput = step.callInput := by
-  cases step <;> rfl
-
 theorem attachStepR_isDone (step : RStep C E RealSpec α ρ) : (attachStepR g step).isDone ↔ step.isDone := by
   cases step <;> exact Iff.rfl
 

@@ -384,36 +384,6 @@ theorem cutWalk_mapM {β γ : Type} (run : β → CutM K γ) (k : ℕ) (f : β �
             rwa [Nat.add_assoc] at hG
         · exact h.elim
 
-theorem cutWalk_pure_true {α : Type} (a : α) (Q : ℕ × ℕ → CheckPoint C → Prop) :
-    CutWalk (fun _ _ => True) Q (pure a : CutM K α) :=
-  cutWalk_mono (cutWalk_pure a Q) (fun _ _ _ => trivial) fun _ _ h => h
-
-/-- A step with no stop that keeps the counters, then a walk with the stops `Q`. -/
-theorem cutWalk_lift_bind {α β : Type} (y : StateT (ℕ × ℕ) (PartyM C E RealSpec) α) (f : α → CutM K β)
-    (Q : ℕ × ℕ → CheckPoint C → Prop) (hy : ∀ st a, some a ∈ support (y.run st).run → a.2 = st)
-    (hf : ∀ a, CutWalk (fun _ _ => True) Q (f a)) : CutWalk (fun _ _ => True) Q (CutM.lift y >>= f) := by
-  refine cutWalk_mono (cutWalk_bind (cutWalk_lift y (fun _ _ => False)) hf) (fun _ _ _ => trivial) ?_
-  rintro st point (h | ⟨a, ha, h⟩)
-  · exact h.elim
-  · rw [hy st a ha] at h
-    exact h
-
-/-- A walk run from the counters `st` and cut to its value stops only with `Q st`. -/
-theorem cutWalk_run' {α : Type} {P : ℕ × ℕ → α × (ℕ × ℕ) → Prop} {Q : ℕ × ℕ → CheckPoint C → Prop}
-    {x : CutM K α} (hx : CutWalk P Q x) (st : ℕ × ℕ) :
-    ∀ o ∈ support (x.run' st).run.run, ∀ point rest, o = some (.inr (point, rest)) → Q st point := by
-  intro o ho point rest h
-  subst h
-  rw [StateT.run'_eq, map_eq_bind_pure_comp, Paused.run_bind] at ho
-  rcases mem_support_optionT_bind _ _ _ ho with h | ⟨a, ha, ho⟩
-  · cases h
-  rcases a with a | ⟨point', rest'⟩
-  · simp [Paused.run_pure] at ho
-  · simp only [OptionT.run_pure, support_pure, Set.mem_singleton_iff, Option.some.injEq, Sum.inr.injEq,
-      Prod.mk.injEq] at ho
-    obtain ⟨rfl, -⟩ := ho
-    exact (hx st _ ha).2 point rest' rfl
-
 end Walk
 
 /-! ## The stop of one batch -/
@@ -620,51 +590,6 @@ theorem cutWalk_cutBatches (k : ℕ) (i : C.Party) (keys : Keys C) (prss : PrssK
     · rw [hp.1]
     · exact h.elim
 
-/-- The ceremonies of a tree start with the PRSS setup of the first ceremony. The rest after the
-batches of the first ceremony stops only at a tag at least its start tag. -/
-theorem ceremonyOutput_setup (k : ℕ) (i : C.Party) (keys : Keys C) (top : TopTree) (tree : Tree) :
-    ∃ rest : Option (List (List Bit)) → CutM K (Option TreeOutput),
-      ceremonyOutput (m := CutM K) (fun oa => CutM.lift (StateT.lift (oracleStep (tweakable oa))))
-          keys.parameter (cutRun K circuits settings k i keys) top tree =
-        (CutM.lift (StateT.lift (prssSetup i)) >>= fun prss =>
-          cutBatches K circuits settings k i keys prss (CheckTiming.firstJobs tree) >>= rest) ∧
-      ∀ o, CutWalk (fun _ _ => True) (fun st _ => st.2 ≤ k) (rest o) := by
-  cases tree with
-  | top =>
-    simp only [ceremonyOutput]
-    rw [cutRun_eq, bind_assoc]
-    refine ⟨_, rfl, fun o => ?_⟩
-    rcases o with _ | outputs
-    · exact cutWalk_pure_true _ _
-    · exact cutWalk_lift_bind _ _ _ (lift_counters _) fun _ => cutWalk_pure_true _ _
-  | bottom b =>
-    simp only [ceremonyOutput]
-    rw [cutRun_eq, bind_assoc]
-    refine ⟨_, rfl, fun o => ?_⟩
-    rcases o with _ | outputs
-    · exact cutWalk_pure_true _ _
-    refine cutWalk_lift_bind _ _ _ (lift_counters _) fun _ => cutWalk_lift_bind _ _ _ (lift_counters _) fun _ =>
-      cutWalk_lift_bind _ _ _ (lift_counters _) fun g => ?_
-    rcases g with _ | ⟨randomness, encoding⟩
-    · exact cutWalk_pure_true _ _
-    refine cutWalk_mono (cutWalk_bind (cutWalk_cutRun K circuits settings k i keys (signJobs b encoding))
-      (P₂ := fun _ _ _ => True) (Q₂ := fun _ _ _ => False) fun o => ?_) (fun _ _ _ => trivial) ?_
-    · rcases o with _ | values
-      · exact cutWalk_pure_true _ _
-      refine cutWalk_lift_bind _ _ _ (lift_counters _) fun _ => cutWalk_lift_bind _ _ _ (lift_counters _) fun _ => ?_
-      split_ifs
-      · exact cutWalk_pure_true _ _
-      · exact cutWalk_pure_true _ _
-    · rintro st point (⟨prss, pre, js, suf, -, hk, -⟩ | ⟨_, _, h⟩)
-      · omega
-      · exact h.elim
-
-/-- An operator that runs the PRSS setup of the first ceremony of `tree`. It has keys, and for a
-bottom tree a top tree. -/
-def SetupLive (operator : OperatorState C) : Tree → Prop
-  | .top => operator.keys.isSome
-  | .bottom _ => operator.keys.isSome ∧ operator.top.isSome
-
 end Walk
 
 /-! ## An honest output is an output of its program -/
@@ -787,21 +712,6 @@ theorem executePhase_reach {α : Type} (fuel : ℕ) (st : A.State) (program : C.
 end Reach
 
 /-! ## The setup cut in the first ceremony -/
-
-section Cut
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] (K : Constants C E)
-  (circuits : Circuits) (settings : Settings) (prims : Primitives) (budget : StartBudget) (D : C.Coalition)
-
-omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
-/-- A PRSS setup takes `setupRounds` rounds and makes no local query after the last one. -/
-theorem timedQuiet_prssSetup (i : C.Party) :
-    TimedQuiet setupRounds (prssSetup (E := E) (G := RealSpec) i).run := by
-  unfold prssSetup prssSetupWith
-  refine TimedQuiet.localStep_bind 2 _ _ fun own => ?_
-  exact (timedQuiet_commitRevealEcho (E := E) (G := RealSpec) .prss i own).bind (n := 0) fun _ => timedQuiet_pure _
-
-end Cut
 
 end SetupCut
 

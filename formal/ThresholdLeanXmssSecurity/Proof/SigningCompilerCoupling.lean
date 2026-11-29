@@ -6,8 +6,7 @@ import VCVio.OracleComp.QueryTracking.Iter
 # Concrete coupling components for the capped signing compiler
 
 This module uses the fixed source and backend from `SigningLaneHybridCap`.
-The target is its original `CompilerCoupling`, including the real guarded event
-and the final count bound. The local count laws below account for the release
+The local count laws below account for the release
 and cache bookkeeping performed by the live source interpreter.
 -/
 
@@ -34,7 +33,7 @@ abbrev CappedCompilerState (C : Committee) :=
   (CompilerBackend C × ℕ) × (HiddenKey → Option Digest) × Bool
 
 /-- Execute a local piece of the existing source with the one fixed capped
-backend. This is the same interpretation used by `compilerRun`. -/
+backend. -/
 def runSource {α : Type} (P : PublicParameter) (seeds : C.Term → HashOutput)
     (q : ℕ) (s : HiddenKey → Digest) (oa : SourceM C α)
     (source : SourceState C) (backend : CappedCompilerState C) :
@@ -6754,29 +6753,6 @@ def sourceHonestSignatureX (prims : Primitives) (x : Keys3 C) (top : TopTree)
   let topValues ← OverPermutation.sequenceFin fun l => sourceRevealDigestX (tree.topSignature.chainValue l)
   let topPart : LayerSignature := ⟨tree.topSignature.randomness, topValues, tree.topSignature.path⟩
   pure (some ⟨e, fun lay => if lay = bottomLayer then ⟨randomness, values, path⟩ else topPart⟩)
-
-/-- The fixed setup, adversary and verification program over the capped backend. -/
-def sourceGameX (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C) :
-    SourceMX C (Bool × TopTree × Forgery) := do
-  let _ ← liftM (markQ (C := C) (← get).hiddenFlag)
-  let top ← sourceTopTreeX x.1 x.2.1
-  let forgery ← simulateQ (sourceOraclesX prims x top) (A ⟨top.root, x.1⟩ top)
-  let st ← get
-  let _ ← liftM (markQ (C := C) st.hiddenFlag)
-  let verifyImpl : QueryImpl HashSpec (SourceMX C) := fun input => do
-    let value ← sourceHashX x.1 x.2.1 (.hash input)
-    modify fun (s : SourceState C) => { s with candidates := s.candidates ++ SigningGuessLinkProof.callCandidates x.1 st.signing st.exposed input }
-    pure value
-  let verified ← simulateQ verifyImpl (Verification.verifyWithHash ⟨top.root, x.1⟩ forgery.message forgery.signature)
-  let fresh ← if (signersAt st.signing forgery.signature.leafIndex forgery.message).card < C.t then
-    pure true else do
-      let honest ← sourceHonestSignatureX prims x top forgery.signature.leafIndex forgery.message
-      pure (decide (honest ≠ some forgery.signature))
-  pure (verified && fresh, top, forgery)
-
-
-def sourceProgramX (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C) :=
-  (sourceGameX prims A x).run sourceInit
 
 def mapX (seeds : C.Term → HashOutput) {α : Type} (p : SourceMX C α) : SourceM C α :=
   StateT.mk fun st => simulateQ (expand seeds) (p.run st)

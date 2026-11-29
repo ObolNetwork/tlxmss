@@ -14,8 +14,6 @@ ceremony from the clean world (`ghostCeremony_clean`) has an end cache with no c
 `hashOf` of that cache is such an `h`. `recCeremony_support` and `recCeremony_fix_support` give the
 record of `recCeremony` as the record of `recRun`.
 
-* `termDraws_agree` states that two holders of a term that draw under one key at one label get the
-  same bits.
 * `ceremony_delivery` gives the message of `OpenRep` of each honest operator in the mail of the
   opening of another honest operator.
 * `ceremonyMonitor_of`, `ceremonySync` and `ceremonyBatch_of` are the leaves `CeremonyMonitor`,
@@ -105,57 +103,6 @@ variable {C : Committee} (prims : Primitives) (D : C.Coalition)
 def termDraws (self : C.Party) (keyOf : C.Term → HashOutput) (ρ idx count : ℕ) :
     OracleComp (RoSpec C) (List (ℕ → Bit)) :=
   C.terms.mapM fun T => if self ∈ C.holders T then prgBits (.term T) (keyOf T) ρ idx count else pure fun _ => 0
-
-/-- A free run of the draws of the terms of a list in `streamWorld` grows the world, and the draw of
-each held term is a free draw of its stream below the end world. -/
-theorem streamWorld_free_draws (self : C.Party) (keyOf : C.Term → HashOutput) (ρ idx count : ℕ) :
-    ∀ (terms : List C.Term) (s : HashCache C × HiddenCache C),
-      ∀ z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (terms.mapM fun T =>
-          if self ∈ C.holders T then prgBits (.term T) (keyOf T) ρ idx count else pure fun _ => 0)
-            (LocalSpec C)))).run s),
-        s ≤ z.2 ∧ ∀ (m : ℕ) T, terms[m]? = some T → self ∈ C.holders T →
-          KnownTupleInputs.Drawn prims D (.term T) (keyOf T) ρ idx count z.2 (z.1.getD m fun _ => 0)
-  | [], s, z, hz => by
-    simp only [List.mapM_nil, liftComp_pure, free_pure, simulateQ_pure, StateT.run_pure, support_pure,
-      Set.mem_singleton_iff] at hz
-    subst hz
-    exact ⟨le_rfl, fun m T h => by simp at h⟩
-  | T :: terms, s, z, hz => by
-    simp only [List.mapM_cons, liftComp_bind, liftComp_pure, free_bind, free_pure, simulateQ_bind,
-      simulateQ_pure, StateT.run_bind, StateT.run_pure, mem_support_bind_iff, support_pure,
-      Set.mem_singleton_iff] at hz
-    obtain ⟨a, ha, b, hb, rfl⟩ := hz
-    obtain ⟨hle₂, hdraws⟩ := streamWorld_free_draws self keyOf ρ idx count terms a.2 b hb
-    have hle₁ : s ≤ a.2 := streamWorld_le prims D _ s a ha
-    refine ⟨hle₁.trans hle₂, fun m T' hm hT' => ?_⟩
-    rcases m with _ | m
-    · simp only [List.getElem?_cons_zero, Option.some.injEq] at hm
-      subst hm
-      simp only [hT', ↓reduceIte] at ha
-      exact ⟨s, a, ha, (Prod.mk_le_mk.1 hle₂).1, (Prod.mk_le_mk.1 hle₂).2, fun g _ => rfl⟩
-    · exact hdraws m T' hm hT'
-
-/-- The rerand draws agree. Two operators that hold a term `T`, draw under one key of `T` at one label
-and one index, and end below one world `w` get the same bits of `T` below the count. -/
-theorem termDraws_agree {self self' : C.Party} {keyOf keyOf' : C.Term → HashOutput} {ρ idx count : ℕ}
-    {s s' : HashCache C × HiddenCache C} {z z' : List (ℕ → Bit) × (HashCache C × HiddenCache C)}
-    (hz : z ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (termDraws self keyOf ρ idx count)
-      (LocalSpec C)))).run s))
-    (hz' : z' ∈ support ((simulateQ (streamWorld prims D) (free (liftComp (termDraws self' keyOf' ρ idx count)
-      (LocalSpec C)))).run s'))
-    {w : HashCache C × HiddenCache C} (hw : z.2 ≤ w) (hw' : z'.2 ≤ w) {T : C.Term} (hT : self ∈ C.holders T)
-    (hT' : self' ∈ C.holders T) (hkey : keyOf T = keyOf' T) :
-    ∀ g < count, z.1.getD (C.terms.idxOf T) (fun _ => 0) g = z'.1.getD (C.terms.idxOf T) (fun _ => 0) g := by
-  have hidx : C.terms[C.terms.idxOf T]? = some T := List.getElem?_idxOf (mem_terms T)
-  have mono : ∀ {key : HashOutput} {w₁ : HashCache C × HiddenCache C} {r : ℕ → Bit}, w₁ ≤ w →
-      KnownTupleInputs.Drawn prims D (.term T) key ρ idx count w₁ r →
-        KnownTupleInputs.Drawn prims D (.term T) key ρ idx count w r := by
-    rintro key w₁ r hle ⟨s₀, z₀, h₀, h1, h2, hr⟩
-    exact ⟨s₀, z₀, h₀, h1.trans (Prod.mk_le_mk.1 hle).1, h2.trans (Prod.mk_le_mk.1 hle).2, hr⟩
-  have hd := mono hw ((streamWorld_free_draws prims D self keyOf ρ idx count C.terms s z hz).2 _ T hidx hT)
-  have hd' := mono hw' ((streamWorld_free_draws prims D self' keyOf' ρ idx count C.terms s' z' hz').2 _ T hidx hT')
-  rw [← hkey] at hd'
-  exact KnownTupleInputs.drawn_agree prims D hd hd'
 
 end Draws
 
@@ -1142,10 +1089,6 @@ end
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.CeremonyRecords.ceremonyOutputsAgree_of' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.CeremonyRecords.ceremonyOutputsAgree_of
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.CeremonyRecords.termDraws_agree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.CeremonyRecords.termDraws_agree
 
 /-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.CeremonyRecords.ceremonyOutputsAgree_of_parts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

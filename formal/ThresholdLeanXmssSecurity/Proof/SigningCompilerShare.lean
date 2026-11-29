@@ -30,7 +30,6 @@ set_option backward.isDefEq.respectTransparency false
 set_option allowUnsafeReducibility true in
 attribute [local reducible] HashSig.digestBits
   XmssSecurity.digestBits XmssSecurity.hashOutputBits
-attribute [local irreducible] sourceProgramX sourceProgram sourceGameX sourceGame
 
 instance : Fintype CPoint := Fintype.ofFinite CPoint
 
@@ -199,16 +198,6 @@ def shareBackend (P : PublicParameter) (seeds : C.Term → HashOutput)
         let value ← shareQuery (.complete ⟨p, hp⟩ target st.2)
         pure (value, st)
       else pure (false, st)
-
-/-- The full compiler outcome; only share metadata remains in the outer state. -/
-def shareRun (prims : Primitives) (A : TsigAdversary C) (x : Keys3 C)
-    (q : ℕ) (s : HiddenKey → Digest) (pads : Point → Digest) :
-    OracleComp (RunSpec C) (CompilerOutcome C) := do
-  let result ← (simulateQ (shareBackend x.1 x.2.1 q s pads)
-    (sourceProgramX prims A x)).run (((compilerInit, 0), fun _ => none, false), false)
-  let view ← shareQuery (C := C) .view
-  pure (result.1, merged x.2.1 result.2.1 view.1)
-
 
 open scoped BigOperators
 

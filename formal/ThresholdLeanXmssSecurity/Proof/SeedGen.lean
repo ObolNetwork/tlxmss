@@ -8,8 +8,7 @@ import XmssSecurity.Proof.EvalDistEq
 /-!
 # The seed generation
 
-This module holds the setup of a ceremony and the honest run of `seedGen`.
-`SeedGenCompletenessStatement` follows from the honest run. `Proof/SeedGenGames.lean` holds the games
+This module holds the setup of a ceremony and the honest run of `seedGen`. `Proof/SeedGenGames.lean` holds the games
 of the security proof.
 -/
 
@@ -544,100 +543,6 @@ theorem simulateQ_fixedLocal_seedGenDerivations (h : Query C → HashOutput) (pa
   rw [seedGenDerivations, simulateQ_fixedLocal_liftComp, D_mapM]
   simp [D_hashQuery]
 
-/-- The honest seed generation gives the keys from fresh derivations. -/
-theorem evalDist_seedGen_derivations :
-    (simulateQ (localAnswer prims) (OverPermutation.sequenceFin (fun _ => liftComp sampleParts (LocalSpec C)) >>=
-        seedGenRest (E := E))).run' ∅ =ᵈ
-      (simulateQ (localAnswer prims) (OverPermutation.sequenceFin (fun _ => liftComp sampleParts (LocalSpec C)) >>=
-        fun parts => seedGenDerivations parts >>= fun values => pure fun i => some (keysFromValues values i))).run' ∅ := by
-  refine (evalDist_run'_bind_congr prims _ (seedGenRest (E := E))
-    (fun parts => seedGenDerivations parts >>= fun _ => seedGenRest (E := E) parts) ∅
-    fun p _ => (evalDist_run'_prepend prims (seedGenDerivations p.1) _ _).symm).trans ?_
-  refine evalDist_run'_bind_congr prims _ (fun parts => seedGenDerivations parts >>= fun _ => seedGenRest (E := E) parts)
-    (fun parts => seedGenDerivations parts >>= fun values => pure fun i => some (keysFromValues values i)) ∅
-    fun p hp => ?_
-  refine evalDist_run'_bind_congr prims (seedGenDerivations p.1) (fun _ => seedGenRest (E := E) p.1)
-    (fun values => pure fun i => some (keysFromValues values i)) p.2 fun q hq => ?_
-  have hp0 := (localRun_support _ ∅ p hp).2.1 (noMpc_empty)
-  obtain ⟨_, hq0, hqv⟩ := localRun_support _ p.2 q hq
-  rw [simulateQ_pure, StateT.run'_eq, StateT.run'_eq]
-  erw [StateT.run_pure, map_pure]
-  refine evalDist_eq_pure_of_support _ _ fun y hy => ?_
-  rw [support_map] at hy
-  obtain ⟨z, hz, rfl⟩ := hy
-  obtain ⟨hle, hz0, hzv⟩ := localRun_support _ q.2 z hz
-  have hnz := hz0 (hq0 hp0)
-  have hagree := agrees_hashOf prims hnz
-  have hk := hzv _ (good_hashOf prims z.2) hagree
-  have hv := hqv _ (good_hashOf prims z.2) (hagree.mono hle)
-  rw [simulateQ_fixedLocal_seedGenRest, support_pure, Set.mem_singleton_iff] at hk
-  rw [simulateQ_fixedLocal_seedGenDerivations, support_pure, Set.mem_singleton_iff] at hv
-  show z.1 = fun i => some (keysFromValues q.1 i)
-  rw [hk, hv]
-  funext i
-  rw [keysFromValues_map]
-
-/-- Distinct fresh inputs of `H` give independent uniform outputs. -/
-theorem evalDist_fresh_mapM (qs : List (Query C)) :
-    ∀ (s : HashCache C), qs.Nodup → (∀ q ∈ qs, s q = none) → (∀ q ∈ qs, ¬ IsFixed q) →
-      (simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) (qs.mapM hashQuery)).run' s =ᵈ
-        (qs.mapM fun _ => $ᵗ HashOutput) := by
-  induction qs with
-  | nil => intro s _ _ _; simp
-  | cons q qs ih =>
-    intro s hnd hfresh hfix
-    have hq : (simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) (hashQuery q)) = hashAnswer prims q :=
-      (simulateQ_query _ _).trans (id_map _)
-    rw [List.nodup_cons] at hnd
-    simp only [List.mapM_cons, simulateQ_bind, simulateQ_pure, hq, StateT.run'_eq, StateT.run_bind, map_bind]
-    rw [hashAnswer_of_not_isFixed prims (hfix q (List.mem_cons_self ..)), OracleSpec.randomOracle,
-      QueryImpl.withCaching_run_none _ (hfresh q (List.mem_cons_self ..)), bind_map_left]
-    refine EvalDistEq.bind_right _ fun u => ?_
-    simp only [StateT.run_pure, map_pure]
-    have hne : ∀ q' ∈ qs, q' ≠ q := fun q' hq' e => hnd.1 (e ▸ hq')
-    have := ih (s.cacheQuery q u) hnd.2 (fun q' hq' => by
-        rw [QueryCache.cacheQuery_of_ne _ _ (hne q' hq')]
-        exact hfresh q' (List.mem_cons_of_mem _ hq'))
-      fun q' hq' => hfix q' (List.mem_cons_of_mem _ hq')
-    rw [StateT.run'_eq] at this
-    have e1 : ((simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) (qs.mapM hashQuery)).run
-        (s.cacheQuery q u) >>= fun p => pure (u :: p.1)) = (fun l => u :: l) <$> ((fun p => p.1) <$>
-          (simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) (qs.mapM hashQuery)).run
-            (s.cacheQuery q u)) := by
-      rw [Functor.map_map, map_eq_bind_pure_comp]; rfl
-    have e2 : (qs.mapM (fun _ => $ᵗ HashOutput) >>= fun l => pure (u :: l)) =
-        (fun l => u :: l) <$> qs.mapM (fun _ => $ᵗ HashOutput) := by
-      rw [map_eq_bind_pure_comp]; rfl
-    rw [e1, e2]
-    exact this.map _
-
-theorem run'_localAnswer_liftComp {α : Type} (p : ProbComp α) (s : HashCache C) :
-    (simulateQ (localAnswer prims) (liftComp p (LocalSpec C))).run' s = p := by
-  rw [show simulateQ (localAnswer prims) (liftComp p (LocalSpec C)) =
-      simulateQ (unifFwdImpl (Query C →ₒ HashOutput)) p from
-    QueryImpl.simulateQ_add_liftComp_left (unifFwdImpl (Query C →ₒ HashOutput)) _ p]
-  rw [StateT.run'_eq, unifFwdImpl.simulateQ_run, Functor.map_map]
-  simp
-
-/-- The ideal seed generation with the honest replies gives the keys of `KeyGen'` to every operator. -/
-theorem seedGen_ideal :
-    (simulateQ (localAnswer prims) (simulateQ (replyImpl (fun _ => (Finset.univ : Finset C.Party)))
-        ((FseedGen (C := C)).run noCoalition fun _ => some ()))).run' ∅ =
-      (fun r i => some (r.2.2 i)) <$> prawnsKeyGen (C := C) := by
-  have : simulateQ (replyImpl (C := C) (fun _ => (Finset.univ : Finset C.Party)))
-      ((FseedGen (C := C)).run noCoalition fun _ => some ()) =
-        liftComp ((fun r i => some (r.2.2 i)) <$> prawnsKeyGen (C := C)) (LocalSpec C) := by
-    unfold FseedGen
-    simp only [simulateQ_bind, simulateQ_replyImpl_liftComp_prob, liftComp_map]
-    rw [map_eq_bind_pure_comp]
-    refine bind_congr fun r => ?_
-    rcases r with ⟨parameter, seeds, keys⟩
-    simp only [simulateQ_replyImpl_leak, pure_bind, simulateQ_pure, Function.comp]
-    congr 1
-    funext i
-    simp [noCoalition]
-  rw [this, run'_localAnswer_liftComp]
-
 theorem liftComp_sequenceFin {α : Type} {n : ℕ} (f : Fin n → ProbComp α) :
     liftComp (OverPermutation.sequenceFin f) (LocalSpec C) = OverPermutation.sequenceFin fun i => liftComp (f i) (LocalSpec C) :=
   simulateQ_sequenceFin _ f
@@ -651,21 +556,6 @@ theorem run'_localAnswer_liftComp_bind {α β : Type} (p : ProbComp α) (k : α 
     QueryImpl.simulateQ_add_liftComp_left (unifFwdImpl (Query C →ₒ HashOutput)) _ p
   rw [simulateQ_bind, hl]
   rw [StateT.run'_eq, StateT.run_bind, unifFwdImpl.simulateQ_run, bind_map_left, map_bind]
-  rfl
-
-/-- The real seed generation as a computation that samples the parts and then queries the derivations. -/
-theorem seedGen_real :
-    (simulateQ (localAnswer prims) (OverPermutation.sequenceFin (fun _ => liftComp sampleParts (LocalSpec C)) >>=
-        fun parts => seedGenDerivations parts >>= fun values => pure fun i => some (keysFromValues values i))).run' ∅ =
-      OverPermutation.sequenceFin (fun _ => sampleParts (C := C)) >>= fun parts =>
-        (fun values (i : C.Party) => some (keysFromValues (C := C) values i)) <$>
-          (simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) ((seedGenInputs parts).mapM hashQuery)).run' ∅ := by
-  rw [← liftComp_sequenceFin, run'_localAnswer_liftComp_bind]
-  refine bind_congr fun parts => ?_
-  rw [seedGenDerivations, simulateQ_bind, simulateQ_localAnswer_liftComp, StateT.run'_eq, StateT.run'_eq,
-    StateT.run_bind, map_bind, Functor.map_map]
-  simp only [simulateQ_pure, StateT.run_pure, map_pure]
-  rw [map_eq_bind_pure_comp]
   rfl
 
 end SeedGenRun
@@ -1037,54 +927,6 @@ theorem evalDist_keysFromValues (parts : C.Party → Parts C) :
         rfl
     _ =ᵈ _ := htrunc.bind fun parameter => hterms.bind fun seeds => hpairs.bind_left _
 
-/-- `SeedGenCompletenessStatement`. An honest seed generation gives the keys of `F_seedGen`, except when two
-derived keys of one kind have the same parts. -/
-theorem seedGenCompleteness (prims : Primitives) : SeedGenCompletenessStatement (C := C) (E := E) prims := by
-  unfold SeedGenCompletenessStatement
-  rw [completes_iff]
-  intro x _
-  set P := OverPermutation.sequenceFin (fun _ : C.Party => sampleParts (C := C))
-  set F := fun parts => (fun values (i : C.Party) => some (keysFromValues values i)) <$>
-    (simulateQ (hashAnswer (C := C) prims + prgAnswer (C := C) prims) ((seedGenInputs parts).mapM hashQuery)).run' ∅
-  set G := (fun r (i : C.Party) => some (r.2.2 i)) <$> prawnsKeyGen (C := C)
-  have hreal : (simulateQ (localAnswer prims) (honestStart (fun i => (fun i (_ : Unit) =>
-      (seedGen i : PartyM C E RealSpec (Keys C))) i (x i)) >>=
-        honestRounds noFunctionality (fun l => l.elim) setupRounds)).run' ∅ =ᵈ (P >>= F) := by
-    refine ((sameRun_seedGen (E := E) prims).run'_eq).trans ((evalDist_seedGen_derivations prims).trans ?_)
-    rw [seedGen_real]
-  have hideal : (simulateQ (localAnswer prims) (simulateQ (replyImpl (fun _ => (Finset.univ : Finset C.Party)))
-      ((FseedGen (C := C)).run noCoalition fun i => some (x i)))).run' ∅ =ᵈ (P >>= fun _ => G) := by
-    rw [seedGen_ideal]
-    exact (OracleComp.EvalDistEq.bind_const P G).symm
-  have hgood : ∀ parts, ¬ ¬ (seedGenInputs parts).Nodup → F parts =ᵈ G := by
-    intro parts hnd
-    rw [not_not] at hnd
-    simp only [F, G]
-    exact ((evalDist_fresh_mapM prims _ ∅ hnd (fun _ _ => rfl)
-      (fun q hq => by
-        simp only [seedGenInputs, List.mem_cons, List.mem_append, List.mem_map] at hq
-        rcases hq with rfl | ⟨T, -, rfl⟩ | ⟨p, -, rfl⟩ <;> rintro ⟨_, h, _⟩ <;> cases h)).map _).trans
-      (evalDist_keysFromValues parts)
-  have hbound := probEvent_seedGen_collision (C := C)
-  rw [Fintype.card_bitVec] at hbound
-  let : MeasurableSpace (C.Party → Option (Keys C)) := ⊤
-  calc measureTVDist _ _ = measureTVDist (P >>= F) (P >>= fun _ => G) := by
-        unfold measureTVDist
-        rw [hreal.evalDist_eq, hideal.evalDist_eq]
-    _ ≤ (Pr{let parts ← P}[¬ (seedGenInputs parts).Nodup]).toReal :=
-        measureTVDist_bind_left_le_prEvent_of_evalDistEq P F (fun _ => G) _ hgood
-    _ ≤ ((((Fintype.card C.Term ^ 2 + Fintype.card C.Pair ^ 2 : ℕ) : ℝ≥0∞) *
-          ((2 ^ 256 : ℕ) : ℝ≥0∞)⁻¹)).toReal :=
-        ENNReal.toReal_mono (ENNReal.mul_ne_top (by simp) (by simp)) hbound
-    _ = ((Fintype.card C.Term ^ 2 + Fintype.card C.Pair ^ 2 : ℕ) : ℝ) / 2 ^ 256 := by
-        rw [ENNReal.toReal_mul, ENNReal.toReal_inv, ENNReal.toReal_natCast, ENNReal.toReal_natCast, div_eq_mul_inv]
-        norm_num
-    _ ≤ derivedKeyCollision C := by
-        unfold derivedKeyCollision termCount
-        gcongr
-        · rw [card_term]
-        · exact card_pair_le C
-
 end SeedGenCompleteness
 
 end ThresholdLeanXmssSecurity
@@ -1117,7 +959,3 @@ theorem seedGenUniform_update_bind {Ω α : Type} [Finite Ω] [DecidableEq Ω]
   exact evalDistEq_uniformSample_bind_update (R := HashOutput) q k
 
 end ThresholdLeanXmssSecurity
-
-/-- info: 'ThresholdLeanXmssSecurity.seedGenCompleteness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.seedGenCompleteness

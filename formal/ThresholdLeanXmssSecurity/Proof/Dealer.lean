@@ -2,10 +2,10 @@ import ThresholdLeanXmssSecurity.Proof.Tree
 import ThresholdLeanXmssSecurity.Proof.Signing
 
 /-!
-# The dealer of `F_tree`
+# The dealer of a tree
 
-`DealerTreeCorrectnessStatement` and `DealerTreeSuccessStatement`. When the circuits compute `Th`, the dealer of
-`F_tree` evaluates each job as `referenceJob` does, because the inputs of `Th` that the MPC
+When the circuits compute `Th`, the dealer
+`dealerCeremony` evaluates each job as `referenceJob` does, because the inputs of `Th` that the MPC
 evaluates are fixed and never cached. The batches keep the order of the jobs. So the dealer and
 `referenceTree` give the same tree and the same cache, and the success bound follows from the
 randomizer search of the bottom tree.
@@ -349,13 +349,6 @@ theorem localRun_liftComp {α : Type} (oa : OracleComp (RoSpec C) α) (s : HashC
 
 end DealerProof
 
-/-- When the circuits compute `Th`, the dealer of `F_tree` gives `referenceTree` with the PRF values
-of the seeds, with the same distribution of the tree and of the next cache. -/
-theorem dealerTreeCorrectness (prims : Primitives) (circuits : Circuits) (settings : Settings) (C : Committee) :
-    DealerTreeCorrectnessStatement prims circuits settings C := by
-  intro hc hsize parameter seeds top tree cache
-  rw [localRun_liftComp, localRun_liftComp, roRun_dealer prims circuits settings hc hsize]
-
 /-! ## The dealer succeeds except for the randomizer search -/
 
 section Success
@@ -395,49 +388,6 @@ theorem roRun_map {α β : Type} (f : α → β) (oa : OracleComp (RoSpec C) α)
   rw [Function.comp, roRun_pure]
   rfl
 
-/-- The run of the dealer in `DealerTreeSuccessStatement` is `refSuccessRun`. -/
-theorem roRun_dealerSuccess (hc : CircuitsCompute circuits prims.Th) (hsize : 0 < settings.batchSize)
-    (parameter : PublicParameter) (seeds : C.Term → HashOutput) (b : Fin (2 ^ layerHeight)) :
-    roRun prims (do
-        let (output, _) ← dealerCeremony circuits settings parameter seeds emptyTop .top
-        let some top := TreeOutput.topTree output | pure none
-        Prod.fst <$> dealerCeremony circuits settings parameter seeds top (.bottom b)) ∅ =
-      roRun prims (refSuccessRun parameter seeds b) ∅ := by
-  unfold refSuccessRun
-  rw [roRun_bind, roRun_bind, ← roRun_dealer prims circuits settings hc hsize, roRun_map, bind_map_left]
-  refine bind_congr fun p => ?_
-  rcases p with ⟨⟨output, log⟩, s'⟩
-  dsimp only
-  cases TreeOutput.topTree output with
-  | none => rfl
-  | some top => exact roRun_dealer prims circuits settings hc hsize _ _ _ _ _
-
-theorem pr_runWorld_free {α : Type} (oa : OracleComp (RoSpec C) α) (p : α → Prop) :
-    Pr{let r ← runWorld prims (free (liftComp oa (LocalSpec C)))}[p r.1] = Pr{let z ← roRun prims oa ∅}[p z.1] := by
-  rw [runWorld, StateT.run'_eq, world_lift_run, Functor.map_map]
-  erw [prEvent_map]
-
 end Success
-
-/-- When the circuits compute `Th`, the dealer of `F_tree` gives the top tree and then bottom tree
-`b`, except when the randomizer search of its top signature fails. -/
-theorem dealerTreeSuccess (prims : Primitives) (circuits : Circuits) (settings : Settings) (C : Committee) :
-    DealerTreeSuccessStatement prims circuits settings C := by
-  intro hc hsize parameter seeds b
-  have hfin : (1 - codewordP) ^ randomizerAttemptLimit ≠ ⊤ :=
-    ENNReal.pow_ne_top (ne_top_of_le_ne_top ENNReal.one_ne_top tsub_le_self)
-  rw [← toReal_failure]
-  refine ENNReal.toReal_mono hfin ?_
-  rw [pr_runWorld_free prims _ (fun r => r = none)]
-  erw [roRun_dealerSuccess prims circuits settings hc hsize]
-  exact refSuccess_fail prims parameter seeds b
-
-/-- info: 'ThresholdLeanXmssSecurity.dealerTreeCorrectness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms dealerTreeCorrectness
-
-/-- info: 'ThresholdLeanXmssSecurity.dealerTreeSuccess' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms dealerTreeSuccess
 
 end ThresholdLeanXmssSecurity

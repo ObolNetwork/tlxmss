@@ -714,48 +714,6 @@ theorem compilerPotential_eq_sum (P : PublicParameter) (q : ℕ) (st : CompilerB
   simp only [compilerPotential, live, Bool.false_eq_true, ite_false,
     SigningLane2Proof.lane2Potential, ite_eq_left hk, viewSum, SigningLane2Proof.lane2Sum]
 
-/-- Stopping can only decrease the scaled compensated sum. -/
-theorem compilerPotential_le_sum (P : PublicParameter) (q : ℕ) (st : CompilerBackend C × ℕ)
-    (hk : st.2 ≤ q) :
-    compilerPotential P q st ≤ viewSum P q (compilerView st.1, st.2) *
-      ((2 ^ 128 : ℝ≥0∞) * 2 ^ 128)⁻¹ := by
-  cases live : st.1.trace.2 with
-  | false => exact (compilerPotential_eq_sum P q st live hk).le
-  | true => simp only [compilerPotential, live, ite_true]; exact zero_le
-
-/-- Once the next count exceeds the cap, every counted successor has zero potential. -/
-theorem compilerPotential_over_cap (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (t : DeferredQuery C) (counted : deferredCounted t)
-    (st : CompilerBackend C × ℕ) (over : q ≤ st.2) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 = 0 := by
-  apply tsum_eq_zero_iff.mpr
-  intro r
-  by_cases hr : r ∈ support ((countImpl (compilerImpl P seeds) deferredCounted t).run st)
-  · have count := SigningLane2Proof.countImpl_support_count (compilerImpl P seeds) deferredCounted t st r hr
-    have past : ¬ r.2.2 ≤ q := by rw [count, ite_eq_left counted]; omega
-    simp only [compilerPotential, SigningLane2Proof.lane2Potential, ite_eq_right past, ite_self, mul_zero]
-  · simp [prEvent_eq_zero_of_not_mem_support _ hr]
-
-/-- The count tick and stopping are harmless when bounding by the previous-count sum. -/
-theorem counted_potential_le_previousSum (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (t : DeferredQuery C) (counted : deferredCounted t)
-    (st : CompilerBackend C × ℕ) (within : st.2 ≤ q) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 ≤
-      (∑' r, Pr{let z ← (compilerImpl P seeds t).run st.1}[z = r] *
-        viewSum P q (compilerView r.2, st.2)) * ((2 ^ 128 : ℝ≥0∞) * 2 ^ 128)⁻¹ := by
-  simp only [countImpl, StateT.run_mk]
-  rw [OracleComp.tsum_prEvent_map_mul]
-  simp only [ite_eq_left counted]
-  rw [← ENNReal.tsum_mul_right]
-  apply tsum_le_tsum
-  intro r
-  dsimp only
-  rw [mul_assoc]
-  exact mul_le_mul_right ((compilerPotential_tick P q r.2 st.2).trans
-    (compilerPotential_le_sum P q (r.2, st.2) within)) _
-
 /-- At a fresh canonical base, the expectation of the previous-count sum does not increase. -/
 theorem fresh_base_sum_le (prims : Primitives) (publicKey : XmssSecurity.PublicKey)
     (P : PublicParameter) (seeds : C.Term → HashOutput) (q : ℕ) (hq : q < 2 ^ 127)
@@ -788,27 +746,6 @@ theorem fresh_base_sum_le (prims : Primitives) (publicKey : XmssSecurity.PublicK
     rw [← count]
   rw [eq]
   exact viewSum_sign publicKey P q hq ⟨e, message⟩ (compilerView st.1, st.2) inv
-
-/-- A counted step with unchanged live views cannot increase the stopped potential. -/
-theorem compilerPotential_same_live_view (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (t : DeferredQuery C) (counted : deferredCounted t)
-    (st : CompilerBackend C × ℕ) (live : st.1.trace.2 = false)
-    (same : ∀ r ∈ support ((compilerImpl P seeds t).run st.1),
-      r.2.trace.2 = false → compilerView r.2 = compilerView st.1) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st := by
-  apply XmssSecurity.Ghost.tsum_le_of_support
-  intro r hr
-  simp only [countImpl, StateT.run_mk, support_map, Set.mem_image] at hr
-  obtain ⟨a, ha, eq⟩ := hr
-  rw [← eq]
-  cases after : a.2.trace.2 with
-  | true => simp only [compilerPotential, after, ite_true]; exact zero_le
-  | false =>
-    have view := same a ha after
-    rw [compilerPotential_congr P q _ (st.1, st.2 + 1) view
-      (after.trans live.symm) (by simp [counted])]
-    exact compilerPotential_tick P q st.1 st.2
 
 /-- A non-message query without a base trigger preserves the whole compiler view. -/
 theorem compiler_hash_other_view (P : PublicParameter) (seeds : C.Term → HashOutput)
@@ -877,89 +814,6 @@ theorem compiler_message_sum_le (prims : Primitives) (publicKey : XmssSecurity.P
     cost.trans (by split_ifs <;> simp)
   simpa only [mul_one] using mul_le_mul_right bounded (2 ^ 128 : ℝ≥0∞)
 
-/-- Within the cap, stopping only decreases the next-state scaled sum. -/
-theorem counted_potential_le_nextSum (P : PublicParameter) (seeds : C.Term → HashOutput)
-    (q : ℕ) (t : DeferredQuery C) (counted : deferredCounted t)
-    (st : CompilerBackend C × ℕ) (room : st.2 < q) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-      compilerPotential P q r.2 ≤
-      (∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted t).run st}[z = r] *
-        viewSum P q (compilerView r.2.1, r.2.2)) * ((2 ^ 128 : ℝ≥0∞) * 2 ^ 128)⁻¹ := by
-  rw [← ENNReal.tsum_mul_right]
-  apply tsum_le_tsum
-  intro r
-  dsimp only
-  rw [mul_assoc]
-  by_cases run : r ∈ support ((countImpl (compilerImpl P seeds) deferredCounted t).run st)
-  · have count := SigningLane2Proof.countImpl_support_count (compilerImpl P seeds) deferredCounted t st r run
-    exact mul_le_mul_right (compilerPotential_le_sum P q r.2 (by rw [count, ite_eq_left counted]; omega)) _
-  · simp only [prEvent_eq_zero_of_not_mem_support _ run, zero_mul, le_refl]
-
-/-- A message query pays at most one inverse digest space in stopped potential. -/
-theorem compilerPotential_message (prims : Primitives) (publicKey : XmssSecurity.PublicKey)
-    (P : PublicParameter) (seeds : C.Term → HashOutput) (q : ℕ) (hq : q < 2 ^ 127)
-    (input : HashInput) (message : IsMsg input) (st : CompilerBackend C × ℕ)
-    (inv : XmssSecurity.Ghost.Inv (laneKey P) (compilerView st.1, st.2))
-    (live : st.1.trace.2 = false) (room : st.2 < q) :
-    ∑' r, Pr{let z ← (countImpl (compilerImpl P seeds) deferredCounted (.hash (.hash input))).run st}[z = r] *
-      compilerPotential P q r.2 ≤ compilerPotential P q st + (2 ^ 128 : ℝ≥0∞)⁻¹ := by
-  refine (counted_potential_le_nextSum P seeds q (.hash (.hash input)) trivial st room).trans ?_
-  refine (mul_le_mul_left (compiler_message_sum_le prims publicKey P seeds q hq input message st inv room) _).trans ?_
-  rw [compilerPotential_eq_sum P q st live room.le, add_mul]
-  refine add_le_add le_rfl ?_
-  have hzero : (2 ^ 128 : ℝ≥0∞) ≠ 0 := by norm_num
-  have htop : (2 ^ 128 : ℝ≥0∞) ≠ ⊤ := by norm_num
-  rw [ENNReal.mul_inv (Or.inl hzero) (Or.inl htop), ← mul_assoc,
-    ENNReal.mul_inv_cancel hzero htop, one_mul]
-
-/-- The fixed compiler satisfies the complete stopped-potential step contract. -/
-theorem compilerPotentialStep (prims : Primitives) : CompilerPotentialStep (C := C) := by
-  apply compilerPotentialStep_iff_hashInput.mpr
-  intro x q hq input st reachable live
-  by_cases room : st.2 < q
-  · have inv := reachable_ghostInv prims x.1 x.2.1 st reachable live
-    by_cases message : IsMsg input
-    · have side : ¬ deferredInputSide (C := C) x.1 (.hash (.hash input)) := by
-        simp only [deferredInputSide, deferredCandidate,
-          hiddenCandidate_none_of_isMsg x.1 input message, Option.isSome_none,
-          Bool.false_eq_true, not_false_eq_true]
-      rw [ite_eq_left ⟨⟨trivial, room⟩, side⟩]
-      exact compilerPotential_message prims ⟨0, x.1⟩ x.1 x.2.1 q hq input message st inv live room
-    · suffices step : ∑' r, Pr{let z ← ((countImpl (compilerImpl x.1 x.2.1) deferredCounted
-          (.hash (.hash input))).run st)}[z = r] * compilerPotential x.1 q r.2 ≤
-          compilerPotential x.1 q st from step.trans le_self_add
-      by_cases trigger : ∃ e, SigningGuessProof.RandomizerCached x.2.1 st.1.data.cache e ∧
-          BaseCall x.1 e (SigningGuessProof.cachedRandomizer x.2.1 st.1.data.cache e)
-            (compilerSigning st.1) (.inr (.inr (.inl (.hash input))))
-      · obtain ⟨e, hprf, base⟩ := trigger
-        obtain ⟨m, bound, canonical⟩ := base_call_query x.1
-          (SigningGuessProof.cachedRandomizer x.2.1 st.1.data.cache e)
-          (compilerSigning st.1) (.hash input) e base
-        cases cached : st.1.data.cache (.hash (randomizerInput x.1 bottomLayer e
-            (SigningGuessProof.cachedRandomizer x.2.1 st.1.data.cache e) (littleEndianBytes 32 m))) with
-        | none =>
-          refine (counted_potential_le_previousSum x.1 x.2.1 q (.hash (.hash input))
-            trivial st room.le).trans ?_
-          rw [compilerPotential_eq_sum x.1 q st live room.le]
-          exact mul_le_mul_left (fresh_base_sum_le prims ⟨0, x.1⟩ x.1 x.2.1 q hq st inv
-            e m hprf bound cached (.hash input) canonical) _
-        | some answer =>
-          apply compilerPotential_same_live_view x.1 x.2.1 q (.hash (.hash input)) trivial st live
-          intro r run nextLive
-          by_cases recorded : e ∈ st.1.trace.1.leafIndices
-          · exact compiler_traced_base_view x.1 x.2.1 st.1
-              (CompilerReachable.entryBases x.1 x.2.1 st reachable).1
-              (reachable_entryTrials x.1 x.2.1 st reachable) e m hprf bound recorded
-              (.hash input) canonical r run
-          · have stale := compiler_stale_base x.1 x.2.1 st.1 e m hprf bound answer cached
-              recorded (.hash input) canonical r run
-            exact False.elim (Bool.false_ne_true (nextLive.symm.trans stale))
-      · apply compilerPotential_same_live_view x.1 x.2.1 q (.hash (.hash input)) trivial st live
-        intro r run _
-        exact compiler_hash_other_view x.1 x.2.1 input message st.1 trigger r run
-  · rw [compilerPotential_over_cap x.1 x.2.1 q (.hash (.hash input)) trivial st (by omega)]
-    exact zero_le
-
 end ThresholdLeanXmssSecurity.SigningCompilerPotential
 
 /-- info: 'ThresholdLeanXmssSecurity.SigningCompilerPotential.EntryTrials.mono' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -1018,10 +872,3 @@ end ThresholdLeanXmssSecurity.SigningCompilerPotential
 #guard_msgs (whitespace := lax) in
 #print axioms ThresholdLeanXmssSecurity.SigningCompilerPotential.viewSum_sign
 
-/-- info: 'ThresholdLeanXmssSecurity.SigningCompilerPotential.compilerPotential_message' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningCompilerPotential.compilerPotential_message
-
-/-- info: 'ThresholdLeanXmssSecurity.SigningCompilerPotential.compilerPotentialStep' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.SigningCompilerPotential.compilerPotentialStep

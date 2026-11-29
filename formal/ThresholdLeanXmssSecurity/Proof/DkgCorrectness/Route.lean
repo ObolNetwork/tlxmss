@@ -75,12 +75,6 @@ def RunReadyL (budget : StartBudget) (D : C.Coalition) {σ : Type} (s : RealStat
   RunReady prims budget D s world ∧ HiddenProvenance D world
 
 omit [Fintype E] [DecidableEq E] [Field E] [Algebra Bit E] in
-/-- `RunReadyL` gives `RunReady`. -/
-theorem runReady_of_runReadyL {budget : StartBudget} {D : C.Coalition} {σ : Type} {s : RealState C σ}
-    {world : StreamState C} (h : RunReadyL prims budget D s world) : RunReady prims budget D s world :=
-  h.1
-
-omit [Fintype E] [DecidableEq E] [Field E] [Algebra Bit E] in
 /-- A ready start is within the ledger of its budget. -/
 theorem ledgerFits_of_runReady {budget : StartBudget} {D : C.Coalition} {σ : Type} {s : RealState C σ}
     {world : StreamState C} (h : RunReady prims budget D s world) : LedgerFits budget world :=

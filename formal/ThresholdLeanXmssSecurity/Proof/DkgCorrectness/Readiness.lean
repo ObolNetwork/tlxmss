@@ -1,4 +1,4 @@
-import ThresholdLeanXmss.Ideal
+import ThresholdLeanXmssSecurity.Base.Functionalities
 import ThresholdLeanXmss.Scheme
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.Hops
 import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.Walk

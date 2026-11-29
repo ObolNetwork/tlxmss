@@ -81,12 +81,6 @@ def seedGenSimulator (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty) :
     Simulator (C := C) (WorldSpec C) Unit (PublicParameter × (C.Party → Option (Keys C))) (Finset C.Party) A.State :=
   setupSimulator .seedGen seedGenWith (fun l => (l.1, fun j => (l.2 j).map fun k => ⟨k.seed, k.pairKey⟩)) D A
 
-/-- The simulator of the PRSS setup. It programs the corrupt term keys and pair keys of
-`F_prssKeys`, and no `P`. -/
-def prssSetupSimulator (D : C.Coalition) (A : Adversary C E Unit PEmpty PEmpty) :
-    Simulator (C := C) (WorldSpec C) Unit (C.Party → Option (PrssKeys C)) (Finset C.Party) A.State :=
-  setupSimulator .prss prssSetupWith (fun corrupt => (0, corrupt)) D A
-
 /-- The streams of one call under the keys that the coalition knows and an honest receiver holds, at
 the `count` positions. The terms have a corrupt holder and a holder that is an honest receiver.
 Pair stream `(j, i)` is the stream of a corrupt operator `j` and an honest receiver `i`. -/
@@ -143,31 +137,13 @@ variable (prims : Primitives)
 each pair of a corrupt and an honest operator. -/
 def seedGenOverhead (C : Committee) : ℕ := 1 + termCount C + C.n ^ 2
 
-/-- The programming queries of `prssSetupSimulator`, at most one for each term and one for each pair
-of a corrupt and an honest operator. -/
-def prssSetupOverhead (C : Committee) : ℕ := termCount C + C.n ^ 2
-
 /-- The seed generation securely computes `F_seedGen` with selective abort against a static coalition, with the
 simulator `seedGenSimulator`. GL05 gives the notion and CDG+18 gives the observation, the extraction
-and the programming, but the setup argument and its bound are an adaptation of this project. -/
+and the programming, but the setup argument and its bound are an adaptation of this project. In the
+game, the vote of the seed generation (`voteRound`) follows the protocol. -/
 def SeedGenSecurityStatement (C : Committee) (E : Type) : Prop :=
   SimulatedBy prims (fun i (_ : Unit) => (seedGen i : PartyM C E RealSpec (Keys C))) setupRounds FseedGen
     (fun _ _ => True) seedGenSimulator (seedGenOverhead C) fun _ _ _ _ _ q => seedGenHashError C q
-
-/-- The PRSS setup of a ceremony securely computes `F_prssKeys` with selective abort against a static
-coalition, on the real network, with the simulator `prssSetupSimulator`. The error is
-`(q + prssSetupSecrets C)² / 2^256`. GL05 gives the notion and CDG+18 gives the observation, the
-extraction and the programming, but the setup argument and its bound are an adaptation of this project.
-
-* It has the form of `SeedGenSecurityStatement`. The PRSS setup is the seed generation protocol with
-  the phase `.prss`. `sampleParts` samples the field `parameter` in both phases. The PRSS setup does
-  not reveal this field, derives no `P` from it and does not hash it in the echo.
-* The claim is for one setup from the empty hash cache. A bottom tree runs two setups
-  (`new_bottom_tree` of `src/dkg.rs`), and the second starts from a cache with `.prss` cells of the
-  first. This claim does not cover the second setup. -/
-def PrssSetupSecurityStatement (C : Committee) (E : Type) : Prop :=
-  SimulatedBy prims (fun i (_ : Unit) => (prssSetup i : PartyM C E RealSpec (PrssKeys C))) setupRounds FprssKeys
-    (fun _ _ => True) prssSetupSimulator (prssSetupOverhead C) fun _ _ _ _ _ q => prssSetupHashError C q
 
 end SetupClaims
 

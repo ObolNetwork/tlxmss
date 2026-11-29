@@ -41,9 +41,6 @@ and its R1 monitor on the joint run.
 * `trialFresh_risk_sum_le` shows that a trial costs nothing. It is the sign branch of
   `fresh_risk_sum_le` with `CappedEncodingMonitor.uniformDigest_sign_bonus_sum_le`.
   `monitoredOracle_run_risk_le` lifts it to a grind with `XmssSecurity.expectedFinal_le`.
-* `PotStep` is the step of the potential in expectation, with the keyed calls of the log as cost.
-  `potStep_monitoredWorld` gives it for one world call, and `potStep_flatWith` lifts it to the flat
-  run.
 
 ## The split
 
@@ -554,81 +551,6 @@ theorem tsum_probOutput_mul_const_add {α : Type} (mx : ProbComp α) (c : ℝ≥
   simp only [mul_add]
   rw [tsum_add, ENNReal.tsum_mul_right, OracleComp.tsum_prEvent_eq_one, one_mul]
 
-/-- The keyed calls of a log. -/
-def logKeyed (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) (log : QueryLog (WorldSpec C)) : ℕ :=
-  (log.map fun entry => keyedCost keyOf entry.1).sum
-
-theorem logKeyed_logQuery (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (log : QueryLog (WorldSpec C)) (t : (WorldSpec C).Domain) (u : (WorldSpec C).Range t) :
-    logKeyed keyOf (log.logQuery t u) = logKeyed keyOf log + keyedCost keyOf t := by
-  simp [logKeyed, QueryLog.logQuery, QueryLog.singleton]
-
-/-- The pending-risk step of the R1 monitor. Each keyed call of the log pays `2^-128` in
-expectation. The state keeps every cached input seen. -/
-def PotStep (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) {α : Type}
-    (m : StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp α) : Prop :=
-  ∀ p : (SigningHitLaneProof.LoggedState C × Monitor) × σ, CacheSeen p.1.1.1.1 p.1.2 →
-    (∀ z ∈ support (m.run p), CacheSeen z.2.1.1.1.1 z.2.1.2 ∧
-      logKeyed keyOf p.1.1.2 ≤ logKeyed keyOf z.2.1.1.2) ∧
-    ∑' z, Pr{let y ← m.run p}[y = z] * z.2.1.2.risk ≤
-      p.1.2.risk + (2 ^ 128 : ℝ≥0∞)⁻¹ *
-        ∑' z, Pr{let y ← m.run p}[y = z] * ((logKeyed keyOf z.2.1.1.2 - logKeyed keyOf p.1.1.2 : ℕ) : ℝ≥0∞)
-
-theorem potStep_pure (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) {α : Type} (x : α) :
-    PotStep (σ := σ) keyOf (pure x : StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp α) := by
-  intro p hp
-  refine ⟨fun z hz => ?_, ?_⟩
-  · simp only [StateT.run_pure, support_pure, Set.mem_singleton_iff] at hz
-    subst hz
-    exact ⟨hp, le_rfl⟩
-  · simp only [StateT.run_pure, OracleComp.tsum_prEvent_pure_mul]
-    exact le_self_add
-
-theorem potStep_bind (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) {α β : Type}
-    {m : StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp α}
-    {k : α → StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp β}
-    (hm : PotStep keyOf m) (hk : ∀ x, PotStep keyOf (k x)) : PotStep keyOf (m >>= k) := by
-  intro p hp
-  obtain ⟨hms, hmr⟩ := hm p hp
-  refine ⟨fun z hz => ?_, ?_⟩
-  · rw [StateT.run_bind, mem_support_bind_iff] at hz
-    obtain ⟨y, hy, hz⟩ := hz
-    obtain ⟨hy1, hy2⟩ := hms y hy
-    obtain ⟨hz1, hz2⟩ := (hk y.1 y.2 hy1).1 z hz
-    exact ⟨hz1, hy2.trans hz2⟩
-  · set c : ℝ≥0∞ := (2 ^ 128 : ℝ≥0∞)⁻¹
-    set κ := fun q : (SigningHitLaneProof.LoggedState C × Monitor) × σ => logKeyed keyOf q.1.1.2
-    simp only [StateT.run_bind, OracleComp.tsum_prEvent_bind_mul]
-    calc _ ≤ ∑' y, Pr{let z ← m.run p}[z = y] * (y.2.1.2.risk + c * ∑' z, Pr{let w ← (k y.1).run y.2}[w = z] *
-            ((κ z.2 - κ y.2 : ℕ) : ℝ≥0∞)) :=
-          tsum_le_of_support _ _ _ fun y hy => (hk y.1 y.2 (hms y hy).1).2
-      _ = ∑' y, Pr{let z ← m.run p}[z = y] * y.2.1.2.risk + c * ∑' y, Pr{let z ← m.run p}[z = y] *
-            ∑' z, Pr{let w ← (k y.1).run y.2}[w = z] * ((κ z.2 - κ y.2 : ℕ) : ℝ≥0∞) := by
-          simp only [mul_add, tsum_add]
-          congr 1
-          rw [← ENNReal.tsum_mul_left]
-          exact tsum_congr fun y => by ring
-      _ ≤ p.1.2.risk + c * ∑' y, Pr{let z ← m.run p}[z = y] * ((κ y.2 - κ p : ℕ) : ℝ≥0∞) + c * ∑' y, Pr{let z ← m.run p}[z = y] *
-            ∑' z, Pr{let w ← (k y.1).run y.2}[w = z] * ((κ z.2 - κ y.2 : ℕ) : ℝ≥0∞) := by
-          gcongr
-      _ = p.1.2.risk + c * ∑' y, Pr{let z ← m.run p}[z = y] * (((κ y.2 - κ p : ℕ) : ℝ≥0∞) +
-            ∑' z, Pr{let w ← (k y.1).run y.2}[w = z] * ((κ z.2 - κ y.2 : ℕ) : ℝ≥0∞)) := by
-          rw [add_assoc, ← mul_add, ← tsum_add]
-          simp only [mul_add]
-      _ = _ := by
-          congr 2
-          refine tsum_eq_of_support _ _ _ fun y hy => ?_
-          rw [← tsum_probOutput_mul_const_add]
-          refine tsum_eq_of_support _ _ _ fun z hz => ?_
-          have h1 := (hms y hy).2
-          have h2 := ((hk y.1 y.2 (hms y hy).1).1 z hz).2
-          rw [← Nat.cast_add]
-          congr 1
-          change κ y.2 - κ p + (κ z.2 - κ y.2) = κ z.2 - κ p
-          change κ p ≤ κ y.2 at h1
-          change κ y.2 ≤ κ z.2 at h2
-          omega
-
 /-- A world call raises the risk of the R1 monitor by at most `2^-128` at an encoding input, with
 every logged call as a query. -/
 theorem logged_query_risk_le (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
@@ -708,117 +630,7 @@ theorem logged_query_cacheSeen (keyOf : XmssSecurity.HashInput → Option XmssSe
     rw [hw2, hc] at hin
     exact hcov input hin
 
-/-- A world call of the R1 monitor pays `2^-128` for each keyed call, and its grind pays nothing. -/
-theorem potStep_monitoredWorld (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (extra : SigningHitLaneProof.LoggedState C × σ → (WorldSpec C).Domain →
-      SigningHitLaneProof.LoggedState C × σ → OracleComp (Query C →ₒ HashOutput) Unit)
-    (t : (WorldSpec C).Domain) (ht : ¬SigningHitLaneProof.IsProgram t) :
-    PotStep keyOf (monitoredWorld prims keyOf extra t) := by
-  intro p hp
-  have hcarry : ∀ z ∈ support ((carry (SigningCostProof.loggedImpl prims) t).run (p.1.1, p.2)),
-      ∃ r ∈ support ((SigningCostProof.loggedImpl prims t).run p.1.1), z = (r.1, (r.2, p.2)) := by
-    intro z hz
-    simp only [carry, StateT.run_mk, support_map, Set.mem_image] at hz
-    obtain ⟨r, hr, rfl⟩ := hz
-    exact ⟨r, hr, rfl⟩
-  have hfinal : ∀ z ∈ support ((monitoredWorld prims keyOf extra t).run p),
-      CacheSeen z.2.1.1.1.1 z.2.1.2 ∧ logKeyed keyOf z.2.1.1.2 = logKeyed keyOf p.1.1.2 + keyedCost keyOf t := by
-    intro z hz
-    simp only [monitoredWorld, StateT.run_mk, mem_support_bind_iff, support_map, Set.mem_image] at hz
-    obtain ⟨y, hy, v, hv, rfl⟩ := hz
-    obtain ⟨r, hr, rfl⟩ := hcarry y hy
-    refine ⟨monitoredOracle_run_cacheSeen keyOf _ _ (logged_query_cacheSeen prims keyOf t p.1.1 p.1.2 hp ht r hr) v hv,
-      ?_⟩
-    change logKeyed keyOf r.2.2 = _
-    rw [SigningHitLaneProof.loggedImpl_log prims t p.1.1 r hr, logKeyed_logQuery]
-  refine ⟨fun z hz => ⟨(hfinal z hz).1, (hfinal z hz).2 ▸ Nat.le_add_right _ _⟩, ?_⟩
-  have hcost : ∑' z, Pr{let y ← (monitoredWorld prims keyOf extra t).run p}[y = z] *
-      ((logKeyed keyOf z.2.1.1.2 - logKeyed keyOf p.1.1.2 : ℕ) : ℝ≥0∞) = (keyedCost keyOf t : ℝ≥0∞) := by
-    rw [tsum_eq_of_support _ _ (fun _ => (keyedCost keyOf t : ℝ≥0∞) + 0) fun z hz => by
-        rw [(hfinal z hz).2, Nat.add_sub_cancel_left, add_zero],
-      tsum_probOutput_mul_const_add]
-    simp
-  rw [hcost]
-  simp only [monitoredWorld, StateT.run_mk, OracleComp.tsum_prEvent_bind_mul, OracleComp.tsum_prEvent_map_mul]
-  calc _ ≤ ∑' y, Pr{let z ← (carry (SigningCostProof.loggedImpl prims) t).run (p.1.1, p.2)}[z = y] *
-          (queryEntryStep keyOf p.1.2 (hashEntry ⟨t, y.1⟩)).risk := by
-        refine tsum_le_of_support _ _ _ fun y hy => ?_
-        obtain ⟨r, hr, rfl⟩ := hcarry y hy
-        exact monitoredOracle_run_risk_le keyOf _ _
-          (logged_query_cacheSeen prims keyOf t p.1.1 p.1.2 hp ht r hr)
-    _ ≤ _ := by
-        simp only [carry, StateT.run_mk, OracleComp.tsum_prEvent_map_mul]
-        exact logged_query_risk_le prims keyOf t p.1.1 p.1.2 hp ht
-
-theorem potStep_simulateQ_world (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (W : QueryImpl (WorldSpec C) (StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp))
-    (hW : ∀ t, ¬SigningHitLaneProof.IsProgram t → PotStep keyOf (W t)) {α : Type}
-    (oa : OracleComp (WorldSpec C) α) (h : SigningHitProof.ProgramFree oa) : PotStep keyOf (simulateQ W oa) := by
-  classical
-  induction oa using OracleComp.inductionOn with
-  | pure x => exact potStep_pure keyOf x
-  | query_bind t k ih =>
-    have hb := (isQueryBoundP_query_bind_iff SigningHitLaneProof.IsProgram t k 0).mp h
-    have ht : ¬SigningHitLaneProof.IsProgram t := by simpa using hb.1
-    have hk : ∀ u, SigningHitProof.ProgramFree (k u) := by
-      simpa [SigningHitProof.ProgramFree, ht] using hb.2
-    simp only [simulateQ_bind, simulateQ_query, OracleQuery.input_query, OracleQuery.cont_query, id_map]
-    exact potStep_bind keyOf (hW t ht) fun u => ih u (hk u)
-
-theorem potStep_simulateQ (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) {ι : Type}
-    {spec : OracleSpec ι}
-    (V : QueryImpl spec (StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp))
-    (hV : ∀ t, PotStep keyOf (V t)) {α : Type} (oa : OracleComp spec α) : PotStep keyOf (simulateQ V oa) := by
-  induction oa using OracleComp.inductionOn with
-  | pure x => exact potStep_pure keyOf x
-  | query_bind t k ih =>
-    simp only [simulateQ_bind, simulateQ_query, OracleQuery.input_query, OracleQuery.cont_query, id_map]
-    exact potStep_bind keyOf (hV t) ih
-
-theorem potStep_flatWith (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) {ι : Type}
-    {spec : OracleSpec ι} (outer : QueryImpl spec (StateT σ (OracleComp (WorldSpec C))))
-    (hfree : ∀ t s, SigningHitProof.ProgramFree ((outer t).run s))
-    (W : QueryImpl (WorldSpec C) (StateT ((SigningHitLaneProof.LoggedState C × Monitor) × σ) ProbComp))
-    (hW : ∀ t, ¬SigningHitLaneProof.IsProgram t → PotStep keyOf (W t)) (t : spec.Domain) :
-    PotStep keyOf (flatWith outer W t) := by
-  intro p hp
-  obtain ⟨hs, hr⟩ := potStep_simulateQ_world keyOf W hW _ (hfree t p.2) p hp
-  simp only [flatWith, StateT.run_mk, support_map, Set.mem_image, OracleComp.tsum_prEvent_map_mul]
-  refine ⟨?_, hr⟩
-  rintro _ ⟨z, hz, rfl⟩
-  exact hs z hz
-
-theorem potStep_getCarried (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex) :
-    PotStep (C := C) keyOf (getCarried (σ := σ)) := by
-  intro p hp
-  simpa [getCarried] using potStep_pure (C := C) keyOf p.2 p hp
-
 end Potential
-
-section Bound
-
-open SigningPartnerBoundProof ENNReal
-
-variable {C : Committee} (prims : Primitives)
-
-/-- The keyed calls of the log of `loggedRun` in expectation are the expected keyed cost. -/
-theorem expected_logKeyed_le (keyOf : XmssSecurity.HashInput → Option XmssSecurity.LeafIndex)
-    (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    ∑' z, Pr{let y ← SigningCostProof.loggedRun prims A x}[y = z] * (logKeyed keyOf z.2.2 : ℝ≥0∞) ≤
-      SigningGuessProof.sourceExpectedCost prims A x (keyedCost keyOf) := by
-  have h := XmssSecurity.expectedFinal_le (SigningCostProof.loggedImpl prims) (Inv := fun _ => True)
-    (fun _ _ _ _ _ => trivial) (fun s => (logKeyed keyOf s.2 : ℝ≥0∞)) (fun t _ => (keyedCost keyOf t : ℝ≥0∞))
-    (fun t s _ => by
-      rw [tsum_eq_of_support _ _ (fun _ => (logKeyed keyOf s.2 + keyedCost keyOf t : ℝ≥0∞) + 0) fun r hr => by
-          rw [SigningHitLaneProof.loggedImpl_log prims t s r hr, logKeyed_logQuery, add_zero, Nat.cast_add],
-        tsum_probOutput_mul_const_add]
-      simp)
-    (SigningDescentProof.finalRun A x) SigningHitLaneProof.loggedInit trivial
-  have hzero : logKeyed keyOf (SigningHitLaneProof.loggedInit (C := C)).2 = 0 := rfl
-  rw [hzero, Nat.cast_zero, zero_add] at h
-  exact h
-
-end Bound
 
 section Split
 

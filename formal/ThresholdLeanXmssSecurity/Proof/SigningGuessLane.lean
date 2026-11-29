@@ -7,7 +7,7 @@ This file splits the cost of the logged run into digest calls and guess calls. T
 for example `Proof/SigningLaneUnion.lean` and `Proof/SigningGuessProof.lean`, use it.
 
 * The count of the logged run is the sum of the costs of the calls in its log
-  (`loggedRun_count_eq`). It is within the budget `q` (`loggedRun_count_le`).
+  It is within the budget `q` (`loggedRun_count_le`).
 * A call costs one unit as a digest call or as a guess call, and never both (`digestCost_add_guessCost`).
 -/
 
@@ -60,20 +60,6 @@ theorem digestCost_add_guessCost (t : (WorldSpec C).Domain) :
     · exact Nat.zero_le _
   unfold guessCost
   omega
-
-/-- The count of the logged run is the sum of the costs of the calls in its log. -/
-theorem loggedRun_count_eq (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    ∀ r ∈ support (loggedRun prims A x), r.2.1.2 = logCost SeedHitProof.signCost r.2.2 := by
-  unfold loggedRun
-  generalize finalRun A x = oa
-  refine SeedHitProof.support_simulateQ_inv (loggedImpl prims)
-    (fun s => s.1.2 = logCost SeedHitProof.signCost s.2) ?_ oa _ rfl
-  intro t s hs z hz
-  simp only [loggedImpl, StateT.run_mk, support_map, Set.mem_image] at hz
-  obtain ⟨w, hw, rfl⟩ := hz
-  simp only [countImpl, SeedHitProof.withCount, StateT.run_mk, support_map, Set.mem_image] at hw
-  obtain ⟨v, -, rfl⟩ := hw
-  simp [hs, logCost, QueryLog.logQuery, QueryLog.singleton]
 
 set_option maxRecDepth 100000 in
 /-- The count of the logged run is within the budget. -/

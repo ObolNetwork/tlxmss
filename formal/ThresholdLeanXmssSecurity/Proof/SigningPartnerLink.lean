@@ -9,10 +9,9 @@ forgery differs from the selected input `hk.selected`, and both give the same di
 
 `bottomDigestCost` is `digestCost` minus the top digest calls. On a digest call the structural hit
 cost and the commitment cost are zero (`structuralHitCost_zero_digest`, `commitment_not_digest`).
-The top partner charges only top digest calls (`topDigest_rawCost_le`,
-`resolvedTopPartner_bound_topDigest`). So these charged events leave the unit of each bottom digest
-call free. `chargedLane_bound_oneRun` in `SigningLinkPaid` uses this unit for the R1 hit, which
-pays the partner of a fresh selection. The partner of a cached selection does not use this unit.
+The top partner charges only top digest calls (`topDigest_rawCost_le`). So these charged events
+leave the unit of each bottom digest call free for the R1 hit, which pays the partner of a fresh
+selection. The partner of a cached selection does not use this unit.
 It shares the cap of the uncharged lane.
 -/
 
@@ -63,19 +62,6 @@ theorem topDigest_add_bottomDigestCost (x : SigningSecurityProof.Keys3 C) (t : (
     convert SigningGuessProof.topDigest_rawCost_le (C := C) x.1 t
   unfold bottomDigestCost
   omega
-
-/-- The top partner charged to the top digest calls alone. -/
-theorem resolvedTopPartner_bound_topDigest (A : TsigAdversary C) (x : SigningSecurityProof.Keys3 C) :
-    Pr{let r ←
-        SigningDescentProof.exposedRun prims A x}[∃ key, SigningGuessProof.ResolvedTopPartner x key r.2.1] ≤
-      (2 ^ 128 : ℝ≥0∞)⁻¹ * SigningGuessProof.sourceExpectedCost prims A x
-        (SigningGuessProof.rawDomainCost (SigningGuessProof.anyTopDigestInput x.1)) := by
-  convert SigningGuessProof.cachePotential_bound_source prims A x (SigningGuessProof.anyTopDigestInput x.1)
-    (SigningGuessProof.topPartnerPotential x) (fun cache => ∃ key, SigningGuessProof.ResolvedTopPartner x key cache)
-    (SigningGuessProof.topPartnerPotential_zero x)
-    (fun cache he => SigningGuessProof.topPartnerPotential_terminal x cache he)
-    (fun input cache => by convert SigningGuessProof.topPartnerPotential_step x input cache using 3)
-
 
 variable (partner : SigningSecurityProof.Keys3 C → SigningCostProof.Outcome C → Prop)
 

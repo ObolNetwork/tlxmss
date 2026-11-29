@@ -4,7 +4,7 @@ import ThresholdLeanXmssSecurity.Proof.DkgCorrectness.RecordedRun
 # The rounds of an opening on the recorded run
 
 The section `LiveRounds` follows one step of each honest operator on the recorded run (`Reach`,
-`StepReach`, `FreePath`) and states the wait for the open frames (`OpenWait`). The section
+`StepReach`, `FreePath`). The section
 `RecordedOpening` counts the rounds of a recorded batch (`TimedLog`) and gives the place of each
 start and each opening in the log (`WaitAt`). The counts of a batch hold at both places of the
 opening record (`timedLog_recBatchAt`).
@@ -232,40 +232,6 @@ theorem FreePath.record {prog : OracleComp (PartySpec C E (CallSpec PEmpty O)) (
 end Execution
 
 /-! ## The opening of batch `k` in the ghost run -/
-
-section Opening
-
-variable {C : Committee} {E : Type} [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E]
-
-attribute [local instance] inhabitedField
-
-variable (K : Constants C E) (circuits : Circuits) (settings : Settings) (prims : Primitives)
-  (budget : StartBudget)
-
-/-- The depth of the exchange of `OpenRep` of batch `k` of the first ceremony under `parameter`. It
-is the PRSS setup and the rounds of the batches up to `k`, less the last round, which is the round
-of `OpenRep`. It reads only the public data. -/
-def openPos (parameter : PublicParameter) (tree : Tree) (k : ℕ) : ℕ :=
-  setupRounds + (((chunks settings.batchSize (CheckTiming.firstJobs tree)).take (k + 1)).map fun batch =>
-    CheckTiming.exactBatchRounds settings.mode (batch.map (circuits parameter ·.kind))).sum - 1
-
-/-- A leaf of a recorded program before the exchange of `OpenRep` of batch `k`. It is an abort, and
-its record has at most `k` openings. -/
-def OpenLeaf (k : ℕ) (x : Option TreeOutput × Record C E) : Prop :=
-  x.1 = none ∧ (openingsOf x.2).length ≤ k
-
-/-- The exchange of `OpenRep` of batch `k` at operator `j`. The outbox is the message of `OpenRep` of
-the start `b` that each later record holds at index `k`, and each later record that holds an opening
-at index `k` holds the received mail, with no abort frame in it. -/
-def OpenWait (j : C.Party) (k : ℕ) (out : Mail C E)
-    (resume : Mail C E → OracleComp (PartySpec C E RealSpec) (Option TreeOutput × Record C E)) : Prop :=
-  (∃ (b : BatchStart C) (digests : List HashOutput),
-      out = repOutbox K j b.v' (outputsOf b.circuits).length digests ∧
-      ∀ inbox, ∀ x ∈ support (resume inbox), (startsOf x.2)[k]? = some b) ∧
-    ∀ inbox, ∀ x ∈ support (resume inbox), ∀ v inbox', (openingsOf x.2)[k]? = some (v, inbox') →
-      inbox' = inbox ∧ ∀ c, inbox c ≠ some .abort
-
-end Opening
 
 end LiveRounds
 
@@ -531,11 +497,6 @@ theorem length_openingsOf_append (w w' : Record C E) :
   rw [openingsOf_append, List.length_append]
 
 omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
-theorem length_startsOf_event (e : RecEvent C E) :
-    (startsOf [e]).length = match e with | .start _ => 1 | _ => 0 := by
-  cases e <;> rfl
-
-omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
 theorem length_openingsOf_event (e : RecEvent C E) :
     (openingsOf [e]).length = match e with | .opened _ _ => 1 | _ => 0 := by
   cases e <;> rfl
@@ -595,14 +556,6 @@ theorem reach_recBind_left {j : C.Party} {k n : ℕ} {x : RecM C E α} (f : α �
   rcases y with ⟨_ | a, w⟩
   · exact ⟨(none, w), rfl, rfl, hy.2⟩
   · exact absurd hy.1 (by simp)
-
-omit [Fintype E] [DecidableEq E] in
-/-- A map of the result keeps the stable wait. -/
-theorem reach_recMap {j : C.Party} {k n : ℕ} {x : RecM C E α} (g : α → β)
-    (hx : Reach (Stop k) (WaitAt K j k) n x.run.run) :
-    Reach (Stop k) (WaitAt K j k) n (g <$> x).run.run := by
-  rw [map_eq_bind_pure_comp]
-  exact reach_recBind_left K _ hx
 
 omit [Field E] [Fintype E] [DecidableEq E] [Algebra Bit E] in
 /-- Timed recorded parts compose, and their counts add. -/
@@ -927,24 +880,6 @@ theorem reach_recRun (j : C.Party) (keys : Keys C) (jobs : List Job) (k : ℕ)
   exact reach_recBind_left K _
     (reach_recBatches K circuits settings ⟨j, keys, p.1⟩ keys.parameter _ k hk p.2)
 
-omit [Fintype E] [DecidableEq E] in
-/-- The depth of `reach_ceremonyRun` is `openPos`. -/
-theorem openDepth_eq (parameter : PublicParameter) (tree : Tree) (k : ℕ)
-    (hk : k < (chunks settings.batchSize (CheckTiming.firstJobs tree)).length) :
-    setupRounds + ((((chunks settings.batchSize (CheckTiming.firstJobs tree)).take k).map fun batch =>
-        CheckTiming.exactBatchRounds settings.mode (batch.map (circuits parameter ·.kind))).sum +
-        (CheckTiming.exactBatchRounds settings.mode
-          (((chunks settings.batchSize (CheckTiming.firstJobs tree))[k]).map (circuits parameter ·.kind)) - 1)) =
-      openPos circuits settings parameter tree k := by
-  unfold openPos
-  rw [List.take_add_one, List.getElem?_eq_getElem hk, Option.toList_some, List.map_append, List.sum_append,
-    List.map_singleton, List.sum_singleton]
-  have h2 : 2 ≤ CheckTiming.exactBatchRounds settings.mode
-      (((chunks settings.batchSize (CheckTiming.firstJobs tree))[k]).map (circuits parameter ·.kind)) := by
-    unfold CheckTiming.exactBatchRounds
-    omega
-  omega
-
 end Tree
 
 /-! ## The position of the opening in the recorded program -/
@@ -977,7 +912,3 @@ end RecordedOpening
 end ThresholdLeanXmssSecurity.DkgCorrectnessProof
 
 end
-
-/-- info: 'ThresholdLeanXmssSecurity.DkgCorrectnessProof.RecordedOpening.openDepth_eq' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms ThresholdLeanXmssSecurity.DkgCorrectnessProof.RecordedOpening.openDepth_eq
