@@ -606,6 +606,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "clap",
+ "experimental_parallel",
  "experimental_primitives",
  "futures",
  "hex",

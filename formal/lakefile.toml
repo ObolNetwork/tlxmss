@@ -1,24 +1,30 @@
 name = "threshold-lean-xmss-security"
 version = "0.1.0"
-defaultTargets = ["ThresholdLeanXmss", "ThresholdLeanXmssSecurity"]
+defaultTargets = ["ThresholdLeanXmss", "ThresholdLeanXmssProofs"]
 
 [[require]]
 name = "VCVio"
 git = "https://github.com/Verified-zkEVM/VCVio.git"
 rev = "f1e63c780de398fb62206dd5890f27e1ad64e0e6"
 
+# EthLib requires VCVio `v4.36.0`. The VCVio pin above wins, and EthLib builds against it.
 [[require]]
-name = "lean-xmss-security"
-git = "https://github.com/leanEthereum/leanVM.git"
-rev = "fdb317982286422300def1519931e090a5a3d32b"
-subDir = "formal/lean_xmss"
+name = "EthLib"
+git = "https://github.com/ethereum/EthLib"
+rev = "48a333a413f3337a7e463096c6f38a4fee3be8c1"
 
+# The threshold signing scheme with the trusted dealer.
 [[lean_lib]]
 name = "ThresholdLeanXmss"
 
+# The security game, the two claims and their proofs. Lake gives a module to the last library whose
+# roots match it, so this library stays after `ThresholdLeanXmss`.
 [[lean_lib]]
-name = "ThresholdLeanXmssSecurity"
-globs = ["ThresholdLeanXmssSecurity.*"]
-# This linter computes the normal form of the type of each bound variable. It gives no warning in the
-# proofs and costs up to half of the build time of a large module. The editor still runs it.
-weakLeanArgs = ["-Dlinter.constructorNameAsVariable=false"]
+name = "ThresholdLeanXmssProofs"
+roots = ["ThresholdLeanXmss.Proofs"]
+
+# The controls and the test vectors of the signing.
+# They are outside the default targets.
+[[lean_lib]]
+name = "ThresholdLeanXmssTest"
+globs = ["ThresholdLeanXmssTest.+"]

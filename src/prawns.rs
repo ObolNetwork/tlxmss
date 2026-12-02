@@ -111,23 +111,49 @@ pub fn truncated_hash(tag: &Tag, parts: &[&[u8]]) -> Digest {
     tagged_hash(tag, parts)[..16].try_into().unwrap()
 }
 
-/// `Eval` of PRAWNS. It gives the part of this operator for `F(x)` in the quorum `J`, with the
-/// masks of the evaluation context `ec`. The context is the signed message of 32 bytes, so the mask
-/// input has one layout.
-pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], x: &Digest, ec: &[u8]) -> Digest {
+/// The XOR of `H16(PRF || k_T || x)` over the seeds `k_T`. With the seeds of all terms, it is the threshold PRF `F(x)`.
+pub fn prf(seeds: &[Key], x: Digest) -> Digest {
+    let mut inputs = [&PRF[..], &[0; 32], &x].concat().repeat(seeds.len());
+    inputs
+        .chunks_mut(80)
+        .zip(seeds)
+        .for_each(|(input, seed)| input[32..64].copy_from_slice(seed));
+    let mut digests = vec![0; 32 * seeds.len()];
+    keccak256::hash_many(&inputs, 80, &mut digests);
+    digests
+        .chunks(32)
+        .map(|digest| digest[..16].try_into().unwrap())
+        .fold([0; 16], xor)
+}
+
+/// `Eval` of PRAWNS at each `x`. It gives the part of this operator for `F(x)` in the quorum `J`, with the masks of
+/// the evaluation context `ec`. The context is the signed message of 32 bytes, so the mask input has one layout. The
+/// pool of leanVM hashes each chunk of seeds at each `x` as one task.
+pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], xs: &[Digest], ec: &[u8]) -> Vec<Digest> {
     assert_eq!(ec.len(), 32);
     let quorum_bits = quorum.iter().map(|&j| 1u32 << j).sum::<u32>().to_le_bytes();
-    let terms = group
+    let seeds: Vec<Key> = group
         .held(operator.id)
         .into_iter()
         .zip(&operator.sk)
         .filter(|&(k, _)| quorum.iter().find(|&&j| group.holds(j, k)) == Some(&operator.id))
-        .map(|(_, seed)| truncated_hash(PRF, &[seed, x]));
-    let masks = quorum
-        .iter()
-        .filter(|&&j| j != operator.id)
-        .map(|&j| truncated_hash(MASK, &[&operator.k_ij[j], x, ec, &quorum_bits]));
-    terms.chain(masks).fold([0; 16], xor)
+        .map(|(_, seed)| *seed)
+        .collect();
+    let chunks: Vec<&[Key]> = seeds.chunks(parallel::recommended_chunk_size(seeds.len())).collect();
+    let sums = parallel::map_collect(xs.len() * chunks.len(), |task| {
+        prf(chunks[task % chunks.len()], xs[task / chunks.len()])
+    });
+    xs.iter()
+        .zip(sums.chunks(chunks.len()))
+        .map(|(x, sums)| {
+            quorum
+                .iter()
+                .filter(|&&j| j != operator.id)
+                .map(|&j| truncated_hash(MASK, &[&operator.k_ij[j], x, ec, &quorum_bits]))
+                .chain(sums.iter().copied())
+                .fold([0; 16], xor)
+        })
+        .collect()
 }
 
 /// Opens `F` at each `x` among the quorum in one round. Each signer sends its `eval` part to the
@@ -141,7 +167,7 @@ pub async fn combine(
     xs: &[Digest],
     ec: &[u8],
 ) -> Result<Vec<Digest>, String> {
-    let own: Vec<Digest> = xs.iter().map(|x| eval(group, operator, quorum, x, ec)).collect();
+    let own = eval(group, operator, quorum, xs, ec);
     let received = channel.exchange_bytes(vec![own.concat(); group.n]).await?;
     Ok((0..xs.len())
         .map(|k| {
@@ -282,7 +308,7 @@ pub mod tests {
                 let quorum: Vec<usize> = (0..group.n).filter(|id| set >> id & 1 == 1).collect();
                 let combined = quorum
                     .iter()
-                    .map(|&id| eval(&group, &operators[id], &quorum, &x, &[0; 32]))
+                    .map(|&id| eval(&group, &operators[id], &quorum, &[x], &[0; 32])[0])
                     .fold([0; 16], xor);
                 assert_eq!(combined, expected);
             }

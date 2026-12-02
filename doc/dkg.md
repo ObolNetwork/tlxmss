@@ -162,7 +162,7 @@ The tags of the threshold PRF and of the signing masks are a difference from the
 | $\texttt{"thlxmss-shared-keys"}$                                 | the phase and the term keys that the sender and the receiver share  | 3.1                              |
 | $\texttt{"thlxmss-commit"}$                                      | the phase, the sender, the receiver and the reveal                  | 3.1                              |
 | $\texttt{"thlxmss-prf"}$                                         | $`\mathrm{seed}_T`$ and the PRF input $x$                           | 3.1                              |
-| $\texttt{"thlxmss-vote"}$                                        | the kind of the ceremony and its public result                      | 3.3                              |
+| $\texttt{"thlxmss-vote"}$                                        | the kind of the ceremony and its public result                      | 3.1                              |
 | $\texttt{"thlxmss-mask"}$                                        | $K_{ij}$, $x$, $m$ and $J$                                          | [`sign.md`](sign.md#21-eval) 2.1 |
 
 #### 1.1.5 Building-block table
@@ -796,6 +796,33 @@ A bottom tree also opens, for each key $e$, the values that [`sign.md`](sign.md)
 ```
 The commitment $c_e$ fixes the randomizer value $F(A_{\mathrm{rnd}}(e))$, which stays secret until a quorum signs at $e$.
 
+#### Vote
+
+The seed generation and each whole run of a tree end with one vote on an assumed broadcast channel. The note and [GS20](https://eprint.iacr.org/2020/134) have no vote.
+
+1. $P_i$ broadcasts $`h_i = H(\texttt{"thlxmss-vote"} \,\Vert\, \mathrm{kind} \,\Vert\, \mathrm{result}_i)`$, or the empty vote if its ceremony fails or passes `--time-limit`.
+2. $P_i$ writes its output files only if each $h_j$ equals $h_i$. An empty vote stops the ceremony of each operator.
+
+| ceremony        | public result in the vote                                               |
+| --------------- | ----------------------------------------------------------------------- |
+| seed generation | $P$                                                                     |
+| top tree        | the leaves of the top tree and the root                                 |
+| bottom tree $b$ | $b$, the rows of `cpk`, the commitments, the root and the top signature |
+
+- The vote adapts [GL05, Section 1.5](https://eprint.iacr.org/2002/040), with a hash in the place of a bit, and the abort message of [GS20, Prot. 6](https://eprint.iacr.org/2020/134).
+- All operators of a ceremony must run the same version of the code. Two versions with different vote contents give different votes, so the ceremony aborts at the vote.
+
+#### Retry
+
+A failed run of a tree is run again, with the same files and the same count of keys. Then correct outputs give the same tree, and the top key signs one root. The code has no repair for different files, so all operators delete an `operator` file that only some hold.
+
+#### Fewer keys
+
+With `--leaves` $2^b$, a ceremony generates only the first $2^b$ keys of its tree. The note has full trees.
+
+- A surrogate $`\mathrm{Th}(P,\ A_{\mathrm{sur}}(\mathrm{layer}, l, j),\ \varepsilon)`$ with the tweak kind 13 takes the place of each subtree with no keys.
+- Each operator records the count of bottom tree $b$ before the top key $b$ signs the root, and then it refuses another count.
+
 ### 3.2 Rounds and bandwidth
 
 A batch of 128 chains has $L = 72$ AND layers and $m = 24$ halvings. Its check covers $`N = N_{\mathrm{and}} + N_{\mathrm{out}} \approx 1.4 \cdot 10^7`$ tuple bits, $`N_{\mathrm{and}} = 128 \cdot 3 \cdot 36{,}288`$ from the AND gates and $`N_{\mathrm{out}} = 128 \cdot 6 \cdot 64`$ from the $\mathsf{Rerand}$ of the six outputs.
@@ -810,7 +837,7 @@ A batch of 128 chains has $L = 72$ AND layers and $m = 24$ halvings. Its check c
 
 A commitment batch has 24 AND layers and 76 (peer) or 100 (collector) rounds, also with the top randomizer value. The PRSS setup adds 3 rounds and $32 (s + 3) + 16$ bytes from $P_i$ to each $P_j$ per ceremony, for $s$ shared terms. So a bottom tree pays it twice, once for its tree and once for the signature of its root.
 
-The seed generation, the top tree and each bottom tree end with one vote round, as 3.3 describes. A vote is 40 bytes from $P_i$ to each $P_j$, and the two frame headers of its channel add 32 bytes. So the seed generation takes 4 rounds in the place of 3. The hash of the public result of a bottom tree, about 186 MB, takes about 0.2 s on the CPU of the benchmark, against about 1,100 s for the tree at 2-of-3.
+The seed generation, the top tree and each bottom tree end with one vote round, as 3.1 describes. A vote is 40 bytes from $P_i$ to each $P_j$, and the two frame headers of its channel add 32 bytes. So the seed generation takes 4 rounds in the place of 3. The hash of the public result of a bottom tree, about 184 MB, takes about 0.2 s on the CPU of the benchmark, against about 1,100 s for the tree at 2-of-3.
 
 The AND layers dominate the bandwidth.
 
@@ -832,15 +859,7 @@ A bottom tree is $2^{16} \cdot 58$ chains, 29,696 chain batches. Signing takes 2
 
 ### 3.3 Security
 
-The key generation targets the security of the trusted dealer of $\mathsf{KeyGen}$ [BBDLN26](https://eprint.iacr.org/2026/2142), with unanimous abort on an assumed broadcast channel for the vote, against a malicious adversary that statically corrupts up to $t - 1$ of the $n = 2t - 1$ operators. The Lean statements in `formal/` state three claims for it, as games on the real network.
-
-`dkgSecurityPreservation` states that an adversary against the signing game with the real key generation wins at most as often as the named forger `dkgReduction` wins the signing game with the dealer, up to the stated errors `dkgError` and `streamAdvantage`. It is the security preservation of [GJM+21, Def. 8](https://eprint.iacr.org/2021/005). The forger runs the adversary and plays the honest operators. It is a relative claim and no bound on a forgery.
-
-`dkgCorrectness` bounds inconsistent seeds, wrong tree outputs and a split of the honest operators after a vote against the adversary. `dkgCompleteness` bounds the abort of an honest run and its distance to the dealer.
-
-Lean proves `dkgCorrectness` and `dkgCompleteness` in `formal/`. For `dkgSecurityPreservation`, it proves the cost bound of the forger and twelve of the 13 hops of the bound on the win probability. That bound is a target until the last hop has a proof, and a proof can change it.
-
-The claims cover only $n = 2t - 1$ and a classical adversary. The "Model" section of [`formal/doc/model.md`](../formal/doc/model.md) gives the full model.
+The key generation targets the security of the trusted dealer of $\mathsf{KeyGen}$ [BBDLN26](https://eprint.iacr.org/2026/2142), with unanimous abort on an assumed broadcast channel for the vote, against a malicious adversary that statically corrupts up to $t - 1$ of the $n = 2t - 1$ operators. The Lean proofs in `formal/` cover the signing with a trusted dealer only, and no Lean claim covers the key generation.
 
 The security argument follows the steps of [GS20](https://eprint.iacr.org/2020/134).
 
@@ -851,65 +870,39 @@ The security argument follows the steps of [GS20](https://eprint.iacr.org/2020/1
 | check     | the check securely computes $F_{\mathrm{multVerify}}$ with abort                                                        | [GS20, Lemma 11](https://eprint.iacr.org/2020/134) |
 | one batch | a batch securely computes its outputs with abort in the $`\{F_{\mathrm{mult}}, F_{\mathrm{multVerify}}\}`$-hybrid model | [GS20, Thm. 2](https://eprint.iacr.org/2020/134)   |
 
-The check misses a wrong tuple with probability at most $(d + 2(m+1)) / (2^{128} - 2) < 2^{-121}$, for $d = 18$ coins and $m = 24$ halvings. A hash call that hits the key input of a coin before the coin opens adds $(m + 2)\, q / 2^{256}$ for $q$ hash calls of the adversary. The Lean claim has both terms in `checkErrorOf`.
+The check misses a wrong tuple with probability at most $(d + 2(m+1)) / (2^{128} - 2) < 2^{-121}$, for $d = 18$ coins and $m = 24$ halvings. A hash call that hits the key input of a coin before the coin opens adds $(m + 2)\, q / 2^{256}$ for $q$ hash calls of the adversary.
 
 Two PRSS keys give the same 128-bit AES key with probability at most $k^2 / 2^{129}$, for the $k$ PRSS keys of a ceremony.
 
-`dkgSecurityPreservation` and `dkgCorrectness` assume that AES-128 is a multi-key PRF on the hidden PRSS keys, and its advantage `streamAdvantage` is a term of their bounds. The budget $q$ counts oracle calls, not time.
-
-The three claims run the real network, with the real PRSS setups and the real checks. No claim is in a hybrid model.
+The argument assumes that AES-128 is a multi-key PRF on the hidden PRSS keys. The budget $q$ counts oracle calls, not time.
 
 The protocol differs from [GS20](https://eprint.iacr.org/2020/134) in three points, and each point needs its own argument.
 
 - Replicated sharing [CDI05](https://doi.org/10.1007/978-3-540-30576-7_19) replaces Shamir sharing. So two honest holders of a term can hold different copies.
   - The salted digests of 1.9 abort before any output opens.
   - The same check is in [CGH+18, Prot. 3.3](https://eprint.iacr.org/2018/570) and in [KPPS23](https://eprint.iacr.org/2022/675) $\Pi_{\mathrm{agree}}$.
-- The outputs open with $\mathsf{OpenRep}$ [KPPS23, App. B](https://eprint.iacr.org/2022/675) in place of the Shamir reconstruction of [GS20](https://eprint.iacr.org/2020/134).
+- The outputs open with $\mathsf{OpenRep}$ of 1.7, the opening of a replicated sharing of [KPPS23, App. B](https://eprint.iacr.org/2022/675).
+  - In the output phase of [GS20, Prot. 19](https://eprint.iacr.org/2020/134), the client checks the Shamir shares that it received and reconstructs the output.
+  - The output bits here stay in a replicated sharing after $\mathsf{Rerand}$, so $\mathsf{OpenRep}$ opens them.
   - $\mathsf{Rerand}$ of 1.6 reshares each output first, and the check covers it.
-- Each operator decides alone in a batch, as in [GS20, Prot. 15](https://eprint.iacr.org/2020/134), step 8.
-  - So the notion of security of a batch is security with selective abort [GL05](https://eprint.iacr.org/2002/040).
-  - In the functionalities of [GS20](https://eprint.iacr.org/2020/134), all honest operators abort together.
-  - The vote below brings the abort of all operators together, at the point where an operator writes its output files.
+- A batch targets security with selective abort in the sense of [GL05](https://eprint.iacr.org/2002/040), and only a whole run has unanimous abort.
+  - In the functionalities of [GS20](https://eprint.iacr.org/2020/134), the honest parties get one common decision to continue or to abort.
+  - In its protocols, a party decides from the messages that it received. [GS20, Prot. 15](https://eprint.iacr.org/2020/134), step 8, is a local check, and [GS20, Prot. 6](https://eprint.iacr.org/2020/134) also sends an abort message to the other parties.
+  - Each operator decides in the same way in a batch. So one operator can reject an opening that another operator accepts.
+  - The vote of 3.1 makes the decision to write the output files unanimous. With the broadcast channel, all honest operators commit the same result or all abort, unless $H$ collides.
 
 The fresh PRSS keys and the named commitments of 3.1 are not in the note [Wam26](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex). The fresh keys make the random sharings independent of the outputs, as [GS20, Functionality 1](https://eprint.iacr.org/2020/134) and Hybrid 2 of [GS20, Lemma 4](https://eprint.iacr.org/2020/134) need.
 
-#### Vote
+#### Limits
 
-The seed generation and each whole run of a tree end with one vote on an assumed broadcast channel. The note and [GS20](https://eprint.iacr.org/2020/134) have no vote.
-
-1. $P_i$ broadcasts $`h_i = H(\texttt{"thlxmss-vote"} \,\Vert\, \mathrm{kind} \,\Vert\, \mathrm{result}_i)`$, or the empty vote if its ceremony fails or passes `--time-limit`.
-2. $P_i$ writes its output files only if each $h_j$ equals $h_i$. An empty vote stops the ceremony of each operator.
-
-| ceremony        | public result in the vote                     |
-| --------------- | --------------------------------------------- |
-| seed generation | $P$                                           |
-| top tree        | the leaves of the top tree and the public key |
-| bottom tree $b$ | $b$ and the tree file                         |
-
-- The vote adapts [GL05, Section 1.5](https://eprint.iacr.org/2002/040), with a hash in the place of a bit, and the abort message of [GS20, Prot. 6](https://eprint.iacr.org/2020/134).
-- With the broadcast channel, all honest operators commit the same result or all abort, unless $H$ collides.
-- The proof of concept has no broadcast channel and no clock for its rounds, and no proof covers that.
-- The Lean claims have the vote, with the differences of rows B24 to B30 of [`formal/doc/differences.md`](../formal/doc/differences.md).
-
-#### Retry
-
-A failed run of a tree is run again, with the same files and the same count of keys. Then correct outputs give the same tree, and the top key signs one root.
-
-| limit           | detail                                                                                                                  |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| aborted run     | The signature of the top key opens before the vote. No Lean claim covers its root and its randomizer.                   |
-| different files | The code has no repair. All operators delete an `operator` file that only some hold.                                    |
-| coalition       | Each claim covers one static coalition of at most $t - 1$ operators.                                                    |
-| forger          | No theorem bounds `dkgReduction` with the fixed $\mathrm{Th}$, as [`formal/statement.tex`](../formal/statement.tex) says. |
-| one at a time   | No claim covers ceremonies or batches at the same time. The implementation runs batches at the same time.               |
+| limit           | detail                                                                                                                     |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| broadcast       | The proof of concept has no broadcast channel and no clock for its rounds, and no proof covers that.                       |
+| aborted run     | The signature of the top key opens before the vote. No proof covers its root and its randomizer.                           |
+| coalition       | The argument covers one static coalition of at most $t - 1$ operators.                                                     |
+| one at a time   | The argument covers no ceremonies or batches at the same time. The implementation runs batches at the same time.           |
 | erasure         | An operator must erase its private ceremony state at the end of each ceremony, as [`sign.md`](sign.md#4-security) assumes. |
-
-#### Fewer keys
-
-With `--leaves` $2^b$, a ceremony generates only the first $2^b$ keys of its tree. The note has full trees, and no Lean claim and no proof covers a tree with fewer keys.
-
-- A surrogate $`\mathrm{Th}(P,\ A_{\mathrm{sur}}(\mathrm{layer}, l, j),\ \varepsilon)`$ with the tweak kind 13 takes the place of each subtree with no keys.
-- Each operator records the count of bottom tree $b$ before the top key $b$ signs the root, and then it refuses another count.
+| fewer keys      | No proof covers a tree with fewer keys.                                                                                    |
 
 ## References
 
@@ -923,7 +916,6 @@ With `--leaves` $2^b$, a ceremony generates only the first $2^b$ keys of its tre
 | [CDG+18](https://eprint.iacr.org/2018/165)                                                                      | J. Camenisch, M. Drijvers, T. Gagliardoni, A. Lehmann, G. Neven. The Wonderful World of Global Random Oracles. EUROCRYPT 2018. [ePrint 2018/165](https://eprint.iacr.org/2018/165)                                |
 | [CF01](https://eprint.iacr.org/2001/055)                                                                        | R. Canetti, M. Fischlin. Universally Composable Commitments. CRYPTO 2001. [ePrint 2001/055](https://eprint.iacr.org/2001/055)                                                                                     |
 | [CGH+18](https://eprint.iacr.org/2018/570)                                                                      | K. Chida, D. Genkin, K. Hamada, D. Ikarashi, R. Kikuchi, Y. Lindell, A. Nof. Fast Large-Scale Honest-Majority MPC for Malicious Adversaries. CRYPTO 2018. [ePrint 2018/570](https://eprint.iacr.org/2018/570)     |
-| [GJM+21](https://eprint.iacr.org/2021/005)                                                                      | K. Gurkan, P. Jovanovic, M. Maller, S. Meiklejohn, G. Stern, A. Tomescu. Aggregatable Distributed Key Generation. [ePrint 2021/005](https://eprint.iacr.org/2021/005)                                             |
 | [GL05](https://eprint.iacr.org/2002/040)                                                                        | S. Goldwasser, Y. Lindell. Secure Multi-Party Computation without Agreement. Journal of Cryptology 2005. [ePrint 2002/040](https://eprint.iacr.org/2002/040)                                                      |
 | [GRW18](https://eprint.iacr.org/2018/216)                                                                       | S. D. Gordon, S. Ranellucci, X. Wang. Secure Computation with Low Communication from Cross-Checking. ASIACRYPT 2018. [ePrint 2018/216](https://eprint.iacr.org/2018/216)                                          |
 | [GS20](https://eprint.iacr.org/2020/134)                                                                        | V. Goyal, Y. Song. Malicious Security Comes Free in Honest-Majority MPC. [ePrint 2020/134](https://eprint.iacr.org/2020/134)                                                                                      |

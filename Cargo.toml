@@ -19,4 +19,5 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "f95bc21a4875e10a733f4b2e56f1d4adb81536eb" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "f95bc21a4875e10a733f4b2e56f1d4adb81536eb" }
+parallel = { package = "experimental_parallel", git = "https://github.com/leanEthereum/leanVM", rev = "f95bc21a4875e10a733f4b2e56f1d4adb81536eb" }
 primitives = { package = "experimental_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "f95bc21a4875e10a733f4b2e56f1d4adb81536eb" }
