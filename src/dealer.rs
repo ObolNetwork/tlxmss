@@ -9,23 +9,8 @@ use futures::executor::block_on;
 use rand::{CryptoRng, Rng};
 
 use crate::node::store::{self, BottomTree};
-use crate::prawns::{self, ChainRow, Group, Key, Operator};
+use crate::prawns::{ChainRow, Group, Key, Operator, prf};
 use crate::wots::{self, Digest, KEYS, LAYER_HEIGHT, Layer, TWEAK_RANDOMIZER, V, layer_address, prf_address, xor};
-
-/// The threshold PRF `F(x)` from the seeds of all terms.
-pub fn prf(all_seeds: &[Key], x: Digest) -> Digest {
-    let mut inputs = [&prawns::PRF[..], &[0; 32], &x].concat().repeat(all_seeds.len());
-    inputs
-        .chunks_mut(80)
-        .zip(all_seeds)
-        .for_each(|(input, seed)| input[32..64].copy_from_slice(seed));
-    let mut digests = vec![0; 32 * all_seeds.len()];
-    keccak256::hash_many(&inputs, 80, &mut digests);
-    digests
-        .chunks(32)
-        .map(|digest| digest[..16].try_into().unwrap())
-        .fold([0; 16], xor)
-}
 
 /// The WOTS key generation for the one-time keys `keys` of a layer, in the clear from the seeds of all terms. It gives
 /// the leaves, the rows of `cpk`, the commitments and the randomizer value that a ceremony opens. Only a bottom tree

@@ -23,38 +23,27 @@ jobs:
       - name: Forbid kernel-skipping options in the lakefile
         run: |
           ! grep -nE 'skipKernelTC|debug\.' formal/lakefile.toml
-      # The statement layer imports nothing of the proof library, so a proof cannot change a claim.
-      - name: Keep the statement apart from the proofs
-        run: |
-          ! grep -rnE '^(public )?(meta )?import ThresholdLeanXmssSecurity' formal/ThresholdLeanXmss formal/ThresholdLeanXmss.lean
       # The action installs the toolchain of `formal/lean-toolchain`, fetches the Mathlib cache and runs `lake build`
-      # on the default targets `ThresholdLeanXmss` (the statement layer) and `ThresholdLeanXmssSecurity` (the proof
-      # library). The build elaborates each module and the `#guard_msgs` checks of the root module of the proofs.
-      # It uses the manifest of the repository and does not run `lake update`.
+      # on the default targets: the signing library `ThresholdLeanXmss` with its proofs `ThresholdLeanXmssProofs`. It
+      # uses the manifest of the repository and does not run `lake update`.
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: formal
-      # The scan is the one of leanVM, from the package that Lake fetched at the pinned revision. It finds a `sorry`,
-      # an `axiom` or a `native_decide` in each file of both libraries, also in a file that no proved theorem reaches.
+      # The library code imports no module of a `Proofs` folder, so a proof cannot change a definition. Across the
+      # roots, only the tests import the library.
+      - name: Check the imports against the library roots
+        run: python3 -I .github/scripts/check_imports.py
+      # The controls and the test vectors are outside the default targets. `Claims.lean` applies each of the two
+      # theorems at the type of its claim.
+      - name: Build the controls and the test vectors
+        working-directory: formal
+        run: lake build ThresholdLeanXmssTest
+      # The scan reads the source of each file, so it also finds a way to skip the kernel that leaves no axiom.
       - name: Forbid proof escapes
         run: |
-          python3 -I formal/.lake/packages/lean-xmss-security/formal/tools/escape-scan.py formal/ThresholdLeanXmss formal/ThresholdLeanXmss.lean formal/ThresholdLeanXmssSecurity formal/ThresholdLeanXmssSecurity.lean
-      # The root module of the proofs guards the axiom list of each proved theorem with `#guard_msgs`. This step asks
-      # again from outside, against the list of this file.
-      - name: Check the axiom footprint
-        working-directory: formal
-        run: |
-          theorems="SigningStronglyUnforgeable.stronglyUnforgeable signingCorrectness dkgCompleteness dkgCorrectness theorems_of_sharedStep"
-          { echo 'import ThresholdLeanXmssSecurity'; for t in $theorems; do echo "#print axioms ThresholdLeanXmssSecurity.$t"; done; } \
-            > "$RUNNER_TEMP/axioms.lean"
-          lake env lean "$RUNNER_TEMP/axioms.lean" | tee "$RUNNER_TEMP/axioms.txt"
-          # Lean wraps a long line, so the check reads the output with each run of white space as one space.
-          tr -s '[:space:]' ' ' < "$RUNNER_TEMP/axioms.txt" > "$RUNNER_TEMP/axioms-flat.txt"
-          for t in $theorems; do
-            grep -qF "'ThresholdLeanXmssSecurity.$t' depends on axioms: [propext, Classical.choice, Quot.sound]" \
-              "$RUNNER_TEMP/axioms-flat.txt"
-          done
-      - uses: actions/upload-artifact@v7
-        with:
-          name: threshold-lean-xmss-axioms
-          path: ${{ runner.temp }}/axioms.txt
+          python3 -I .github/scripts/escape_scan.py \
+            formal/ThresholdLeanXmss formal/ThresholdLeanXmss.lean formal/ThresholdLeanXmssTest
+      # Each declaration of the library, of its proofs and of the tests depends only on `propext`, `Classical.choice`
+      # and `Quot.sound`. Lean collects the axioms through each dependency, as `#print axioms` does.
+      - name: Check the axioms of each declaration
+        run: .github/scripts/check_axioms.sh

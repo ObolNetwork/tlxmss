@@ -20,7 +20,7 @@
 //! - A bottom tree also opens the commitment `c_e` to `F(A_rnd(e))` of each key `e`, which a signer checks before it
 //!   grinds.
 //! - A ceremony can generate only the first keys of its tree, a power of two, with a public surrogate node in the place
-//!   of each subtree with no keys. No Lean claim covers a tree with fewer keys.
+//!   of each subtree with no keys. No proof covers a tree with fewer keys.
 
 use std::fs;
 use std::ops::Deref;
@@ -358,7 +358,7 @@ async fn ceremony(
 ///   with the hash of the public result in the place of one bit.
 /// - The vote assumes a broadcast channel, on which all operators receive the same vote of an operator. The proof of
 ///   concept sends the vote on the channels between the operators.
-/// - `doc/dkg.md`, Section 3.3, names each adaptation of the two sources.
+/// - `doc/dkg.md`, Section 3.1, names each adaptation of the two sources.
 async fn unanimous<T>(
     network: &Arc<Network>,
     time_limit: Duration,
@@ -472,6 +472,21 @@ async fn party(
     Ok(Arc::new(party.await?))
 }
 
+/// The vote of the top tree, the hash of its leaves and its root. The seed vote has `P`.
+fn top_vote(leaves: &[Digest], root: &Digest) -> Key {
+    tagged_hash(VOTE, &[&[1], leaves.as_flattened(), root])
+}
+
+/// The vote of the bottom tree `bottom`, the hash of the rows of `cpk`, the commitments, the root and the top
+/// signature. The Merkle levels follow from the rows, so the vote does not have them.
+fn bottom_vote(bottom: u32, cpk: &[ChainRow], commitments: &[Digest], root: &Digest, top_signature: &[u8]) -> Key {
+    let (rows, commitments) = (cpk.as_flattened().as_flattened(), commitments.as_flattened());
+    tagged_hash(
+        VOTE,
+        &[&[2], &bottom.to_le_bytes(), rows, commitments, root, top_signature],
+    )
+}
+
 /// Generates the key and its top tree with the first `leaves` top keys, a power of two.
 pub async fn keygen_top(
     dir: &Path,
@@ -506,13 +521,10 @@ pub async fn keygen_top(
             settings.concurrency,
         )
         .await?;
-        let pk = [
-            wots::levels(&operator.public_parameter, Layer::Top, 0, leaves.clone())[LAYER_HEIGHT][0],
-            operator.public_parameter,
-        ]
-        .concat();
+        let root = wots::levels(&operator.public_parameter, Layer::Top, 0, leaves.clone())[LAYER_HEIGHT][0];
+        let pk = [root, operator.public_parameter].concat();
+        let vote = top_vote(&leaves, &root);
         let top = leaves.concat();
-        let vote = tagged_hash(VOTE, &[&[1], &top, &pk]);
         Ok(((top, pk), vote))
     };
     let (top, pk) = unanimous(network, settings.time_limit, top_tree).await?;
@@ -563,8 +575,8 @@ pub async fn keygen_bottom(
         {
             return Err("the top signature does not lead to the top root".into());
         }
+        let vote = bottom_vote(bottom, &cpk, &commitments, &root, &top_signature);
         let tree = store::BottomTree::bytes(&levels, &cpk, &top_signature, &commitments);
-        let vote = tagged_hash(VOTE, &[&[2], &bottom.to_le_bytes(), &tree]);
         Ok((tree, vote))
     };
     let tree = unanimous(network, settings.time_limit, bottom_tree).await?;
@@ -576,6 +588,7 @@ pub async fn keygen_bottom(
 pub mod tests {
     use std::future;
 
+    use primitives::hash::Hasher;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use tokio::time::sleep;
@@ -1044,5 +1057,64 @@ pub mod tests {
             assert_eq!(names, ["operator", "pk", "tree0"]);
             assert!(setup(generated) == setup(dealt), "operator {id}");
         }
+    }
+
+    /// The Keccak-256 hash of `bytes` in one piece.
+    fn keccak(bytes: &[u8]) -> Key {
+        let mut hasher = Hasher::new();
+        hasher.update(bytes).finalize()
+    }
+
+    /// `thlxmss-vote` padded with `0x5f` to 32 bytes, and the kind byte of the vote.
+    fn vote_head(kind: u8) -> Vec<u8> {
+        [&b"thlxmss-vote"[..], &[0x5f; 20], &[kind]].concat()
+    }
+
+    #[test]
+    fn the_top_vote_hashes_the_tag_the_kind_the_leaves_and_the_root() {
+        let leaves = [lanes_digest(1, 2), lanes_digest(3, 4)];
+        let root = lanes_digest(7, 9);
+        let expected = [
+            vote_head(1),
+            [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0].to_vec(),
+            [3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0].to_vec(),
+            [7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0].to_vec(),
+        ]
+        .concat();
+        assert_eq!(expected.len(), 33 + 3 * 16);
+        assert_eq!(top_vote(&leaves, &root), keccak(&expected));
+    }
+
+    #[test]
+    fn the_bottom_vote_hashes_the_index_the_rows_the_commitments_the_root_and_the_top_signature() {
+        let digest = |byte: u8| [byte; 16];
+        let cpk = [[digest(1), digest(2), digest(3)], [digest(4), digest(5), digest(6)]];
+        let commitments = [digest(7), digest(8)];
+        let root = digest(9);
+        let top_signature = [digest(10), digest(11), digest(12)].concat();
+        let expected = [
+            vote_head(2),
+            vec![0x04, 0x03, 0x02, 0x01],
+            (1..=6).flat_map(digest).collect(),
+            (7..=8).flat_map(digest).collect(),
+            digest(9).to_vec(),
+            (10..=12).flat_map(digest).collect(),
+        ]
+        .concat();
+        assert_eq!(expected.len(), 37 + 12 * 16);
+        let vote = bottom_vote(0x01020304, &cpk, &commitments, &root, &top_signature);
+        assert_eq!(vote, keccak(&expected));
+    }
+
+    /// The top vote vector of the Lean test library, with the lanes `(k, 2k + 1)` for leaf `k` and `(7, 9)` for the
+    /// root.
+    #[test]
+    fn the_top_vote_of_a_full_tree_matches_the_lean_vector() {
+        let leaves: Vec<Digest> = (0..1u64 << LAYER_HEIGHT).map(|k| lanes_digest(k, 2 * k + 1)).collect();
+        let expected = [vote_head(1), leaves.concat(), lanes_digest(7, 9).to_vec()].concat();
+        assert_eq!(expected.len(), 1_048_625);
+        let lean = "c6f3fbbb2cbb67a24db5ad496bbef82c60256003767e0be6df9ed6ea062733c3";
+        assert_eq!(hex::encode(keccak(&expected)), lean);
+        assert_eq!(hex::encode(top_vote(&leaves, &lanes_digest(7, 9))), lean);
     }
 }

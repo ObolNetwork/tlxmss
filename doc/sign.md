@@ -64,9 +64,16 @@ Each $\texttt{"name"}$ is a tag block of 32 bytes, as [`dkg.md`, 1.1.4](dkg.md#1
 
 #### Security
 
-With the masks, $\mathsf{Eval}$ and $\mathsf{Combine}$ form a context-aware threshold PRF with the evaluation context $m$ [BBDLN26, Sec. 5.1](https://eprint.iacr.org/2026/2142). It is adaptively secure in the random-oracle model [BBDLN26, Def. 2.2, Thm. 5.1](https://eprint.iacr.org/2026/2142).
+With the masks, $\mathsf{Eval}$ and $\mathsf{Combine}$ form a context-aware threshold PRF with the evaluation context $m$ [BBDLN26, Sec. 5.1](https://eprint.iacr.org/2026/2142).
 
-So shares of $F(x)$ for two different messages do not combine to $F(x)$.
+| part          | [BBDLN26](https://eprint.iacr.org/2026/2142)                        | here                                                                      |
+| ------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| term function | a secure PRF                                                        | a hash with the tag $\texttt{"thlxmss-prf"}$                              |
+| masks         | two for each pair, under $k_{ij}$ and $k_{ji}$                      | one for each pair, under $K_{ij}$, with the tag $\texttt{"thlxmss-mask"}$ |
+| proof         | adaptive security in the random-oracle model, Def. 2.2 and Thm. 5.1 | the Lean proof of the signing claim, with one context for each point      |
+
+- The combination of shares of $F(x)$ for two different messages leaves a sum of masks of the two contexts.
+- The result is $F(x)$ only if that sum is zero.
 
 <details>
 <summary>Example 2-of-3</summary>
@@ -121,22 +128,14 @@ With the parts above, $`y_0 \oplus y_1 = H(\texttt{"thlxmss-prf"} \Vert \mathrm{
 
 ## 3. Protocol
 
-The quorum $J$ signs $m$ at key $e$ in 2 rounds, after all operators agree on $(e, m)$. The note [Wam26, Section 2.3] assumes this agreement by consensus, and it does not count it as a round. Section 3.1 gives the form of the agreement that the code has. Rounds 1 and 2 run in $J$. Each signer runs the same steps, and each signer aborts alone.
+The quorum $J$ signs $m$ at key $e$ in 2 rounds, after all operators agree on $(e, m)$ as in 3.1. Each signer runs the same steps, and each signer aborts alone.
 
 ### 3.1 The agreement on the message
 
-Let $f = t - 1$ and $Q = \lfloor (n + f)/2 \rfloor + 1$, the least integer above $(n + f)/2$. For $n = 3$, $Q = 3$.
+The honest operators must agree on one message for each key before a signer sends a part, as 4.1 explains. The note [Wam26, Section 2.3] assumes this agreement by consensus.
 
-1. $P_i$ acknowledges one message for each key. It saves $(e, m)$ to disk with an exclusive create before it sends anything. If it saved another message at $e$, it refuses.
-2. $P_i$ sends its acknowledgement of $(e, m)$ to each other operator. The acknowledgement is $e$ as 4 little-endian bytes and then $m$. A refusing operator sends an empty acknowledgement.
-3. $P_i$ saves a certificate of $(e, m)$ when $Q$ different operators, $P_i$ included, acknowledge exactly $(e, m)$.
-4. A signer aborts round 1 unless it holds a certificate of $(e, m)$.
-
-Two sets of $Q$ operators share at least $2Q - n > f$ operators, so they share an honest operator. So no two honest signers hold certificates of two messages at one key. A second request for the same $(e, m)$ uses the saved acknowledgement and certificate again.
-
-The note [Wam26, Section 2.3] has this step as "agree, by consensus, on (slot, m)". It names no protocol for it and does not count it as a round. The exchange of acknowledgements is one way to do that step with no other consensus layer. A deployment that has a consensus layer for the message can use it in place of the exchange.
-
-The exchange is not in [BBDLN26](https://eprint.iacr.org/2026/2142) or in the leanSPHINCS prototype. Its count follows the condition $t > (n + f)/2$ of [BBDLN26, Sec. 1](https://eprint.iacr.org/2026/2142), applied to the acknowledgements in place of the signature threshold.
+- A deployment needs an agreement layer above the signing, for example the consensus layer that gives the message.
+- The proof of concept has an exchange of acknowledgements in its place (`src/node/serve.rs`). An operator acknowledges one $(e, m)$ for each key, and a signer starts round 1 only with acknowledgements of $(e, m)$ from more than $(n + t - 1)/2$ operators.
 
 ### 3.2 Round 1, the randomizer value
 
@@ -190,32 +189,43 @@ Let $k$ be the number of chains with $p_l < 3$. Then $23 \le k \le 58$, and $k \
 
 ## 4. Security
 
-The signing targets the unforgeability of a threshold one-time signature, the game of [BBDLN26, Def. 3.2, Fig. 3](https://eprint.iacr.org/2026/2142). Lean proves the formal claim of 4.2 in `formal/`, for the signing with a trusted dealer. No theorem joins it with the claims of the key generation.
+The signing targets the unforgeability of a threshold one-time signature, the game of [BBDLN26, Def. 3.2, Fig. 3](https://eprint.iacr.org/2026/2142). Lean proves the formal claim of 4.2 for the signing with a trusted dealer. No Lean claim covers the key generation of [`dkg.md`](dkg.md).
 
-The formal claim replaces the threshold PRF property below by the terms of a call on a hidden key. The reduction of [BBDLN26, Thm. 3.1](https://eprint.iacr.org/2026/2142) uses two properties.
+The reduction of [BBDLN26, Thm. 3.1](https://eprint.iacr.org/2026/2142) uses two properties.
 
-- The threshold PRF is secure [BBDLN26, Def. 2.2](https://eprint.iacr.org/2026/2142). Its replicated construction with masks is secure in the random-oracle model [BBDLN26, Thm. 5.1](https://eprint.iacr.org/2026/2142).
+- The threshold PRF is secure [BBDLN26, Def. 2.2, Thm. 5.1](https://eprint.iacr.org/2026/2142). The formal claim has the terms of a call on a hidden key in its place.
 - The one-time signature is secure. Here it is leanXMSS [Wam26](#references), in place of the Winternitz scheme of [BBDLN26, Sec. 3.1](https://eprint.iacr.org/2026/2142).
 
-The game differs from [BBDLN26, Fig. 3](https://eprint.iacr.org/2026/2142) in three points, and each point needs its own argument.
+The game differs from [BBDLN26, Fig. 3](https://eprint.iacr.org/2026/2142) in three points.
 
 - $\mathsf{Eval}$ and the signing oracle take the quorum $J$, as [BBDLN26, Sec. 4](https://eprint.iacr.org/2026/2142) allows.
-- Line 8 of the game requires $t > (n + \lvert D \rvert)/2$, which fails for $n = 2t - 1$, $\lvert D \rvert = t - 1$ and $t \ge 2$.
-  - So the game drops line 8.
-  - In its place, the honest operators agree on one message for each key, as 4.1 describes.
-- [BBDLN26, Sec. 3.4](https://eprint.iacr.org/2026/2142) samples the randomizer key by a commit-reveal in the quorum. Here $c_e$ from the key generation fixes the randomizer value $F(A_{\mathrm{rnd}}(e))$.
+- Line 8 requires $t > (n + \lvert D \rvert)/2$, which fails for $n = 2t - 1$, $\lvert D \rvert = t - 1$ and $t \ge 2$. In its place, the honest operators agree on one message for each key, as in 4.1.
+- $c_e$ from the key generation fixes the randomizer value $F(A_{\mathrm{rnd}}(e))$, in place of the commit-reveal of [BBDLN26, Sec. 3.4](https://eprint.iacr.org/2026/2142). So the same $m$ at key $e$ gives the same signature again.
 
-So signing the same $m$ again at key $e$ gives the same signature.
+The corruption is adaptive [BBDLN26, Def. 3.2](https://eprint.iacr.org/2026/2142), for at most $t - 1$ operators over the lifetime of the key.
 
-The signing claim covers adaptive corruptions [BBDLN26, Def. 3.2](https://eprint.iacr.org/2026/2142) of at most $t - 1$ operators over the lifetime of the key. It is separate from the key generation claims of [`dkg.md`, Section 3.3](dkg.md#33-security). The adversary gets every public output of the key generation.
+- The adversary gets the public key and the top tree at the start. A successful tree request gives a bottom tree with the opened randomizer value of its top key.
+- A corruption gives only the keys of an operator. So an operator must erase the private state of the seed generation and of each ceremony, with its PRSS keys.
+- The erasure does not make the key generation of [`dkg.md`](dkg.md) secure against adaptive corruption.
 
 ### 4.1 Authorization
 
-Each honest operator signs at most one message, but two quorums can have different honest operators. For example, with $`D = \{0\}`$ in a 2-of-3 committee, the quorums $`\{0, 1\}`$ and $`\{0, 2\}`$ can sign two messages at one key. So the honest operators must agree on $(e, m)$ before any of them sends a part. The note assumes this agreement by consensus [Wam26, Section 2.3]. The formal game models it as the map `bound` of `tsigOracles`. The code does it with the exchange of acknowledgements of 3.1. The exchange gives no liveness. It waits for an answer from each operator. A refusing operator sends an empty acknowledgement, so the exchange tolerates $n - Q$ refusals. One silent operator stops it.
+- Each honest operator signs at most one message at a key, but two quorums can have different honest operators. With $`D = \{0\}`$ in a 2-of-3 committee, the quorums $`\{0, 1\}`$ and $`\{0, 2\}`$ can sign two messages at one key.
+- So the honest operators agree on $(e, m)$ before any of them sends a part, as in 3.1. The formal game has this agreement as the field `bound` of `Tsig.SignerState`.
+- The exchange of the proof of concept gives no liveness, because one silent operator stops it.
 
 ### 4.2 The formal claim
 
-The formal claim `ThresholdLeanXmssStronglyUnforgeable` models $\mathrm{Th}$ as a random oracle. Its budget $q$ counts only the own calls of the forger and its round-2 requests. This count holds on every path of the forger program and for every answer. The bound is $(q + 2^{15} + 384) / 2^{127}$ plus two terms for the hidden keys and seeds. One term pays a call on a hidden key or seed, and the other pays two equal keys. A forgery wins if it verifies and is fresh. It is fresh if fewer than $t$ operators can give chain parts for its message at its key, or if it differs from the canonical honest signature at its key. This count holds each corrupt operator and each honest operator that released a part. The "Model" section of [`formal/doc/model.md`](../formal/doc/model.md) gives the full model.
+The formal claim `ThresholdLeanXmssStronglyUnforgeable` is in the random-permutation model of EthLib. Each hash is Keccak-256 over one random permutation of the Keccak state, and the adversary queries the permutation and its inverse.
+
+| part    | content                                                                                                                                                                  |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| budgets | $q$ own permutation calls, forward and inverse, and $r \le 2^{64}$ requests to the operators, refusals and repeats included                                              |
+| bound   | $(q + 2^{10} + r + \lceil N/4 \rceil + 2) / 2^{127}$, for $n \le 32$ and $N = \binom{n}{t-1} + n^2$                                                                      |
+| win     | a forgery that verifies and is fresh                                                                                                                                     |
+| fresh   | fewer than $t$ operators, corrupt or with a released part, can give chain parts for its message at its key, or it differs from the canonical honest signature at its key |
+
+Both budgets hold on every path of the forger program and for every answer. [`formal/ThresholdLeanXmss/README.md`](../formal/ThresholdLeanXmss/README.md) gives the scope and the limits of the claim.
 
 ## References
 

@@ -162,7 +162,7 @@ $P_1$ gives $H(k_0, x) \oplus H(\mask_{01}, x, m, J)$}
 \begin{slide}[.5]{Setup by DKG}
 \1 Limitation
   \2 AND gates in MPC with only symmetric primitives are secure only against fewer than $n/2$ corrupt
-  \2 MPC runs for every bottom tree, so a threshold beyond that adds no secrecy $\rightarrow t-1 < n/2 \rightarrow$ at best $n = 2t-1$
+  \2 MPC runs for every bottom tree, so a threshold beyond that adds no secrecy $\to t-1 < n/2 \to$ at best $n = 2t-1$
 \1 MPC Protocol
   \2 Replicated sharing \cite{CDI05}, each operator sends 1--1.5 bits per AND gate
   \2 Malicious security with abort via \cite{GS20}
@@ -200,8 +200,8 @@ $P_1$ gives $H(k_0, x) \oplus H(\mask_{01}, x, m, J)$}
 \1 Source code in \url{https://github.com/han0110/threshold-lean-xmss}
 \1 Bottleneck
   \2 Latency can be hidden by more batches in flight with more RAM
-  \2 Compute can be parallelized by more cores
-  \2 Bandwidth stays the floor
+  \2 Bandwidth stays 1--1.5 bits per AND gate for each operator $\to$ bottleneck at small $n$
+  \2 Compute of each operator grows exponentially with $n$ $\to$ bottleneck at large $n$
 \vspace{12bp}
 \1[] {\setlength{\tabcolsep}{6bp}\tbl{lrr|rrrr|cccc}{\multicolumn{3}{c|}{Profile} & \multicolumn{4}{c|}{Benchmark (one bottom tree)} & \multicolumn{4}{c}{Bottleneck} \\[-\arrayrulewidth]\hline
   Name & RTT & Upload & 2-of-3 & 3-of-5 & 4-of-7 & 5-of-9{\renewcommand{\thefootnote}{*}\footnote{Estimate with no run, the worst case of compute time plus the larger of bandwidth time and latency time}\addtocounter{footnote}{-1}} & 2-of-3 & 3-of-5 & 4-of-7 & 5-of-9{\renewcommand{\thefootnote}{*}\footnotemark[0]}}{

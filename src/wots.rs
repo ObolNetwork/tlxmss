@@ -4,7 +4,7 @@
 //! - `Layer::Bottom` signs messages and `Layer::Top` signs the roots of the bottom trees. Their discriminants are the
 //!   leanVM layer indices.
 //! - `levels` also builds a tree of the first keys only, with a surrogate node beside each node above them. leanXMSS of
-//!   leanVM has full trees only, and `doc/dkg.md`, Section 3.3, describes this addition.
+//!   leanVM has full trees only, and `doc/dkg.md`, Section 3.1, describes this addition.
 //! - The randomizer search of `wots_sign` takes an opened value of the threshold PRF in place of the seed.
 //!   - A quorum opens it for the bottom layer, and the MPC opens it for the top layer.
 //!

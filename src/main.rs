@@ -161,6 +161,7 @@ async fn main() {
             concurrency,
             time_limit,
         } => {
+            parallel::init();
             let settings = Settings {
                 reshare,
                 batch_size,
