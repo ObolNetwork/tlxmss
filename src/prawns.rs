@@ -2,8 +2,8 @@
 //!
 //! - `F(x)` is the XOR of `H16(PRF || k_T || x)` over all terms `T`, so the holders of the terms share `F(x)` with no
 //!   messages.
-//! - `seed_T` keys only the PRF, and `k_ij` keys only the signing masks. The ceremonies use fresh PRSS keys of their
-//!   own.
+//! - `seed_T` keys the PRF, and `k_ij` keys the signing masks. The ceremonies also use them as PRSS keys under the tag
+//!   `rss-prss`, which keeps the streams apart.
 //! - A quorum of `t` operators holds every term, because a term contains only `t - 1` operators. Each term goes to its
 //!   first holder in the quorum.
 //! - A signer masks its part with `H16(MASK || k_ij || x || m || J)` for each co-signer `j`.
@@ -11,22 +11,21 @@
 //!   - So parts of signings that differ in one of them do not combine.
 //! - The tag blocks `PRF` and `MASK` are a difference from the note, which hashes the key first. They keep the PRF and
 //!   the masks apart from the other uses of `H`.
-//! - Before it grinds, a signer checks the opened `F(A_rnd(e))` against the commitment `c_e` that the bottom tree
+//! - Before it grinds, a signer checks the opened `F(A_rnd(e))` against the commitment `c_e` that the tree of `e`
 //!   stores.
 //!   - So a corrupt signer cannot change the value and steer the codeword.
 //!   - The commitment is an addition to the note.
 //!   - In PRAWNS terms, `F(A_rnd(e))` starts one more chain of length one, as for FORS, and `c_e` is its end in `cpk`.
+//! - A top key signs the root of a bottom tree in the same way. The note, Section 2.1, signs it in MPC.
 //! - As the note asks, each pair of operators has one key `k_ij`, and a signer adds one mask for each co-signer.
 //!   - PRAWNS uses the keys `k_{i,j}`, `k_{j,i}` and the masks `mask_{i,1}`, `mask_{i,2}`.
 //!
 //! [PRAWNS]: https://eprint.iacr.org/2026/2142
 
-use std::sync::Arc;
-
 use primitives::hash::Hasher;
 use tracing::instrument;
 
-use crate::node::net::{Channel, Network};
+use crate::node::net::Channel;
 use crate::wots::{self, CHAIN_LEN, Digest, Layer, TWEAK_RANDOMIZER, V, layer_address, prf_address, xor};
 
 /// The tag of the threshold PRF.
@@ -157,7 +156,8 @@ pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], xs: &[Digest],
 }
 
 /// Opens `F` at each `x` among the quorum in one round. Each signer sends its `eval` part to the
-/// others and runs `Combine` itself, because the note has no separate combiner.
+/// others and runs `Combine` itself, because the note has no separate combiner. An operator outside
+/// the quorum only combines.
 #[instrument(skip_all, fields(values = xs.len()))]
 pub async fn combine(
     channel: &mut Channel,
@@ -167,8 +167,15 @@ pub async fn combine(
     xs: &[Digest],
     ec: &[u8],
 ) -> Result<Vec<Digest>, String> {
-    let own = eval(group, operator, quorum, xs, ec);
+    let own = match quorum.contains(&operator.id) {
+        true => eval(group, operator, quorum, xs, ec),
+        false => vec![],
+    };
     let received = channel.exchange_bytes(vec![own.concat(); group.n]).await?;
+    let short = |&&j: &&usize| j != operator.id && received[j].len() < 16 * xs.len();
+    if let Some(j) = quorum.iter().find(short) {
+        return Err(format!("operator {j} sends a short part"));
+    }
     Ok((0..xs.len())
         .map(|k| {
             quorum.iter().fold([0; 16], |value, &j| {
@@ -183,31 +190,32 @@ pub async fn combine(
         .collect())
 }
 
-/// Signs the message `m` at the bottom key `e` with a quorum, in two rounds and with no MPC.
+/// Signs the message `m` at key `e` of `layer` with a quorum, in two rounds and with no MPC.
 ///
 /// - It runs PRAWNS `Sign` and `Combine` at each signer and returns the full signature, not a share.
 /// - `cpk` holds the published rows of the chains of key `e`, and `c_e` is the commitment of `F(A_rnd(e))`.
+/// - The evaluation context is `m` with zero bytes up to 32 bytes, because the root of a bottom tree has 16 bytes.
 pub async fn sign(
-    network: &Arc<Network>,
+    channel: &mut Channel,
     group: &Group,
     operator: &Operator,
     quorum: &[usize],
-    e: u32,
+    (layer, e): (Layer, u32),
     m: &[u8],
     (cpk, c_e): (&[ChainRow], &Digest),
 ) -> Result<Vec<u8>, String> {
-    let layer = Layer::Bottom;
-    let mut channel = network.channel_among(quorum);
+    let mut ec = [0; 32];
+    ec[..m.len()].copy_from_slice(m);
     let secret = combine(
-        &mut channel,
+        channel,
         group,
         operator,
         quorum,
         &[layer_address(TWEAK_RANDOMIZER, layer, 0, e, 0)],
-        m,
+        &ec,
     )
     .await?[0];
-    if wots::commitment(&operator.public_parameter, e, secret) != *c_e {
+    if wots::commitment(&operator.public_parameter, layer, e, secret) != *c_e {
         return Err("the randomizer value does not match its commitment".into());
     }
     let reveal = async |digits: &[usize; V]| {
@@ -215,9 +223,7 @@ pub async fn sign(
             .filter(|&chain| digits[chain] < 3)
             .map(|chain| prf_address(layer, e, chain, digits[chain]))
             .collect();
-        let mut opened = combine(&mut channel, group, operator, quorum, &xs, m)
-            .await?
-            .into_iter();
+        let mut opened = combine(channel, group, operator, quorum, &xs, &ec).await?.into_iter();
         // `sigma` holds the WOTS signature, one chain value for each chain. Position 3 is the
         // public chain end, position 0 is `F(X_0)` itself, and positions 1 and 2 unmask the
         // published row.
@@ -251,6 +257,7 @@ pub async fn sign(
 #[cfg(test)]
 pub mod tests {
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::thread;
 
@@ -260,7 +267,7 @@ pub mod tests {
     use tokio::runtime::Runtime;
 
     use crate::dealer;
-    use crate::node::net::pack;
+    use crate::node::net::{Network, pack};
     use crate::prawns::*;
     use crate::wots::{LAYER_HEIGHT, address, tweak};
 
@@ -325,17 +332,19 @@ pub mod tests {
             if !quorum.contains(&network.id) {
                 return;
             }
-            let (leaves, cpk, commitments, _) = dealer::keygen_wots(&all_seeds, public_parameter, Layer::Bottom, &[9]);
+            let (leaves, cpk, commitments) = dealer::keygen_wots(&all_seeds, public_parameter, Layer::Bottom, &[9]);
             let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
             let sign = async |cpk: &[ChainRow], c_e: &Digest| {
                 let sent = network.sent.load(Ordering::Relaxed);
-                let outcome = sign(&network, &group, &operator, &quorum, 9, &message, (cpk, c_e)).await;
+                let mut channel = network.channel_among(&quorum);
+                let key = (Layer::Bottom, 9);
+                let outcome = sign(&mut channel, &group, &operator, &quorum, key, &message, (cpk, c_e)).await;
                 (outcome, network.sent.load(Ordering::Relaxed) - sent)
             };
             let signature = sign(&cpk, &commitments[0]).await.0.unwrap();
             let randomizer = signature[..16].try_into().unwrap();
             let digits = codeword(&message_digest(&public_parameter, 0, 9, &randomizer, &message));
-            let root = wots::layer_root(
+            let root = wots::tests::layer_root(
                 &public_parameter,
                 Layer::Bottom,
                 9,
@@ -364,5 +373,80 @@ pub mod tests {
                 )
             );
         });
+    }
+
+    #[test]
+    fn each_operator_combines_the_top_signature_of_a_root_that_leads_to_the_top_root_and_a_tampered_commitment_aborts_it()
+     {
+        let (public_parameter, root, quorum) = ([9; 16], [3; 16], [0, 1]);
+        let group = Group::new(2);
+        let (_, k_ij) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        let outcomes = local_networks(2, async |network, all_seeds| {
+            let (leaves, cpk, commitments) = dealer::keygen_wots(&all_seeds, public_parameter, Layer::Top, &[0, 1]);
+            let levels = wots::levels(&public_parameter, Layer::Top, 0, leaves);
+            let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
+            let sign = async |c_e: &Digest| {
+                let mut channel = network.channel();
+                let key = (Layer::Top, 1);
+                sign(&mut channel, &group, &operator, &quorum, key, &root, (&cpk[V..], c_e)).await
+            };
+            // Operator 2 is outside the quorum. It sends no part and combines the parts of the quorum.
+            let signature = [sign(&commitments[1]).await.unwrap(), wots::path(&levels, 1)].concat();
+            let top_root = wots::tests::layer_root(&public_parameter, Layer::Top, 1, &root, &signature);
+            assert_eq!(top_root, Some(levels[LAYER_HEIGHT][0]));
+            (signature, sign(&xor(commitments[1], [1; 16])).await)
+        });
+        let tampered = Err("the randomizer value does not match its commitment".to_string());
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| *outcome == (outcomes[0].0.clone(), tampered.clone()))
+        );
+    }
+
+    #[test]
+    fn a_quorum_member_that_encodes_its_parts_itself_passes_and_a_short_part_in_round_1_or_2_aborts_each_other_operator()
+     {
+        let (public_parameter, root, quorum) = ([9; 16], [3; 16], [0, 1]);
+        let group = Group::new(2);
+        let (_, k_ij) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        for short_round in [0, 1, 2] {
+            let outcomes = local_networks(2, async |network, all_seeds| {
+                let (_, cpk, commitments) = dealer::keygen_wots(&all_seeds, public_parameter, Layer::Top, &[0]);
+                let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
+                let mut channel = network.channel();
+                if network.id != 1 {
+                    let (key, top_key) = ((Layer::Top, 0), (&cpk[..], &commitments[0]));
+                    return sign(&mut channel, &group, &operator, &quorum, key, &root, top_key).await;
+                }
+                // Operator 1 encodes its parts with the mask context of `rootMessage`, the root and 16 zero bytes. Its
+                // part of round `short_round` has one byte less.
+                let ec = [&root[..], &[0; 16]].concat();
+                let parts = |xs: &[Digest], round: usize| {
+                    let mut part = eval(&group, &operator, &quorum, xs, &ec).concat();
+                    part.truncate(part.len() - usize::from(round == short_round));
+                    vec![part; group.n]
+                };
+                let x = layer_address(TWEAK_RANDOMIZER, Layer::Top, 0, 0, 0);
+                channel.exchange_bytes(parts(&[x], 1)).await?;
+                if short_round == 1 {
+                    return Ok(vec![]);
+                }
+                let reveal = async |digits: &[usize; V]| {
+                    let xs: Vec<Digest> = (0..V)
+                        .filter(|&chain| digits[chain] < 3)
+                        .map(|chain| prf_address(Layer::Top, 0, chain, digits[chain]))
+                        .collect();
+                    channel.exchange_bytes(parts(&xs, 2)).await.map(|_| vec![])
+                };
+                wots::wots_sign(&public_parameter, &prf(&all_seeds, x), Layer::Top, 0, &root, reveal).await
+            });
+            if short_round == 0 {
+                assert!(outcomes[0].is_ok() && outcomes[2] == outcomes[0]);
+                continue;
+            }
+            assert_eq!(outcomes[0], Err("operator 1 sends a short part".to_string()));
+            assert_eq!(outcomes[2], outcomes[0], "round {short_round}");
+        }
     }
 }

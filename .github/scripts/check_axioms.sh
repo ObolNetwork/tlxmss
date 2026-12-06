@@ -13,12 +13,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../formal"
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-
-# The program checks the declarations of the one module that it imports. Two modules can declare one
-# theorem name, and an environment with both modules keeps only the first proof.
-cat > "$work/check.lean" <<'LEAN'
+# Separate environments preserve declarations with the same name in independent modules.
+# `import all` includes the private declarations in modules that use the module system.
+check_module() {
+  local kind=$1 module=$2
+  {
+    if [[ "$kind" == module ]]; then
+      echo "module"
+      echo "import all $module"
+      echo "public meta import Lean.Elab.Command"
+    else
+      echo "import $module"
+      echo "import Lean.Elab.Command"
+    fi
+    sed "s/MODULE/$module/g" <<'LEAN'
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
@@ -32,14 +40,22 @@ run_cmd do
       unless allowed.contains used do bad := bad.push m!"{name} depends on {used}"
   unless bad.isEmpty do throwError MessageData.joinSep bad.toList "\n"
 LEAN
-
-find ThresholdLeanXmss.lean ThresholdLeanXmss ThresholdLeanXmssTest -name '*.lean' | sort |
-  sed 's/\.lean$//; s#/#.#g' > "$work/modules"
-while read -r module; do
-  { echo "import $module"; echo "import Lean.Elab.Command"; sed "s/MODULE/$module/g" "$work/check.lean"; } \
-    > "$work/$module.lean"
-done < "$work/modules"
-
-# `lake env` gives the search path one time, and each module has its own Lean process.
-sed "s#.*#$work/&.lean#" "$work/modules" | lake env xargs -P "$(nproc)" -n 1 lean
-echo "$(wc -l < "$work/modules") modules have no other axiom"
+  } | lean --stdin
+}
+export -f check_module
+mapfile -t files < <(
+  find ThresholdLeanXmss.lean ThresholdLeanXmss ThresholdLeanXmssDkg.lean ThresholdLeanXmssDkg \
+    ThresholdLeanXmssTest -name '*.lean' | sort
+)
+# Lean parses the module header. A legacy file can be imported only by a legacy checker.
+lake env lean --deps-json "${files[@]}" |
+  python3 -I -c '
+import json, sys
+for path, entry in zip(sys.argv[1:], json.load(sys.stdin)["imports"], strict=True):
+    if entry["errors"]:
+        raise ValueError((path, entry["errors"]))
+    kind = "module" if entry["result"]["isModule"] else "legacy"
+    print(kind, path.removesuffix(".lean").replace("/", "."))
+' "${files[@]}" |
+  lake env xargs -P "$(nproc)" -n 2 bash -eu -o pipefail -c 'check_module "$1" "$2"' _
+echo "${#files[@]} modules have no other axiom"

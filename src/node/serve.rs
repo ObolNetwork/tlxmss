@@ -25,9 +25,9 @@ use tracing::{info, instrument};
 
 use crate::dkg::{self, Settings};
 use crate::node::net::{self, Network};
-use crate::node::store::{self, BottomTree, record};
+use crate::node::store::{self, Tree, record};
 use crate::prawns::{self, ChainRow, Group, Operator};
-use crate::wots::{self, Digest, KEYS};
+use crate::wots::{self, Digest, KEYS, Layer};
 
 pub type Outcome = Result<Vec<u8>, String>;
 
@@ -109,6 +109,8 @@ struct Server {
     settings: Settings,
     sessions: AtomicU32,
     announcing: Mutex<()>,
+    /// The lock of the first key generation, from the check of the key to the write of its files.
+    keygen_top: Mutex<()>,
 }
 
 impl Server {
@@ -177,7 +179,7 @@ impl Server {
                 })
             }
             Session::Sign { leaf, .. }
-                if leaf as usize % KEYS >= BottomTree::open(&self.dir, wots::layer_index(leaf, 1)).keys =>
+                if leaf as usize % KEYS >= Tree::open(&self.dir, wots::layer_index(leaf, 1)).keys =>
             {
                 Err(format!("leaf {leaf} has no key"))
             }
@@ -216,13 +218,17 @@ impl Server {
     async fn run(&self, session_id: u32, session: &Session) -> Outcome {
         let network = self.network.session(session_id);
         match session {
-            Session::KeygenTop { .. } if store::key_exists(&self.dir) => Err("the key exists".into()),
             Session::KeygenTop { leaves } => {
-                dkg::keygen_top(&self.dir, &network, *leaves, &self.settings, &mut StdRng::from_os_rng()).await
+                let _writing = self.keygen_top.lock().await;
+                match store::key_exists(&self.dir) {
+                    true => Err("the key exists".into()),
+                    false => {
+                        dkg::keygen_top(&self.dir, &network, *leaves, &self.settings, &mut StdRng::from_os_rng()).await
+                    }
+                }
             }
             Session::KeygenBottom { bottom, leaves } => {
-                let rng = &mut StdRng::from_os_rng();
-                dkg::keygen_bottom(&self.dir, &network, *bottom, *leaves, &self.settings, rng).await?;
+                dkg::keygen_bottom(&self.dir, &network, *bottom, *leaves, &self.settings).await?;
                 Ok(store::read_pk(&self.dir))
             }
             Session::Sign { leaf, quorum, message } => sign(&self.dir, &network, *leaf, quorum, message).await,
@@ -251,6 +257,7 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
         settings,
         sessions: AtomicU32::new(0),
         announcing: Mutex::new(()),
+        keygen_top: Mutex::new(()),
     });
     for j in (0..n).filter(|&j| j != id) {
         let mut announcements = server.network.receiver(j, 0);
@@ -301,7 +308,7 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
 fn load(dir: &Path, leaf: u32) -> (Group, Operator, Vec<u8>, Vec<ChainRow>, Digest, Vec<u8>) {
     let (group, operator) = Operator::load(dir);
     let pk = store::read_pk(dir);
-    let tree = BottomTree::open(dir, wots::layer_index(leaf, 1));
+    let tree = Tree::open(dir, wots::layer_index(leaf, 1));
     let tree_leaf = leaf as usize % wots::KEYS;
     assert!(tree_leaf < tree.keys, "leaf {leaf} has no key");
     let rest = [tree.path(tree_leaf), tree.top_signature()].concat();
@@ -319,7 +326,18 @@ fn load(dir: &Path, leaf: u32) -> (Group, Operator, Vec<u8>, Vec<ChainRow>, Dige
 pub async fn sign(dir: &Path, network: &Arc<Network>, leaf: u32, quorum: &[usize], message: &[u8]) -> Outcome {
     certified(dir, leaf, message)?;
     let (group, operator, pk, cpk, commitment, rest) = load(dir, leaf);
-    let bottom = prawns::sign(network, &group, &operator, quorum, leaf, message, (&cpk, &commitment)).await?;
+    let mut channel = network.channel_among(quorum);
+    let key = (Layer::Bottom, leaf);
+    let bottom = prawns::sign(
+        &mut channel,
+        &group,
+        &operator,
+        quorum,
+        key,
+        message,
+        (&cpk, &commitment),
+    )
+    .await?;
     let signature = [&leaf.to_le_bytes()[..], &bottom, &rest].concat();
     match wots::verify(&pk, message, &signature) {
         true => Ok(signature),
@@ -384,6 +402,7 @@ mod tests {
             settings: settings(dkg::BATCH_SIZE),
             sessions: AtomicU32::new(0),
             announcing: Mutex::new(()),
+            keygen_top: Mutex::new(()),
         }
     }
 
@@ -503,7 +522,11 @@ mod tests {
                 leaf: 0,
                 message: message.to_vec(),
             };
-            let pk = server.run(1, &Session::KeygenTop { leaves: 4 }).await.unwrap();
+            // Two first top requests at one operator run one after the other, so the second finds the key.
+            let top = Session::KeygenTop { leaves: 4 };
+            let (pk, second) = tokio::join!(server.run(1, &top), server.run(7, &top));
+            assert_eq!(second, Err("the key exists".to_string()));
+            let pk = pk.unwrap();
             server.run(2, &keygen_bottom(0, 1)).await.unwrap();
             server.run(3, &acknowledge).await.unwrap();
             let verifies = match quorum.contains(&server.id) {
@@ -518,14 +541,18 @@ mod tests {
                 keygen_bottom(1, 3),
             ]
             .map(|request| server.session(&request).err().unwrap());
-            // Operator 0 holds the count 2 for bottom tree 1. So it votes for the abort of a ceremony with 1 key, the
-            // others keep no count, and the ceremony with 2 keys ends at each operator.
+            // Operator 0 holds a lock of bottom tree 1 with 2 keys. So it votes for the abort of a ceremony with 1 key,
+            // and the others keep no lock. Then it removes the lock, whose root no ceremony gave, and the ceremony with
+            // 2 keys ends at each operator.
             if server.id == 0 {
-                store::record_count(&server.dir, 1, 2).unwrap();
+                store::lock(&server.dir, 1, 2, &[7; 16]).unwrap();
             }
             let other_count = server.run(5, &keygen_bottom(1, 1)).await;
-            let kept = fs::read(server.dir.join("mpc/leaves1")).ok();
+            let kept = fs::read(server.dir.join("mpc/lock1")).ok();
             let advice = [sign(1 << 16), sign((1 << 16) + 2)].map(|request| server.session(&request).err().unwrap());
+            if server.id == 0 {
+                fs::remove_file(server.dir.join("mpc/lock1")).unwrap();
+            }
             let retry = server.run(6, &keygen_bottom(1, 2)).await.is_ok()
                 && store::tree_file(&server.dir, 1).exists()
                 && store::recorded(&server.dir, 1) == Ok(Some(2));
@@ -535,7 +562,7 @@ mod tests {
             fs::write(server.dir.join("prawns/operator"), &operator[..operator.len() - 1]).unwrap();
             let no_count =
                 [keygen_bottom(2, 1), keygen_bottom(2, 1 << 16)].map(|request| server.session(&request).err());
-            fs::write(server.dir.join("mpc/leaves3"), []).unwrap();
+            fs::write(server.dir.join("mpc/lock3"), []).unwrap();
             let incomplete = store::admit(&server.dir, 3, 1 << 16);
             (
                 verifies,
@@ -559,7 +586,7 @@ mod tests {
                 Some("a key that records no counts has only full bottom trees".to_string()),
                 None,
             ],
-            Err("bottom tree 3 has an incomplete record of its count of keys".to_string()),
+            Err("bottom tree 3 has an incomplete lock".to_string()),
         );
         let (other_counts, rest): (Vec<_>, Vec<_>) = outcomes
             .into_iter()
@@ -573,9 +600,9 @@ mod tests {
             "bottom tree 1 must have the 2 keys of its earlier ceremony"
         );
         assert!(other_counts[1..].iter().all(|error| aborts(error)));
-        // Only operator 0 knows the count of bottom tree 1 before the retry.
+        // Only operator 0 holds a lock of bottom tree 1 before the retry.
         let known = (
-            Some(vec![2, 0, 0, 0]),
+            Some([&[2, 0, 0, 0][..], &[7; 16]].concat()),
             [
                 "no bottom tree 1, run dkg --bottom 1 --leaves 2 first",
                 "leaf 65538 has no key",

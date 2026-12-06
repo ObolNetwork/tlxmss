@@ -9,7 +9,7 @@
 //! - Peer mode takes one round. Operator `i` sends `u_i` to the other holders of its term `T_i`, and `z_T_i = u_i`.
 //!   - For `n = 3` it is the multiplication of [Araki et al. CCS'16]. The generalization to `n > 3` comes from this
 //!     code, and `doc/dkg.md`, Section 1.6, gives its privacy argument.
-//! - Each holder of a filled term adds its new values to the running hash `h_T` of the term.
+//! - Each holder of a filled term appends its new values to the view `h_T` of the term.
 //!
 //! The module differs from the prototype in these points.
 //!
@@ -24,8 +24,6 @@ use std::mem;
 use std::ops::Range;
 
 use clap::ValueEnum;
-use primitives::cast_slice;
-use primitives::hash::Hasher;
 
 use crate::dkg::mpc::{Additive, Party, Terms, xor_into};
 use crate::node::net::Channel;
@@ -43,7 +41,7 @@ impl Party {
     /// mode, draws no stream.
     pub fn reshare_masks(&self, channel: &Channel, filled: &[Vec<usize>], additive: &Additive) -> Terms {
         let drawn = |k: usize| !filled.iter().all(|terms| terms.contains(&k));
-        let keys = self.prss_terms.iter().enumerate();
+        let keys = self.seeds.iter().enumerate();
         let words = keys.map(|(k, key)| match drawn(k) {
             true => self.stream(key, channel, 0, additive.words.len()),
             false => vec![],
@@ -56,8 +54,9 @@ impl Party {
 
     /// `reshare` of the additive columns of `gates` in `mode`, with the masks of `reshare_masks`.
     ///
-    /// It returns the new held terms and the masks with the filled columns in place. Each holder of
-    /// a filled term hashes its new columns.
+    /// It returns the new held terms and the masks with the filled columns in place. In peer mode the
+    /// frame to each operator `j` starts with `extra[j]` if `extra` is not empty, and the reshare also
+    /// returns the start of each received frame.
     pub async fn reshare(
         &self,
         channel: &mut Channel,
@@ -65,8 +64,8 @@ impl Party {
         gates: Range<usize>,
         mut additive: Additive,
         masks: Terms,
-        hashes: &mut [Hasher],
-    ) -> Result<Terms, String> {
+        extra: &[Vec<u64>],
+    ) -> Result<(Terms, Vec<Vec<u64>>), String> {
         let (group, collectors, mut terms) = (&self.group, &self.group.collectors, masks);
         let filled = self.exchanged(mode, gates.clone());
         self.zero_sharing(channel, &mut additive.words);
@@ -76,19 +75,19 @@ impl Party {
                 xor_into(additive.column_mut(c), terms.column(k, c));
             }
         }
-        match mode {
+        let received = match mode {
             Reshare::Collector => {
+                assert!(extra.is_empty());
                 let stars: Vec<(usize, usize)> = gates.map(|gate| collectors[gate % collectors.len()]).collect();
-                self.collect(channel, &stars, additive, &mut terms).await?
+                self.collect(channel, &stars, additive, &mut terms).await?;
+                vec![]
             }
-            Reshare::Peer => self.send_to_co_holders(channel, additive.words, &mut terms).await?,
-        }
-        for (c, filled) in filled.iter().enumerate() {
-            for &k in filled {
-                hashes[k].update(cast_slice(terms.column(k, c)));
+            Reshare::Peer => {
+                self.send_to_co_holders(channel, additive.words, extra, &mut terms)
+                    .await?
             }
-        }
-        Ok(terms)
+        };
+        Ok((terms, received))
     }
 
     /// The held terms, by local index, that a reshare in `mode` fills at each gate. These are `T*`
@@ -104,20 +103,23 @@ impl Party {
         }
     }
 
-    /// Round 1 sends the contribution `u_i` of each gate to the other holders of `T_i`. Each held
-    /// term of `C` takes the own or the received contribution.
+    /// Round 1 sends `extra[j]` to each operator `j`, and the contribution `u_i` of each gate to the
+    /// other holders of `T_i`. Each held term of `C` takes the own or the received contribution.
+    /// It returns the received starts, each of the length of `extra[j]`.
     async fn send_to_co_holders(
         &self,
         channel: &mut Channel,
         message: Vec<u64>,
+        extra: &[Vec<u64>],
         terms: &mut Terms,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Vec<u64>>, String> {
         let (group, id, n) = (&self.group, self.id, self.group.n);
         let length = message.len();
+        let extra = |j: usize| extra.get(j).map_or(&[][..], Vec::as_slice);
         let mut outgoing: Vec<Vec<u64>> = (0..n)
             .map(|j| match j != id && group.holds(j, group.peer_terms[id]) {
-                true => message.clone(),
-                false => vec![],
+                true => [extra(j), &message].concat(),
+                false => extra(j).to_vec(),
             })
             .collect();
         outgoing[id] = message;
@@ -126,13 +128,16 @@ impl Party {
         let kept = mem::take(&mut outgoing[id]);
         let mut received = channel.exchange(outgoing).await?;
         received[id] = kept;
-        for (j, mut words) in received.into_iter().enumerate() {
+        let starts = received.into_iter().enumerate().map(|(j, mut words)| {
+            words.resize(words.len().max(extra(j).len()), 0);
+            let start = words.drain(..extra(j).len()).collect();
             if let Some(k) = self.local(group.peer_terms[j]) {
                 words.resize(length, 0);
                 terms.words[k] = words;
             }
-        }
-        Ok(())
+            start
+        });
+        Ok(starts.collect())
     }
 
     /// Round 1 sends each contribution to the collector of its gate. Round 2 forwards each

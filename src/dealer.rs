@@ -8,19 +8,18 @@ use std::path::Path;
 use futures::executor::block_on;
 use rand::{CryptoRng, Rng};
 
-use crate::node::store::{self, BottomTree};
+use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Key, Operator, prf};
 use crate::wots::{self, Digest, KEYS, LAYER_HEIGHT, Layer, TWEAK_RANDOMIZER, V, layer_address, prf_address, xor};
 
 /// The WOTS key generation for the one-time keys `keys` of a layer, in the clear from the seeds of all terms. It gives
-/// the leaves, the rows of `cpk`, the commitments and the randomizer value that a ceremony opens. Only a bottom tree
-/// has a randomizer value, the one of its top key.
+/// the leaves, the rows of `cpk` and the commitments that a ceremony opens.
 pub fn keygen_wots(
     all_seeds: &[Key],
     public_parameter: Digest,
     layer: Layer,
     keys: &[u32],
-) -> (Vec<Digest>, Vec<ChainRow>, Vec<Digest>, Option<Digest>) {
+) -> (Vec<Digest>, Vec<ChainRow>, Vec<Digest>) {
     let f = |x: Digest| prf(all_seeds, x);
     let cpk: Vec<ChainRow> = keys
         .iter()
@@ -41,25 +40,19 @@ pub fn keygen_wots(
             wots::wots_leaf_hash(&public_parameter, layer as usize, e, &ends)
         })
         .collect();
-    let commitments = match layer {
-        Layer::Top => vec![],
-        Layer::Bottom => keys
-            .iter()
-            .map(|&e| {
-                let value = f(layer_address(TWEAK_RANDOMIZER, layer, 0, e, 0));
-                wots::commitment(&public_parameter, e, value)
-            })
-            .collect(),
-    };
-    let randomizer = (layer == Layer::Bottom).then(|| {
-        let top_key = keys[0] >> LAYER_HEIGHT;
-        f(layer_address(TWEAK_RANDOMIZER, Layer::Top, 0, top_key, 0))
-    });
-    (leaves, cpk, commitments, randomizer)
+    let commitments = keys
+        .iter()
+        .map(|&e| {
+            let value = f(layer_address(TWEAK_RANDOMIZER, layer, 0, e, 0));
+            wots::commitment(&public_parameter, layer, e, value)
+        })
+        .collect();
+    (leaves, cpk, commitments)
 }
 
-/// The signature of the root of bottom tree `bottom` with its top key, from the randomizer value `secret` of the key.
-fn top_signature(all_seeds: &[Key], public_parameter: Digest, bottom: u32, root: Digest, secret: Digest) -> Vec<u8> {
+/// The signature of the root of bottom tree `bottom` with its top key.
+fn top_signature(all_seeds: &[Key], public_parameter: Digest, bottom: u32, root: Digest) -> Vec<u8> {
+    let secret = prf(all_seeds, layer_address(TWEAK_RANDOMIZER, Layer::Top, 0, bottom, 0));
     let reveal = async |digits: &[usize; V]| {
         let value = |chain: usize| {
             let start = prf(all_seeds, prf_address(Layer::Top, bottom, chain, 0));
@@ -113,12 +106,12 @@ pub fn deal(
             .min(KEYS as u64)
             .next_power_of_two() as u32;
         let keys: Vec<u32> = (0..count).map(|k| bottom << LAYER_HEIGHT | k).collect();
-        let (leaves, cpk, commitments, randomizer) = keygen_wots(all_seeds, public_parameter, Layer::Bottom, &keys);
+        let (leaves, cpk, commitments) = keygen_wots(all_seeds, public_parameter, Layer::Bottom, &keys);
         let levels = wots::levels(&public_parameter, Layer::Bottom, bottom, leaves);
         let root = levels[LAYER_HEIGHT][0];
-        let signature = top_signature(all_seeds, public_parameter, bottom, root, randomizer.unwrap());
+        let signature = top_signature(all_seeds, public_parameter, bottom, root);
         let top_signature = [signature, wots::path(&top, bottom as usize)].concat();
-        let tree = BottomTree::bytes(&levels, &cpk, &top_signature, &commitments);
+        let tree = Tree::bytes(&levels, &cpk, &top_signature, &commitments);
         dirs.iter()
             .for_each(|dir| store::write_tree(dir.as_ref(), bottom, &tree));
     }
@@ -205,7 +198,7 @@ mod tests {
             })
         });
         assert_eq!(verifies, [true; 3]);
-        BottomTree::open(&dirs[0], leaf >> LAYER_HEIGHT).keys
+        Tree::open(&dirs[0], leaf >> LAYER_HEIGHT).keys
     }
 
     #[test]

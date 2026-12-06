@@ -179,10 +179,8 @@ pub async fn evaluate<const W: usize, C: Circuit<W>>(
         if starting.is_none() {
             break;
         }
-        let hashes = &mut tuples.hashes;
-        terms = party
-            .reshare(channel, party.mode, layer, additive, masks, hashes)
-            .await?;
+        (terms, _) = party.reshare(channel, party.mode, layer, additive, masks, &[]).await?;
+        tuples.append_views(&filling, start, words);
         (filled, finished_start) = (filling, start);
         gates += width;
         ands += 64 * (width * column) as u64;
