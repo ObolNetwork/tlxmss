@@ -148,7 +148,7 @@ EthLib defines the two cache predicates, `CacheAvoids` in `EthLib/Cryptography/P
 ## What is not proved
 
 - Both theorems are about the trusted dealer.
-  No theorem covers the key generation without a dealer of [`doc/dkg.md`](../../doc/dkg.md).
+  The [DKG library](../ThresholdLeanXmssDkg/README.md) states the key generation with a static coalition, and no theorem gives a numerical bound on a forgery in the system with it.
 - The agreement of the honest operators on one message for each leaf index is an assumption.
   The game has it as the lock of the first round-1 request, and a deployment must enforce it.
 - No theorem covers the network.

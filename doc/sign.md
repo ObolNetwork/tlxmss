@@ -19,7 +19,8 @@ This note gives the signing protocol. It needs no MPC. It uses the threshold PRF
 | $x_{l,p} = A_{\mathrm{prf}}(e, l, p)$                                                  | the PRF input of position $p$ on chain $l$, for $l < 58$ and $p < 4$         |
 | $A_{\mathrm{rnd}}(e, s)$, $A_{\mathrm{msg}}(e)$                                        | the addresses of the randomizer, at step $s$, and of the message digest      |
 | $A_{\mathrm{rnd}}(e) = A_{\mathrm{rnd}}(e, 0)$                                         | the input of the randomizer value                                            |
-| $`F(x) = \bigoplus_T H(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)`$ | the threshold PRF                                                            |
+| $\mathrm{H16}$                                                                         | the first 16 bytes of the Keccak-256 hash $H$                                |
+| $`F(x) = \bigoplus_T \mathrm{H16}(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)`$ | the threshold PRF                                                            |
 | $`\mathrm{cpk}_e`$, $c_e$                                                              | the public outputs of the key generation for key $e$, see [`dkg.md`](dkg.md) |
 | $`f_{l,p}(y) = \mathrm{Th}(P, A_{\mathrm{chain}}(e, p), y \,\Vert\, l)`$               | the chain step from position $p$ to $p + 1$ on chain $l$                     |
 
@@ -52,7 +53,7 @@ L_i = \{\, T \in \mathcal T : \min (J \setminus T) = i \,\}
 
 The part of $P_i$ adds its terms and one mask for each co-signer.
 ```math
-y_i = \bigoplus_{T \in L_i} H(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x) \ \oplus \bigoplus_{j \in J \setminus \{i\}} H(\texttt{"thlxmss-mask"} \,\Vert\, K_{ij} \,\Vert\, x \,\Vert\, m \,\Vert\, J)
+y_i = \bigoplus_{T \in L_i} \mathrm{H16}(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x) \ \oplus \bigoplus_{j \in J \setminus \{i\}} \mathrm{H16}(\texttt{"thlxmss-mask"} \,\Vert\, K_{ij} \,\Vert\, x \,\Vert\, m \,\Vert\, J)
 ```
 
 Each $\texttt{"name"}$ is a tag block of 32 bytes, as [`dkg.md`, 1.1.4](dkg.md#114-keys-and-pseudorandom-streams) defines. The two tags are a difference from the note, which defines the PRF and the masks with no tag.
@@ -78,12 +79,12 @@ With the masks, $\mathsf{Eval}$ and $\mathsf{Combine}$ form a context-aware thre
 <details>
 <summary>Example 2-of-3</summary>
 
-For $`J = \{0, 1\}`$, the terms are $`\{0\}`$, $`\{1\}`$ and $`\{2\}`$. Let $`M = H(\texttt{"thlxmss-mask"} \,\Vert\, K_{01} \,\Vert\, x \,\Vert\, m \,\Vert\, J)`$.
+For $`J = \{0, 1\}`$, the terms are $`\{0\}`$, $`\{1\}`$ and $`\{2\}`$. Let $`M = \mathrm{H16}(\texttt{"thlxmss-mask"} \,\Vert\, K_{01} \,\Vert\, x \,\Vert\, m \,\Vert\, J)`$.
 
 | signer | $L_i$                | $y_i$                                                                                                                               |
 | ------ | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| $P_0$  | $`\{1\}`$, $`\{2\}`$ | $`H(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus H(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) \oplus M`$ |
-| $P_1$  | $`\{0\}`$            | $`H(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus M`$                                                                |
+| $P_0$  | $`\{1\}`$, $`\{2\}`$ | $`\mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) \oplus M`$ |
+| $P_1$  | $`\{0\}`$            | $`\mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus M`$                                                                |
 
 </details>
 
@@ -122,7 +123,7 @@ F(x) = \bigoplus_{i \in J} y_i
 <details>
 <summary>Example 2-of-3</summary>
 
-With the parts above, $`y_0 \oplus y_1 = H(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus H(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus H(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) = F(x)`$, because $M \oplus M = 0$.
+With the parts above, $`y_0 \oplus y_1 = \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) = F(x)`$, because $M \oplus M = 0$.
 
 </details>
 
@@ -187,9 +188,19 @@ Let $k$ be the number of chains with $p_l < 3$. Then $23 \le k \le 58$, and $k \
 | 1         | $y_i$ at $A_{\mathrm{rnd}}(e)$              | $128$   |
 | 2         | $y_{i,l}$ for $k$ chains                    | $128 k$ |
 
+### 3.7 The top layer
+
+The key generation signs the root $r_b$ of bottom tree $b$ with top key $b$ by steps 1 to 10 at the top layer, after the vote of the tree in [`dkg.md`](dkg.md).
+
+- $m = r_b$ has 16 bytes, and the masks take $r_b$ with 16 zero bytes.
+- $J$ is the first $t$ operators. Each other operator receives the parts of $J$ and combines them. So each operator stores the same signature, or it aborts when a member of $J$ sends it a wrong part.
+- A failed codeword search in step 5 comes after the parts of round 1 went out. The Lean oracle `topRequestAnswer` gives no part of round 1 for such a tree. In the random-oracle model with a new search for each try, one search fails with probability at most $(1 - \mathrm{CODE\_SIZE} / 2^{128})^{2^{32}}$, half the bound of `signingCorrectness` in [`formal/README.md`](../formal/README.md).
+- No agreement comes first, because each honest operator signs only the root of the first kept tree $b$.
+- The note, Section 2.1, signs the root in MPC with no masks on the top keys.
+
 ## 4. Security
 
-The signing targets the unforgeability of a threshold one-time signature, the game of [BBDLN26, Def. 3.2, Fig. 3](https://eprint.iacr.org/2026/2142). Lean proves the formal claim of 4.2 for the signing with a trusted dealer. No Lean claim covers the key generation of [`dkg.md`](dkg.md).
+The signing targets the unforgeability of a threshold one-time signature, the game of [BBDLN26, Def. 3.2, Fig. 3](https://eprint.iacr.org/2026/2142). Lean proves the formal claim of 4.2 for the signing with a trusted dealer. The four theorems of [`formal/ThresholdLeanXmssDkg/README.md`](../formal/ThresholdLeanXmssDkg/README.md) cover the key generation of the Lean model, as [`dkg.md`, 3.3](dkg.md#33-security) gives. They do not certify the Rust code.
 
 The reduction of [BBDLN26, Thm. 3.1](https://eprint.iacr.org/2026/2142) uses two properties.
 
@@ -205,7 +216,7 @@ The game differs from [BBDLN26, Fig. 3](https://eprint.iacr.org/2026/2142) in th
 The corruption is adaptive [BBDLN26, Def. 3.2](https://eprint.iacr.org/2026/2142), for at most $t - 1$ operators over the lifetime of the key.
 
 - The adversary gets the public key and the top tree at the start. A successful tree request gives a bottom tree with the opened randomizer value of its top key.
-- A corruption gives only the keys of an operator. So an operator must erase the private state of the seed generation and of each ceremony, with its PRSS keys.
+- A corruption gives only the keys of an operator. So an operator must erase the private state of the seed generation and of each ceremony.
 - The erasure does not make the key generation of [`dkg.md`](dkg.md) secure against adaptive corruption.
 
 ### 4.1 Authorization

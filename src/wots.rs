@@ -5,8 +5,7 @@
 //!   leanVM layer indices.
 //! - `levels` also builds a tree of the first keys only, with a surrogate node beside each node above them. leanXMSS of
 //!   leanVM has full trees only, and `doc/dkg.md`, Section 3.1, describes this addition.
-//! - The randomizer search of `wots_sign` takes an opened value of the threshold PRF in place of the seed.
-//!   - A quorum opens it for the bottom layer, and the MPC opens it for the top layer.
+//! - The randomizer search of `wots_sign` takes a value of the threshold PRF that a quorum opens, in place of the seed.
 //!
 //! [EIP-8450]: https://eips.ethereum.org/EIPS/eip-8450
 //! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss
@@ -16,7 +15,7 @@ use std::array::from_fn;
 pub use ::lean_xmss::internals::{
     CHAIN_LEN, Digest, LAYER_HEIGHT, TWEAK_CHAIN, V, address, chain, layer_hi, layer_index, tweak,
 };
-use ::lean_xmss::internals::{RANDOMIZER_LEN, TWEAK_MSG, codeword, hasher, message_digest, sig_bottom};
+use ::lean_xmss::internals::{RANDOMIZER_LEN, TWEAK_MSG, codeword, hasher, message_digest};
 use ::lean_xmss::{LeafIndex, LeanXmssPublicKey, LeanXmssSignature, SIG_SIZE};
 use tracing::instrument;
 
@@ -52,21 +51,11 @@ pub fn prf_address(layer: Layer, e: u32, chain: usize, position: usize) -> Diges
     layer_address(TWEAK_PRF, layer, chain as u32, e, position)
 }
 
-/// The commitment `c_e` of bottom key `e` to the randomizer value `F(A_rnd(e))`. It hashes the
+/// The commitment `c_e` of key `e` of a layer to the randomizer value `F(A_rnd(e))`. It hashes the
 /// value at `A_rnd(e)` with step 1, which no leanXMSS hash uses.
-pub fn commitment(pp: &Digest, e: u32, value: Digest) -> Digest {
-    let address = tweak(TWEAK_RANDOMIZER, layer_hi(Layer::Bottom as usize, 0), e).step(1);
+pub fn commitment(pp: &Digest, layer: Layer, e: u32, value: Digest) -> Digest {
+    let address = tweak(TWEAK_RANDOMIZER, layer_hi(layer as usize, 0), e).step(1);
     th_digests(pp, &address, &[value, 0u128.to_le_bytes()])
-}
-
-pub fn layer_root(pp: &Digest, layer: Layer, e: u32, message: &[u8], signature: &[u8]) -> Option<Digest> {
-    // leanVM builds a `LayerSignature` only from the bytes of a full signature, so the layer
-    // signature takes the place of the bottom layer in a zero signature.
-    let mut bytes = [0; SIG_SIZE];
-    bytes[size_of::<LeafIndex>()..][..LAYER_SIG_SIZE].copy_from_slice(signature);
-    let signature = LeanXmssSignature::from_bytes(&bytes);
-    ::lean_xmss::internals::layer_root(pp, layer as usize, e, message, sig_bottom(&signature), |_| {})
-        .map(|(_, root)| root)
 }
 
 #[instrument(skip_all)]
@@ -126,6 +115,7 @@ pub fn levels(pp: &Digest, layer: Layer, index: u32, leaves: Vec<Digest>) -> Vec
 /// This function follows `LayerTree::path` of [`tree.rs`].
 ///
 /// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/tree.rs
+#[cfg(test)]
 pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
     (0..LAYER_HEIGHT)
         .flat_map(|level| levels[level][(k >> level) ^ 1])
@@ -165,10 +155,20 @@ fn no_codeword() -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use ::lean_xmss::internals::{TWEAK_LEAF, TWEAK_NODE};
+    use ::lean_xmss::internals::{TWEAK_LEAF, TWEAK_NODE, sig_bottom};
     use keccak256::path_fold;
 
     use crate::wots::*;
+
+    pub fn layer_root(pp: &Digest, layer: Layer, e: u32, message: &[u8], signature: &[u8]) -> Option<Digest> {
+        // leanVM builds a `LayerSignature` only from the bytes of a full signature, so the layer
+        // signature takes the place of the bottom layer in a zero signature.
+        let mut bytes = [0; SIG_SIZE];
+        bytes[size_of::<LeafIndex>()..][..LAYER_SIG_SIZE].copy_from_slice(signature);
+        let signature = LeanXmssSignature::from_bytes(&bytes);
+        ::lean_xmss::internals::layer_root(pp, layer as usize, e, message, sig_bottom(&signature), |_| {})
+            .map(|(_, root)| root)
+    }
 
     pub fn fold(pp: &Digest, layer: Layer, e: u32, leaf: Digest, path: &[u8]) -> Digest {
         let node = |level, j, children: &_| node(pp, layer as usize, level, j as u32, children);

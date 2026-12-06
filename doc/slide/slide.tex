@@ -168,11 +168,11 @@ $P_1$ gives $H(k_0, x) \oplus H(\mask_{01}, x, m, J)$}
   \2 Malicious security with abort via \cite{GS20}
 \1 Keygen (registration)
   \2 Generate public param $P$, PRF keys $k_S$, pairwise keys $\mask_{ij}$ by commit-reveal
-  \2 Compute pruned top tree chain ends by MPC
+  \2 Compute pruned top tree \cpk\ by MPC, as for a bottom tree
   \2 Compute a bottom tree with only one leaf by MPC, to sign the proof of possession
 \1 Keygen (recurring)
   \2 Each bottom tree computes its \cpk\ by MPC
-  \2 Sign bottom root with next top leaf by MPC
+  \2 Sign bottom root with next top leaf by threshold signing, no MPC
   \2 Recurs every 291 days
 \side[10]
 \tbl{lrrr}{Parameter & Bits/AND & Traffic & Average Rate}{
@@ -344,10 +344,9 @@ Bits sent in rounds 1 to 4\\
 \begin{slide}[.6]{Toy MPC -- Check Setup (round 5)}
 \1 A reshare may add errors, so check all tuples first
 \1 Lift the tuples from $\mathbb F_2$ into $\mathbb F_{2^{128}}$
-\1 A coin gives public random $c_0, c_1, c_2 \in \mathbb F_{2^{128}}$
-  \2 $\mathsf{Rand}$ gives 2 shared elements $\gamma_0, \gamma_1$, opened as Shamir shares
+\1 A coin gives public random $c_0, c_1, c_2$ and view weights $r_0, r_1, r_2$ in $\mathbb F_{2^{128}}$
+  \2 $\mathsf{Rand}$ gives the 6 shared elements, opened as Shamir shares
   \2 Abort unless the 3 opened shares of each lie on one line
-  \2 $c_k = H(\kappa, k)$ cut to 128 bits, with key $\kappa = H(\rho, \gamma_0, \gamma_1)$ of round $\rho$
   \2 Weight $\beta_e = \prod_{k : e_k = 1} c_k$ for $e = \sum_k e_k 2^k$
 \1 Conv turns $\sh{v}$ into the Shamir sharing $\langle v \rangle$ locally \cite{CDI05}
   \2 $P_i$ holds $V(i+1)$ for a line $V$ over $\mathbb F_{2^{128}}$ with $V(0) = v$
@@ -357,8 +356,8 @@ Bits sent in rounds 1 to 4\\
 \side
 Messages of a coin\\
 \flow{$s_0$}{$s_0$}{$s_1$}{$s_1$}{$s_2$}{$s_2$}
-\tnote{$s_i$ holds the shares of $P_i$ of $\gamma_0$ and $\gamma_1$, 2 elements of $\mathbb F_{2^{128}}$\\
-All operators open $\gamma_0, \gamma_1$ from $s_0, s_1, s_2$}
+\tnote{$s_i$ holds the shares of $P_i$ of the 6 elements of $\mathbb F_{2^{128}}$\\
+All operators open the 6 elements from $s_0, s_1, s_2$}
 \vspace{16bp}Conv of each operator\\
 \tbl{ll}{Operator & Shamir share $V(i+1)$}{
   $P_0$ & $v_1 \psi_1(1) \oplus v_2 \psi_2(1)$ \\
@@ -375,6 +374,8 @@ So $V(0) = v$, and $\psi_k(k+1) = 0$ removes the term $P_k$ lacks}
   \2 $P(X) = \bigoplus_e A'(X)_e B'(X)_e$, quadratic
 \1 Round 1 reshares $p_0 = P(0)$ and $p_2 = [X^2] P$ in $\mathbb F_{2^{128}}$
   \2 The claim gives $P(1) = C \oplus p_0$, so all of $P$ is shared
+  \2 Round 6 also swaps a weighted sum of the bits of each term
+  \2 The weights come from round 5, and a holder aborts on a mismatch
 \1 Round 2 opens a coin $r \in \mathbb F_{2^{128}}$
   \2 Fold $A \leftarrow A'(r)$, $B \leftarrow B'(r)$
   \2 New claim $C \leftarrow P(r) = p_0 \oplus (C \oplus p_2) r \oplus p_2 r^2$
@@ -383,16 +384,14 @@ So $V(0) = v$, and $\psi_k(k+1) = 0$ removes the term $P_k$ lacks}
 Messages of a halving reshare\\
 \flow{}{$u_0, u_0'$}{$u_1, u_1'$}{}{}{$u_2, u_2'$}
 \tnote{$u_i, u_i'$ are the shares of $P_i$ of $p_0, p_2$, masked as in the AND gate\\
-Round 2 sends a coin as in round 5}
+Round 2 sends a coin of 1 element as in round 5}
 \end{slide}
 
 \begin{slide}[.6]{Toy MPC -- Final Check and Open (rounds 12--15)}
 \1 After 3 halvings the claim is $C = ab$
 \1 Round 12 takes masks $w_a, w_b \in \mathbb F_{2^{128}}$ by $\mathsf{Rand}$
   \2 Reshare $q_0 = w_a w_b$, $q_2 = (w_a \oplus a)(w_b \oplus b)$
-\1 Round 13 opens a coin $r \in \mathbb F_{2^{128}}$ with digests
-  \2 A digest of each held term goes to all
-  \2 Abort if two holders of a term hold different copies
+\1 Round 13 opens a coin $r \in \mathbb F_{2^{128}}$
 \1 Round 14 opens $u, v, w \in \mathbb F_{2^{128}}$, accepted iff $uv = w$
   \2 $u = w_a \oplus r (w_a \oplus a)$ and $v = w_b \oplus r (w_b \oplus b)$
   \2 $w = q_0 \oplus (C \oplus q_0 \oplus q_2) r \oplus q_2 r^2$
@@ -410,10 +409,12 @@ $H$ is a collision-resistant hash}
 \tbl{lll}{Round & Step & Each operator sends}{
   1, 2, 3 & AND layers & 4, 2, 1 elements of $\mathbb F_2$ to next \\
   4 & Rerand & 1 element of $\mathbb F_2$ to next \\
-  5, 7, 9, 11 & Coin & 2 elements of $\mathbb F_{2^{128}}$ to both others \\
-  6, 8, 10 & Halving & 2 elements of $\mathbb F_{2^{128}}$ to next \\
+  5 & Coin & 6 elements of $\mathbb F_{2^{128}}$ to both others \\
+  7, 9, 11 & Coin & 1 element of $\mathbb F_{2^{128}}$ to both others \\
+  6 & Halving and views & 2 elements of $\mathbb F_{2^{128}}$ to next, 1 weighted sum to both others \\
+  8, 10 & Halving & 2 elements of $\mathbb F_{2^{128}}$ to next \\
   12 & Final masks & 2 elements of $\mathbb F_{2^{128}}$ to next \\
-  13 & Coin and digests & 2 elements of $\mathbb F_{2^{128}}$ and 2 digests to both others \\
+  13 & Coin & 1 element of $\mathbb F_{2^{128}}$ to both others \\
   14 & Final open & 3 elements of $\mathbb F_{2^{128}}$ to both others \\
   15 & Output open & 1 element of $\mathbb F_2$ and 1 hash}
 \tnote{Next means $P_0 \to P_2$, $P_1 \to P_0$, $P_2 \to P_1$}

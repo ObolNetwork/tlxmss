@@ -1,6 +1,6 @@
 name = "threshold-lean-xmss-security"
 version = "0.1.0"
-defaultTargets = ["ThresholdLeanXmss", "ThresholdLeanXmssProofs"]
+defaultTargets = ["ThresholdLeanXmss", "ThresholdLeanXmssProofs", "ThresholdLeanXmssDkg", "ThresholdLeanXmssDkgProofs"]
 
 [[require]]
 name = "VCVio"
@@ -28,3 +28,11 @@ roots = ["ThresholdLeanXmss.Proofs"]
 [[lean_lib]]
 name = "ThresholdLeanXmssTest"
 globs = ["ThresholdLeanXmssTest.+"]
+
+# The setup protocol and its proofs.
+[[lean_lib]]
+name = "ThresholdLeanXmssDkg"
+
+[[lean_lib]]
+name = "ThresholdLeanXmssDkgProofs"
+roots = ["ThresholdLeanXmssDkg.Proofs"]

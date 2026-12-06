@@ -24,17 +24,15 @@ jobs:
         run: |
           ! grep -nE 'skipKernelTC|debug\.' formal/lakefile.toml
       # The action installs the toolchain of `formal/lean-toolchain`, fetches the Mathlib cache and runs `lake build`
-      # on the default targets: the signing library `ThresholdLeanXmss` with its proofs `ThresholdLeanXmssProofs`. It
-      # uses the manifest of the repository and does not run `lake update`.
+      # on the default signing and DKG targets with the pinned manifest.
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: formal
       # The library code imports no module of a `Proofs` folder, so a proof cannot change a definition. Across the
-      # roots, only the tests import the library.
+      # roots, the DKG can use signing and only tests can use tests.
       - name: Check the imports against the library roots
         run: python3 -I .github/scripts/check_imports.py
-      # The controls and the test vectors are outside the default targets. `Claims.lean` applies each of the two
-      # theorems at the type of its claim.
+      # The tests apply each signing and DKG theorem at its stated type and build the controls.
       - name: Build the controls and the test vectors
         working-directory: formal
         run: lake build ThresholdLeanXmssTest
@@ -42,7 +40,14 @@ jobs:
       - name: Forbid proof escapes
         run: |
           python3 -I .github/scripts/escape_scan.py \
-            formal/ThresholdLeanXmss formal/ThresholdLeanXmss.lean formal/ThresholdLeanXmssTest
+            formal/ThresholdLeanXmss formal/ThresholdLeanXmss.lean formal/ThresholdLeanXmssTest \
+            formal/ThresholdLeanXmssDkg formal/ThresholdLeanXmssDkg.lean
+      # The library and proof modules have no raised limit, no silenced linter, no `bv_decide` and no command that
+      # only prints.
+      - name: Forbid raised limits, silenced linters and print commands
+        run: |
+          ! grep -rnE 'set_option +(maxHeartbeats|maxRecDepth|synthInstance\.maxHeartbeats|linter\.[A-Za-z.]+ +false)|bv_decide|^ *#(eval|check|print)' \
+            formal/ThresholdLeanXmss formal/ThresholdLeanXmss.lean formal/ThresholdLeanXmssDkg formal/ThresholdLeanXmssDkg.lean
       # Each declaration of the library, of its proofs and of the tests depends only on `propext`, `Classical.choice`
       # and `Quot.sound`. Lean collects the axioms through each dependency, as `#print axioms` does.
       - name: Check the axioms of each declaration

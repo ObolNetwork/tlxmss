@@ -10,15 +10,19 @@ Lean parses the header of each file, so an import that spans lines or follows a 
 It fails, and prints each bad import, if one of these rules does not hold.
 
 * The library code imports no module of a `Proofs` folder, so a proof cannot change a definition.
-* Across the roots, only the tests import the library.
+* The DKG can import the signing library. The signing library cannot import the DKG.
+* Only tests import tests.
 """
 import json
 import pathlib
 import subprocess
 
 FORMAL = pathlib.Path(__file__).resolve().parents[2] / 'formal'
-ROOTS = ('ThresholdLeanXmss', 'ThresholdLeanXmssTest')
-ALLOWED = {('ThresholdLeanXmssTest', 'ThresholdLeanXmss')}
+SIGNING = 'ThresholdLeanXmss'
+DKG = 'ThresholdLeanXmssDkg'
+TESTS = 'ThresholdLeanXmssTest'
+ROOTS = (SIGNING, DKG, TESTS)
+ALLOWED = {(DKG, SIGNING), (TESTS, SIGNING), (TESTS, DKG)}
 
 
 def place(module):
@@ -26,7 +30,7 @@ def place(module):
     parts = module.split('.')
     if parts[0] not in ROOTS:
         return None
-    return parts[0], parts[0] != 'ThresholdLeanXmssTest' and parts[1:2] == ['Proofs']
+    return parts[0], parts[0] != TESTS and parts[1:2] == ['Proofs']
 
 
 files = sorted(str(p.relative_to(FORMAL)) for root in ROOTS
@@ -42,7 +46,7 @@ for file, entry in zip(files, entries):
     root, proof = place(file[:-len('.lean')].replace('/', '.'))
     for module in (i['module'] for i in entry['result']['imports']):
         other = place(module)
-        if root != 'ThresholdLeanXmssTest' and not proof and 'Proofs' in module.split('.'):
+        if root != TESTS and not proof and 'Proofs' in module.split('.'):
             bad.append(f'{file}: library code imports the proof module {module}')
         if other and other[0] != root and (root, other[0]) not in ALLOWED:
             bad.append(f'{file}: imports {module} across the roots')
