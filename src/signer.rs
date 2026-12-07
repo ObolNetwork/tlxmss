@@ -380,7 +380,12 @@ mod tests {
 
     /// A DKG of 8 keys with 64 VRF slots at `t`-of-`(2t - 1)`, over the in-memory transport. It returns the public key.
     fn dkg(t: usize, dirs: &[TempDir]) -> [u8; 32] {
-        let networks = net::memory(2 * t - 1);
+        dkg_shape(2 * t - 1, None, 8, dirs)
+    }
+
+    /// A DKG of `leaves` keys with 64 VRF slots at `n` operators with the threshold `threshold` of the request.
+    fn dkg_shape(n: usize, threshold: Option<usize>, leaves: u32, dirs: &[TempDir]) -> [u8; 32] {
+        let networks = net::memory(n);
         let keys: Vec<Vec<u8>> = thread::scope(|s| {
             let handles: Vec<_> = networks
                 .into_iter()
@@ -390,9 +395,9 @@ mod tests {
                         let keygen = (dir.to_path_buf(), settings(dkg::BATCH_SIZE));
                         let server = Server::new(network, None, dir.to_path_buf(), Some(keygen), TIMEOUT);
                         let keygen = Session::Keygen {
-                            leaves: 8,
+                            leaves,
                             vrf_slots: 64,
-                            threshold: None,
+                            threshold,
                         };
                         Runtime::new().unwrap().block_on(server.run(1, &keygen)).unwrap()
                     })
@@ -470,6 +475,52 @@ mod tests {
         assert!(verifies(&public_key, &[5; 32], &signature));
         let signature = signers[1].submit_with_quorum(3, [6; 32], &[1, 3, 4]).wait().unwrap();
         assert!(verifies(&public_key, &[6; 32], &signature));
+    }
+
+    #[test]
+    fn after_a_dkg_at_3_of_4_and_an_export_each_of_the_four_quorums_signs_at_several_leaves_with_one_signature() {
+        let dirs = temp_dirs(4);
+        let public_key = dkg_shape(4, Some(3), 16, &dirs);
+        for (id, dir) in dirs.iter().enumerate() {
+            let key = KeyShare::from_prawns(dir).unwrap();
+            assert_eq!(
+                (key.id(), key.threshold(), key.operators(), key.leaves()),
+                (id, 3, 4, 16)
+            );
+            assert!(!dir.join("prawns/mpc_keys").exists());
+        }
+        let keys = export_and_load(&dirs);
+        for (id, (key, dir)) in keys.iter().zip(&dirs).enumerate() {
+            assert_eq!((key.id(), key.threshold(), key.operators()), (id, 3, 4));
+            let keystore = Keystore::read(&dir.join("keystore.json")).unwrap();
+            assert_eq!(
+                (keystore.threshold, keystore.operators, keystore.index),
+                (3, 4, id as u32)
+            );
+            // The secret is the operator file of 3 signing seeds and 4 pair keys, and the VRF seed: no MPC key.
+            let secret = keystore.decrypt(PASSWORD).unwrap();
+            assert_eq!(secret.operator.len(), 3 + 16 + 32 * (3 + 4));
+        }
+        let signers = signers(keys, &dirs, TIMEOUT);
+        let quorums: Vec<Vec<usize>> = (0..4).map(|out| (0..4).filter(|&i| i != out).collect()).collect();
+        for leaf in [0, 5, 9, 15] {
+            let root = [leaf as u8 + 1; 32];
+            let signatures: Vec<Signature> = quorums
+                .iter()
+                .map(|quorum| {
+                    let signer = &signers[quorum[0]];
+                    let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
+                    assert_eq!(signature[..4], leaf.to_le_bytes());
+                    assert!(verifies(&public_key, &root, &signature));
+                    assert!(!verifies(&public_key, &[0; 32], &signature));
+                    signature
+                })
+                .collect();
+            assert!(
+                signatures.iter().all(|signature| *signature == signatures[0]),
+                "leaf {leaf}"
+            );
+        }
     }
 
     /// Dealt key shares of 8 keys at 2-of-3, from their directories.

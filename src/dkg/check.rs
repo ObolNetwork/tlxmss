@@ -515,9 +515,10 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
+    use crate::dkg::BATCH_SIZE;
     use crate::dkg::check::*;
     use crate::dkg::circuit::{Keccak, evaluate};
-    use crate::dkg::mpc::tests::local_parties;
+    use crate::dkg::mpc::tests::{group_operators, local_parties};
     use crate::dkg::mpc::{Coins, MpcGroup, Replicated, Tamper, Word};
     use crate::prawns::Group;
 
@@ -551,7 +552,17 @@ mod tests {
         send: Tamper,
         tamper: impl Fn(&Party, &mut Tuples, &mut Replicated<25>) + Sync,
     ) -> Vec<Result<(), String>> {
-        local_parties(t, reshare, async |mut party, _| {
+        tampered_group(&Group::new(t), reshare, send, tamper)
+    }
+
+    /// [`tampered`] for any signing group, with the MPC on its own sharing.
+    fn tampered_group(
+        group: &Group,
+        reshare: Reshare,
+        send: Tamper,
+        tamper: impl Fn(&Party, &mut Tuples, &mut Replicated<25>) + Sync,
+    ) -> Vec<Result<(), String>> {
+        group_operators(group, reshare, BATCH_SIZE, async |mut party, _| {
             if party.id == 0 {
                 party.tamper = send;
             }
@@ -1049,6 +1060,99 @@ mod tests {
                 let naive = naive_round(&x, &y, &outcomes[0].3, &challenges[..j]);
                 assert_eq!(summed, naive, "t = {t}, j = {j}");
             }
+        }
+    }
+
+    #[test]
+    fn at_3_of_4_with_degree_1_over_4_points_the_check_passes_honest_tuples_and_aborts_on_each_deviation() {
+        // The MPC of 3-of-4 runs on the four terms {i}, each held by three operators, with Shamir shares of degree 1.
+        let sign = Group::shape(4, 3).unwrap();
+        let access = MpcGroup::new(sign.clone()).group;
+        assert_eq!((access.terms.len(), access.t), (4, 2));
+        for reshare in [Reshare::Collector, Reshare::Peer] {
+            let outcomes = tampered_group(&sign, reshare, honest, |_, _, _| ());
+            assert!(outcomes.iter().all(Result::is_ok), "{reshare:?}: {outcomes:?}");
+            // An additive error on every copy of a term, or one wrong copy of a tuple, fails every operator.
+            let flip_held_term_zero = |party: &Party, tuples: &mut Tuples, _: &mut Replicated<25>| {
+                if let Some(k) = party.held.iter().position(|&term| term == 0) {
+                    tuples.z[k].resize(SLICES * slice_length(tuples.x[0].len()), 0);
+                    tuples.z[k][77] ^= 1 << 13;
+                }
+            };
+            let flip_one_tuple_copy = |party: &Party, tuples: &mut Tuples, _: &mut Replicated<25>| {
+                if party.id == 1 {
+                    tuples.z[0][77] ^= 1 << 13;
+                }
+            };
+            for tamper in [
+                &flip_held_term_zero as &(dyn Fn(&Party, &mut Tuples, &mut Replicated<25>) + Sync),
+                &flip_one_tuple_copy,
+            ] {
+                let outcomes = tampered_group(&sign, reshare, honest, tamper);
+                assert!(outcomes.iter().all(Result::is_err), "{reshare:?}: {outcomes:?}");
+            }
+            // A flipped view bit makes the views of its term differ at its other holders.
+            let flipped = OnceLock::new();
+            let flip_a_view_bit = |party: &Party, tuples: &mut Tuples, _: &mut Replicated<25>| {
+                if party.id == 1 {
+                    let k = tuples.views.iter().position(|view| !view.is_empty()).unwrap();
+                    flipped.set(party.held[k]).unwrap();
+                    let last = tuples.views[k].last().unwrap().clone().next_back().unwrap();
+                    tuples.z[k][last + LANES - 1] ^= 1 << 63;
+                }
+            };
+            let outcomes = tampered_group(&sign, reshare, honest, flip_a_view_bit);
+            assert_views_differ(outcomes.into_iter().enumerate(), &access, *flipped.get().unwrap(), 1);
+            // A wrong copy of an output reaches the member of its term, which aborts.
+            let term = access.held(1)[0];
+            let flip_one_copy = |party: &Party, _: &mut Tuples, blocks: &mut Replicated<25>| {
+                if party.id == 1 {
+                    blocks.parts[1][3].0[2] ^= 1;
+                }
+            };
+            let outcomes = tampered_group(&sign, reshare, honest, flip_one_copy);
+            for (id, outcome) in outcomes.into_iter().enumerate().filter(|&(id, _)| id != 1) {
+                let expected = match access.holds(id, term) {
+                    true => Ok(()),
+                    false => Err(format!("the holders of term {term} send different copies")),
+                };
+                assert_eq!(outcome, expected, "operator {id}, {reshare:?}");
+            }
+        }
+        // In peer mode a contribution sent with a flipped bit to every co-holder splits the views of `T_0`, and a flip
+        // that operator 0 also keeps fails the multiplication check at every operator.
+        let flip_to_every_co_holder = |channel: &Channel, mut outgoing: Vec<Vec<u64>>| {
+            if channel.rounds == 0 {
+                let co_holders = outgoing.iter_mut().skip(1).filter(|words| !words.is_empty());
+                co_holders.for_each(|words| words[0] ^= 1);
+            }
+            outgoing
+        };
+        let flip_every_copy = |channel: &Channel, mut outgoing: Vec<Vec<u64>>| {
+            if channel.rounds == 0 {
+                outgoing
+                    .iter_mut()
+                    .filter(|words| !words.is_empty())
+                    .for_each(|words| words[0] ^= 1);
+            }
+            outgoing
+        };
+        let peer_term = MpcGroup::new(sign.clone()).peer_terms[0];
+        let outcomes = tampered_group(&sign, Reshare::Peer, flip_to_every_co_holder, |_, _, _| ());
+        assert_views_differ(outcomes.into_iter().enumerate(), &access, peer_term, 0);
+        let outcomes = tampered_group(&sign, Reshare::Peer, flip_every_copy, |_, _, _| ());
+        assert_eq!(outcomes, vec![Err("the AND tuples fail the check".to_string()); 4]);
+        // In collector mode a collector that forwards a flipped term to one holder splits the views of that term.
+        let stars = &MpcGroup::new(sign.clone()).collectors;
+        let mut forwarded = (0..25).map(|gate| stars[gate % stars.len()]);
+        let (term, _) = forwarded.find(|&(k, kappa)| kappa == 0 && access.holds(3, k)).unwrap();
+        let outcomes = tampered_group(&sign, Reshare::Collector, flip_forwarded, |_, _, _| ());
+        let holders: Vec<usize> = access.holders(term).into_iter().filter(|&i| i != 0).collect();
+        for (id, outcome) in outcomes.into_iter().enumerate().filter(|(id, _)| holders.contains(id)) {
+            assert!(
+                outcome.unwrap_err().ends_with("sends other view values"),
+                "operator {id}"
+            );
         }
     }
 }

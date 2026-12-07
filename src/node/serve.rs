@@ -460,7 +460,8 @@ pub async fn sign(
 /// exactly this pair.
 ///
 /// `f = (n - 1) / 2` is the DKG bound `m`, which bounds the unforgeability of every supported shape, and it is `n / 2`
-/// at odd `n`, as upstream. At 3-of-4, `f = 1` and `Q = 3`, so one silent operator does not stop the signing.
+/// at odd `n`, as upstream. At 3-of-4, `f = 1` and `Q = 3`: two quorums of 3 among 4 share 2 operators, one of them
+/// honest. The exchange still waits for all `n` operators.
 #[instrument(skip_all, fields(leaf = leaf))]
 pub async fn acknowledge(dir: &Path, network: &Arc<Network>, leaf: u32, message: &[u8]) -> Outcome {
     let (n, f) = (network.n, (network.n - 1) / 2);
@@ -511,7 +512,7 @@ mod tests {
     use crate::dkg::tests::settings;
     use crate::node::serve::*;
     use crate::node::store::tests::{temp_dir, temp_dirs};
-    use crate::prawns::tests::{local_networks, networks};
+    use crate::prawns::tests::{local_networks, memory_group, networks};
 
     fn server(dir: &Path, network: Arc<Network>) -> Server {
         let key = KeyShare::from_prawns(dir).ok();
@@ -785,6 +786,30 @@ mod tests {
     }
 
     #[test]
+    fn a_ceremony_of_4_operators_needs_a_threshold_of_a_supported_shape() {
+        let dirs = temp_dirs(4);
+        let outcomes = memory_group(&Group::with_shape(4, 3), async |network, _| {
+            let server = server(&dirs[network.id], network);
+            let request = |threshold| Session::Keygen {
+                leaves: 4,
+                vrf_slots: 0,
+                threshold,
+            };
+            [None, Some(4), Some(1), Some(2), Some(3)].map(|t| server.session(&request(t)).err())
+        });
+        let shapes = Some("the DKG supports t-of-4 only for t in 2..=3 at n = 4".to_string());
+        let refused = |t: usize| shapes.as_ref().map(|error| error.replace("t-of", &format!("{t}-of")));
+        let expected = [
+            Some("4 operators need an explicit threshold".to_string()),
+            refused(4),
+            refused(1),
+            None,
+            None,
+        ];
+        assert!(outcomes.iter().all(|outcome| *outcome == expected), "{outcomes:?}");
+    }
+
+    #[test]
     fn a_session_keeps_its_fields_in_the_announcement() {
         let (quorum, message) = (vec![0, 2], vec![3; 32]);
         let sessions = [
@@ -799,11 +824,17 @@ mod tests {
                 message: message.clone(),
             },
             Session::Acknowledge { leaf: 9, message },
+            Session::Keygen {
+                leaves: 8,
+                vrf_slots: 2,
+                threshold: Some(3),
+            },
         ];
         let bytes = [
             vec![0, 0, 16, 0, 0, 0, 0, 0, 0],
             [&[2, 9, 0, 0, 0, 2, 0, 2][..], &[3; 32]].concat(),
             [&[3, 9, 0, 0, 0][..], &[3; 32]].concat(),
+            vec![0, 8, 0, 0, 0, 2, 0, 0, 0, 3],
         ];
         for (session, bytes) in sessions.iter().zip(bytes) {
             assert_eq!(session.bytes(), bytes);
