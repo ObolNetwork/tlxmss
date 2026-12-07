@@ -255,6 +255,37 @@ pub mod tests {
     use crate::wots::{LOG_LIFETIME, address, tweak};
 
     /// Each operator runs `run` with its network and random seeds of all terms.
+    /// Runs `run` at each operator of a `t`-of-`(2t - 1)` group in memory, with the [`crate::node::net::memory`]
+    /// transport in place of TCP.
+    pub fn memory_networks<T: Send>(t: usize, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
+        let group = Group::new(t);
+        let (all_seeds, _) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        let networks = crate::node::net::memory(group.n);
+        thread::scope(|s| {
+            let handles: Vec<_> = networks
+                .into_iter()
+                .map(|network| {
+                    let (all_seeds, run) = (&all_seeds, &run);
+                    s.spawn(move || Runtime::new().unwrap().block_on(run(network, all_seeds.clone())))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    /// [`memory_networks`] or [`local_networks`].
+    pub fn networks<T: Send>(
+        in_memory: bool,
+        t: usize,
+        run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync,
+    ) -> Vec<T> {
+        if in_memory {
+            memory_networks(t, run)
+        } else {
+            local_networks(t, run)
+        }
+    }
+
     pub fn local_networks<T: Send>(t: usize, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
         let group = Group::new(t);
         let (all_seeds, _) = dealer::secrets(&group, &mut StdRng::from_os_rng());
