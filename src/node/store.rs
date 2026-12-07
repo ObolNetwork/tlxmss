@@ -5,7 +5,7 @@
 //! - The records of the agreement on the messages stay in the directory of the operator.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -155,24 +155,34 @@ pub fn tree_file(dir: &Path) -> PathBuf {
 
 /// Writes `message` to the new file `name` and syncs it to disk. If the file exists, it must hold
 /// the same message.
+///
+/// The record appears with its whole message: a task writes and syncs a temporary file and then links it to `name`,
+/// which fails if `name` exists. So a concurrent task that finds the record reads the whole message, never an empty
+/// file that is still being written.
 pub fn record(dir: &Path, name: &str, message: &[u8]) -> Result<(), String> {
     let path = dir.join(name);
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(message).unwrap();
-            file.sync_all().unwrap();
-            File::open(dir).unwrap().sync_all().unwrap();
-            Ok(())
-        }
-        // Another task can read the file before the task that wrote it syncs it, so this task syncs
+    let temporary = dir.join(format!(".{name}.{:016x}", rand::random::<u64>()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .unwrap();
+    file.write_all(message).unwrap();
+    file.sync_all().unwrap();
+    let linked = fs::hard_link(&temporary, &path);
+    fs::remove_file(&temporary).unwrap();
+    match linked {
+        Ok(()) => {}
+        // Another task can read the record before the task that linked it syncs the directory, so this task syncs
         // it too.
-        Err(_) if fs::read(&path).unwrap() == message => {
-            File::open(&path).unwrap().sync_all().unwrap();
-            File::open(dir).unwrap().sync_all().unwrap();
-            Ok(())
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && fs::read(&path).unwrap() == message => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return Err(format!("{name} holds another message or an incomplete record"));
         }
-        Err(_) => Err(format!("{name} holds another message or an incomplete record")),
+        Err(error) => panic!("{}: {error}", path.display()),
     }
+    File::open(dir).unwrap().sync_all().unwrap();
+    Ok(())
 }
 
 /// The file of a tree holds its Merkle levels from the leaves to the root, as `wots::levels` gives them. The rows of
