@@ -154,18 +154,18 @@ The tags of the threshold PRF and of the signing masks are a difference from the
 
 | tag                                                              | input after the tag                                                 | section                          |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------- | -------------------------------- |
-| $\texttt{"thlxmss-copy"}$                                        | the copy $v_T$                                                      | 1.7                              |
+| $\texttt{"tlxmss-copy"}$                                        | the copy $v_T$                                                      | 1.7                              |
 | $\texttt{"rss-prss"}$                                            | a PRSS key and the session id, which give a PRG key                 | 1.1.4                            |
-| $\texttt{"thlxmss-derive"}$                                      | the phase, the kind and the parts, which the next three rows give   | 3.1                              |
+| $\texttt{"tlxmss-derive"}$                                      | the phase, the kind and the parts, which the next three rows give   | 3.1                              |
 | kind $0$                                                         | all parts of $P$, and the first 16 bytes of the hash give $P$       | 3.1                              |
 | kind $1$                                                         | the parts of $\mathrm{holders}(T)$ in increasing order              | 3.1                              |
 | kind $2$                                                         | the part of the lower of $i, j$ for the higher, then the other part | 3.1                              |
-| $\texttt{"thlxmss-shared-keys"}$                                 | the phase and the term keys that the sender and the receiver share  | 3.1                              |
-| $\texttt{"thlxmss-commit"}$                                      | the phase, the sender, the receiver and the reveal                  | 3.1                              |
-| $\texttt{"thlxmss-prf"}$                                         | $`\mathrm{seed}_T`$ and the PRF input $x$                           | 3.1                              |
-| $\texttt{"thlxmss-vote"}$                                        | the kind of the ceremony and its public result                      | 3.1                              |
-| $\texttt{"thlxmss-session"}$                                     | the descriptor and the fresh values of all operators in their order | 3.1                              |
-| $\texttt{"thlxmss-mask"}$                                        | $K_{ij}$, $x$, $m$ and $J$                                          | [`sign.md`](sign.md#21-eval) 2.1 |
+| $\texttt{"tlxmss-shared-keys"}$                                 | the phase and the term keys that the sender and the receiver share  | 3.1                              |
+| $\texttt{"tlxmss-commit"}$                                      | the phase, the sender, the receiver and the reveal                  | 3.1                              |
+| $\texttt{"tlxmss-prf"}$                                         | $`\mathrm{seed}_T`$ and the PRF input $x$                           | 3.1                              |
+| $\texttt{"tlxmss-vote"}$                                        | the kind of the ceremony and its public result                      | 3.1                              |
+| $\texttt{"tlxmss-session"}$                                     | the descriptor and the fresh values of all operators in their order | 3.1                              |
+| $\texttt{"tlxmss-mask"}$                                        | $K_{ij}$, $x$, $m$ and $J$                                          | [`sign.md`](sign.md#21-eval) 2.1 |
 
 #### 1.1.5 Building-block table
 
@@ -505,7 +505,7 @@ $\mathsf{OpenRep}([\negthinspace[ v ]\negthinspace]) \to v$ or abort. One round,
 
 The steps run for every term $T$ and every $P_j$, $j \in T$.
 
-1. $\mathrm{owner}(T)$ sends $v_T$ to $P_j$. Every other holder of $T$ sends $`H(\texttt{"thlxmss-copy"} \,\Vert\, v_T)`$ to $P_j$.
+1. $\mathrm{owner}(T)$ sends $v_T$ to $P_j$. Every other holder of $T$ sends $`H(\texttt{"tlxmss-copy"} \,\Vert\, v_T)`$ to $P_j$.
 2. $P_j$ aborts unless the hash of the copy equals every received hash.
 3. $P_j$ outputs $v = c + \sum_T v_T$.
 
@@ -515,7 +515,7 @@ At most $t - 1$ of the $t$ holders are corrupt, so an honest copy or an honest h
 
 #### Privacy
 
-$\mathsf{OpenRep}$ opens only outputs of $\mathsf{Rerand}$, whose fresh terms reveal only $v$. Without it, an output linear in the PRF inputs has the terms $\mathrm{H16}(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)$, which a later holder of the seeds recomputes.
+$\mathsf{OpenRep}$ opens only outputs of $\mathsf{Rerand}$, whose fresh terms reveal only $v$. Without it, an output linear in the PRF inputs has the terms $\mathrm{H16}(\texttt{"tlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)$, which a later holder of the seeds recomputes.
 
 #### Use
 
@@ -762,7 +762,7 @@ b_0 \wedge \dots \wedge b_7 = \mathsf{OpenRep}\big( [\negthinspace[ z' ]\negthin
 
 | toy              | Threshold leanXMSS                                                                                                                                                                                                                    |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 8 random bits    | the chain start $`F(x) = \bigoplus_T \mathrm{H16}(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)`$, the threshold PRF of [BBDLN26](https://eprint.iacr.org/2026/2142), a $\mathsf{Rand}$ with chosen input, no message |
+| 8 random bits    | the chain start $`F(x) = \bigoplus_T \mathrm{H16}(\texttt{"tlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)`$, the threshold PRF of [BBDLN26](https://eprint.iacr.org/2026/2142), a $\mathsf{Rand}$ with chosen input, no message |
 | 3 AND layers     | 3 Keccak-f[1600] per chain, 24 layers each, with the 1600 AND gates of $\chi$ in each layer                                                                                                                                           |
 | 1 gate per layer | the gates of one layer for all 128 chains of a batch, in one $\mathsf{Reshare}$ round                                                                                                                                                 |
 | the AND          | the chain end $y_3$, $y_1 \oplus F(x_1)$, $y_2 \oplus F(x_2)$ and a commitment to $F(A_{\mathrm{rnd}}(e))$, in both layers                                                                                                          |
@@ -779,11 +779,11 @@ After the vote of bottom tree $b$, the first $t$ operators sign its root with to
 
 #### Setup
 
-The seed generation deals $P$, $`\mathrm{seed}_T`$ and $K_{ij}$ once by the commit-reveal of [Wam26, Section 2.1](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex) and one more round, the echo. A ceremony has no setup of its own, because $`\mathrm{seed}_T`$ and $K_{ij}$ are its PRSS keys. Each key and $P$ hash the tag $\texttt{"thlxmss-derive"}$ of 1.1.4, the phase, the kind and the revealed parts.
+The seed generation deals $P$, $`\mathrm{seed}_T`$ and $K_{ij}$ once by the commit-reveal of [Wam26, Section 2.1](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex) and one more round, the echo. A ceremony has no setup of its own, because $`\mathrm{seed}_T`$ and $K_{ij}$ are its PRSS keys. Each key and $P$ hash the tag $\texttt{"tlxmss-derive"}$ of 1.1.4, the phase, the kind and the revealed parts.
 
 | round | seed generation, from $P_i$ to $P_j$                                                                                                |
 | ----- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 1     | $`\mathrm{com}_{i \to j} = H(\texttt{"thlxmss-commit"} \,\Vert\, 0 \,\Vert\, i \,\Vert\, j \,\Vert\, \mathrm{reveal}_{i \to j})`$, each of $0$, $i$ and $j$ one byte |
+| 1     | $`\mathrm{com}_{i \to j} = H(\texttt{"tlxmss-commit"} \,\Vert\, 0 \,\Vert\, i \,\Vert\, j \,\Vert\, \mathrm{reveal}_{i \to j})`$, each of $0$, $i$ and $j$ one byte |
 | 2     | its part of $P$, its parts of the shared terms in term order, and its pair part for $j$                                             |
 | 3     | $H$ of all parts of $P$, and the echo hash                                                                                          |
 
@@ -795,7 +795,7 @@ The seed generation deals $P$, $`\mathrm{seed}_T`$ and $K_{ij}$ once by the comm
 Each ceremony starts with one session round, the protocol $\mathsf{init}$ of [BLR04, Section 2.2](https://eprint.iacr.org/2004/006) with each operator as the initiator.
 
 1. $P_i$ sends to each $P_j$ the descriptor $D$ and a fresh value $r_i$ of 32 bytes. $D$ is the tree ($0$ for the top tree, $b + 1$ for bottom tree $b$), the count of the keys, the reshare mode and the batch size, each as `u64`.
-2. $P_i$ aborts if a message is not $D \,\Vert\, r_j$. Else $`\mathrm{sid} = H(\texttt{"thlxmss-session"} \,\Vert\, D \,\Vert\, r_0 \,\Vert\, \dots \,\Vert\, r_{n-1})`$.
+2. $P_i$ aborts if a message is not $D \,\Vert\, r_j$. Else $`\mathrm{sid} = H(\texttt{"tlxmss-session"} \,\Vert\, D \,\Vert\, r_0 \,\Vert\, \dots \,\Vert\, r_{n-1})`$.
 
 - The session id has the fresh value of each honest operator, so an honest operator uses it in one ceremony only. Two honest operators with one session id got their values from each other in one ceremony, unless $H$ collides.
 - A coalition can give two honest operators different session ids. Then their PRG keys are different, but no argument shows that the check aborts. [BLR04](https://eprint.iacr.org/2004/006) also gives no agreement for a corrupt initiator.
@@ -813,7 +813,7 @@ The commitment $c_e$ fixes the randomizer value $F(A_{\mathrm{rnd}}(e))$, which 
 
 The seed generation and each whole run of a tree end with one vote on an assumed broadcast channel. The note and [GS20](https://eprint.iacr.org/2020/134) have no vote.
 
-1. $P_i$ broadcasts $`h_i = H(\texttt{"thlxmss-vote"} \,\Vert\, \mathrm{kind} \,\Vert\, \mathrm{result}_i)`$, or the empty vote if its ceremony fails or passes `--time-limit`.
+1. $P_i$ broadcasts $`h_i = H(\texttt{"tlxmss-vote"} \,\Vert\, \mathrm{kind} \,\Vert\, \mathrm{result}_i)`$, or the empty vote if its ceremony fails or passes `--time-limit`.
 2. $P_i$ writes its output files only if each $h_j$ equals $h_i$. An empty vote stops the ceremony of each operator.
 
 | ceremony        | public result in the vote                                               |

@@ -6,15 +6,15 @@ use std::time::Duration;
 use std::{env, fs, io, thread};
 
 use clap::{Parser, ValueEnum};
-use thlxmss::dkg::mpc::LANES;
-use thlxmss::dkg::mpc::reshare::Reshare;
-use thlxmss::dkg::{BATCH_SIZE, Settings};
-use thlxmss::keystore::{Kdf, Keystore};
-use thlxmss::node::serve::{KeySource, Session};
-use thlxmss::node::{net, serve};
-use thlxmss::signer::{self, KeyShare};
-use thlxmss::wots;
 use tikv_jemallocator::Jemalloc;
+use tlxmss::dkg::mpc::LANES;
+use tlxmss::dkg::mpc::reshare::Reshare;
+use tlxmss::dkg::{BATCH_SIZE, Settings};
+use tlxmss::keystore::{Kdf, Keystore};
+use tlxmss::node::serve::{KeySource, Session};
+use tlxmss::node::{net, serve};
+use tlxmss::signer::{self, KeyShare};
+use tlxmss::wots;
 use tokio::net::TcpStream;
 use tracing_forest::ForestLayer;
 use tracing_forest::printer::{MakeStderr, PrettyPrinter};
@@ -53,7 +53,7 @@ enum Command {
         #[arg(
             long,
             requires_all = ["cache", "data_dir"],
-            help = "A keystore of `export` in place of --sk, with its password in THLX_PASSWORD or --password-file"
+            help = "A keystore of `export` in place of --sk, with its password in TLXMSS_PASSWORD or --password-file"
         )]
         keystore: Option<PathBuf>,
         #[arg(long, help = "The public cache of the keystore")]
@@ -103,7 +103,7 @@ enum Command {
         out: PathBuf,
         #[arg(long, help = "The new public cache file")]
         cache: PathBuf,
-        #[arg(long, help = "A file that holds the password, else THLX_PASSWORD")]
+        #[arg(long, help = "A file that holds the password, else TLXMSS_PASSWORD")]
         password_file: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = KdfName::Scrypt, help = "The key derivation of the keystore")]
         kdf: KdfName,
@@ -287,14 +287,14 @@ enum KdfName {
     Pbkdf2,
 }
 
-/// The password of a keystore, from the file without a final newline, or else from `THLX_PASSWORD`.
+/// The password of a keystore, from the file without a final newline, or else from `TLXMSS_PASSWORD`.
 fn password(file: Option<&Path>) -> String {
     match file {
         Some(file) => {
             let text = fs::read_to_string(file).unwrap_or_else(|error| fail(format!("{}: {error}", file.display())));
             text.strip_suffix('\n').unwrap_or(&text).to_string()
         }
-        None => env::var("THLX_PASSWORD").unwrap_or_else(|_| fail("give --password-file or THLX_PASSWORD")),
+        None => env::var("TLXMSS_PASSWORD").unwrap_or_else(|_| fail("give --password-file or TLXMSS_PASSWORD")),
     }
 }
 

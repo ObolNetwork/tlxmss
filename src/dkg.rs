@@ -53,15 +53,15 @@ pub mod mpc;
 pub const BATCH_SIZE: usize = 32 * LANES;
 
 /// The tag of the vote of a ceremony.
-pub const VOTE: &Tag = &tag(b"thlxmss-vote");
+pub const VOTE: &Tag = &tag(b"tlxmss-vote");
 
 /// The tag of the VRF seed. A validator's VRF secrets are known to all its operators: the seed is a hash of the
 /// contributions that each operator reveals to all in `seed_gen`, so no operator alone chooses it, and its tree needs
 /// no MPC.
-pub const VRF_SEED: &Tag = &tag(b"thlxmss-vrf-seed");
+pub const VRF_SEED: &Tag = &tag(b"tlxmss-vrf-seed");
 
 /// The tag of the session id of a ceremony.
-pub const SESSION: &Tag = &tag(b"thlxmss-session");
+pub const SESSION: &Tag = &tag(b"tlxmss-session");
 
 /// The settings of the key ceremonies of an operator.
 pub struct Settings {
@@ -1079,9 +1079,9 @@ pub mod tests {
         hasher.update(bytes).finalize()
     }
 
-    /// `thlxmss-vote` padded with `0x5f` to 32 bytes, and the kind byte of the vote.
+    /// `tlxmss-vote` padded with `0x5f` to 32 bytes, and the kind byte of the vote.
     fn vote_head(kind: u8) -> Vec<u8> {
-        [&b"thlxmss-vote"[..], &[0x5f; 20], &[kind]].concat()
+        [&b"tlxmss-vote"[..], &[0x5f; 32 - 11], &[kind]].concat()
     }
 
     #[test]

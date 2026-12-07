@@ -30,7 +30,7 @@ use crate::dkg::mpc::{Additive, LANES, Party, Replicated, Shamir, Tuples, Word, 
 use crate::node::net::Channel;
 use crate::prawns::{Tag, tag, tagged_hash};
 
-pub const COPY: &Tag = &tag(b"thlxmss-copy");
+pub const COPY: &Tag = &tag(b"tlxmss-copy");
 
 /// The words of a hash.
 const HASH_WORDS: usize = hash::OUT_LEN / size_of::<u64>();

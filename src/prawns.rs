@@ -28,10 +28,10 @@ use crate::node::net::Channel;
 use crate::wots::{self, CHAIN_LEN, Digest, Message, V, prf_address, randomizer_address, xor};
 
 /// The tag of the threshold PRF.
-pub const PRF: &Tag = &tag(b"thlxmss-prf");
+pub const PRF: &Tag = &tag(b"tlxmss-prf");
 
 /// The tag of the signing masks.
-pub const MASK: &Tag = &tag(b"thlxmss-mask");
+pub const MASK: &Tag = &tag(b"tlxmss-mask");
 
 pub type Key = [u8; 32];
 

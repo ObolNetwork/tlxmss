@@ -24,9 +24,9 @@ use crate::node::net::Channel;
 use crate::prawns::{Group, Key, Tag, tag, tagged_hash};
 
 /// The tags of the setup hashes. Each input has the phase byte 0 first after the tag block.
-pub const COMMIT: &Tag = &tag(b"thlxmss-commit");
-pub const DERIVE: &Tag = &tag(b"thlxmss-derive");
-pub const SHARED_KEYS: &Tag = &tag(b"thlxmss-shared-keys");
+pub const COMMIT: &Tag = &tag(b"tlxmss-commit");
+pub const DERIVE: &Tag = &tag(b"tlxmss-derive");
+pub const SHARED_KEYS: &Tag = &tag(b"tlxmss-shared-keys");
 
 /// The kind of a key that a setup derives.
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +36,7 @@ pub enum KeyKind {
     Pair = 2,
 }
 
-/// The commitment `H("thlxmss-commit" || 0 || u8(i) || u8(j) || reveal)` of operator `i` to its reveal to operator
+/// The commitment `H("tlxmss-commit" || 0 || u8(i) || u8(j) || reveal)` of operator `i` to its reveal to operator
 /// `j`. It names the sender and the receiver, so an operator cannot copy the commitment of another, as in
 /// [CF01].
 ///
@@ -45,7 +45,7 @@ pub fn commitment(i: usize, j: usize, reveal: &[u8]) -> Key {
     tagged_hash(COMMIT, &[&[0, i as u8, j as u8], reveal])
 }
 
-/// The key `H("thlxmss-derive" || 0 || u8(kind) || parts)` from its parts.
+/// The key `H("tlxmss-derive" || 0 || u8(kind) || parts)` from its parts.
 pub fn derive(kind: KeyKind, parts: &[&[u8]]) -> Key {
     tagged_hash(DERIVE, &[&[&[0, kind as u8][..]], parts].concat())
 }

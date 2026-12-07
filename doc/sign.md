@@ -23,7 +23,7 @@ This note gives the signing protocol. It needs no MPC. It uses the threshold PRF
 | $A_{\mathrm{rnd}}(e, s)$, $A_{\mathrm{msg}}(e)$                                        | the addresses of the randomizer, at step $s$, and of the message digest      |
 | $A_{\mathrm{rnd}}(e) = A_{\mathrm{rnd}}(e, 0)$                                         | the input of the randomizer value                                            |
 | $\mathrm{H16}$                                                                         | the first 16 bytes of the Keccak-256 hash $H$                                |
-| $`F(x) = \bigoplus_T \mathrm{H16}(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)`$ | the threshold PRF                                                            |
+| $`F(x) = \bigoplus_T \mathrm{H16}(\texttt{"tlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x)`$ | the threshold PRF                                                            |
 | $`\mathrm{cpk}_e`$, $c_e$                                                              | the public outputs of the key generation for key $e$, see [`dkg.md`](dkg.md) |
 | $`f_{l,p}(y) = \mathrm{Th}(P, A_{\mathrm{chain}}(e, p), y \,\Vert\, l)`$               | the chain step from position $p$ to $p + 1$ on chain $l$                     |
 
@@ -56,7 +56,7 @@ L_i = \{\, T \in \mathcal T : \min (J \setminus T) = i \,\}
 
 The part of $P_i$ adds its terms and one mask for each co-signer.
 ```math
-y_i = \bigoplus_{T \in L_i} \mathrm{H16}(\texttt{"thlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x) \ \oplus \bigoplus_{j \in J \setminus \{i\}} \mathrm{H16}(\texttt{"thlxmss-mask"} \,\Vert\, K_{ij} \,\Vert\, x \,\Vert\, m \,\Vert\, J)
+y_i = \bigoplus_{T \in L_i} \mathrm{H16}(\texttt{"tlxmss-prf"} \,\Vert\, \mathrm{seed}_T \,\Vert\, x) \ \oplus \bigoplus_{j \in J \setminus \{i\}} \mathrm{H16}(\texttt{"tlxmss-mask"} \,\Vert\, K_{ij} \,\Vert\, x \,\Vert\, m \,\Vert\, J)
 ```
 
 Each $\texttt{"name"}$ is a tag block of 32 bytes, as [`dkg.md`, 1.1.4](dkg.md#114-keys-and-pseudorandom-streams) defines. The two tags are a difference from the note, which defines the PRF and the masks with no tag.
@@ -72,8 +72,8 @@ With the masks, $\mathsf{Eval}$ and $\mathsf{Combine}$ form a context-aware thre
 
 | part          | [BBDLN26](https://eprint.iacr.org/2026/2142)                        | here                                                                      |
 | ------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| term function | a secure PRF                                                        | a hash with the tag $\texttt{"thlxmss-prf"}$                              |
-| masks         | two for each pair, under $k_{ij}$ and $k_{ji}$                      | one for each pair, under $K_{ij}$, with the tag $\texttt{"thlxmss-mask"}$ |
+| term function | a secure PRF                                                        | a hash with the tag $\texttt{"tlxmss-prf"}$                              |
+| masks         | two for each pair, under $k_{ij}$ and $k_{ji}$                      | one for each pair, under $K_{ij}$, with the tag $\texttt{"tlxmss-mask"}$ |
 | proof         | adaptive security in the random-oracle model, Def. 2.2 and Thm. 5.1 | the Lean proof of the signing claim, with one context for each point      |
 
 - The combination of shares of $F(x)$ for two different messages leaves a sum of masks of the two contexts.
@@ -82,12 +82,12 @@ With the masks, $\mathsf{Eval}$ and $\mathsf{Combine}$ form a context-aware thre
 <details>
 <summary>Example 2-of-3</summary>
 
-For $`J = \{0, 1\}`$, the terms are $`\{0\}`$, $`\{1\}`$ and $`\{2\}`$. Let $`M = \mathrm{H16}(\texttt{"thlxmss-mask"} \,\Vert\, K_{01} \,\Vert\, x \,\Vert\, m \,\Vert\, J)`$.
+For $`J = \{0, 1\}`$, the terms are $`\{0\}`$, $`\{1\}`$ and $`\{2\}`$. Let $`M = \mathrm{H16}(\texttt{"tlxmss-mask"} \,\Vert\, K_{01} \,\Vert\, x \,\Vert\, m \,\Vert\, J)`$.
 
 | signer | $L_i$                | $y_i$                                                                                                                               |
 | ------ | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| $P_0$  | $`\{1\}`$, $`\{2\}`$ | $`\mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) \oplus M`$ |
-| $P_1$  | $`\{0\}`$            | $`\mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus M`$                                                                |
+| $P_0$  | $`\{1\}`$, $`\{2\}`$ | $`\mathrm{H16}(\texttt{"tlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus \mathrm{H16}(\texttt{"tlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) \oplus M`$ |
+| $P_1$  | $`\{0\}`$            | $`\mathrm{H16}(\texttt{"tlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus M`$                                                                |
 
 </details>
 
@@ -126,7 +126,7 @@ F(x) = \bigoplus_{i \in J} y_i
 <details>
 <summary>Example 2-of-3</summary>
 
-With the parts above, $`y_0 \oplus y_1 = \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus \mathrm{H16}(\texttt{"thlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) = F(x)`$, because $M \oplus M = 0$.
+With the parts above, $`y_0 \oplus y_1 = \mathrm{H16}(\texttt{"tlxmss-prf"} \Vert \mathrm{seed}_0 \Vert x) \oplus \mathrm{H16}(\texttt{"tlxmss-prf"} \Vert \mathrm{seed}_1 \Vert x) \oplus \mathrm{H16}(\texttt{"tlxmss-prf"} \Vert \mathrm{seed}_2 \Vert x) = F(x)`$, because $M \oplus M = 0$.
 
 </details>
 
