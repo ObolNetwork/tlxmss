@@ -1,10 +1,3 @@
-#[cfg(test)]
-mod dealer;
-mod dkg;
-mod node;
-mod prawns;
-mod wots;
-
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::exit;
@@ -13,11 +6,12 @@ use std::time::Duration;
 use std::{io, thread};
 
 use clap::Parser;
-use dkg::mpc::LANES;
-use dkg::mpc::reshare::Reshare;
-use dkg::{BATCH_SIZE, Settings};
-use node::serve::Session;
-use node::{net, serve};
+use threshold_lean_xmss::dkg::mpc::LANES;
+use threshold_lean_xmss::dkg::mpc::reshare::Reshare;
+use threshold_lean_xmss::dkg::{BATCH_SIZE, Settings};
+use threshold_lean_xmss::node::serve::Session;
+use threshold_lean_xmss::node::{net, serve};
+use threshold_lean_xmss::wots;
 use tikv_jemallocator::Jemalloc;
 use tokio::net::TcpStream;
 use tracing_forest::ForestLayer;
