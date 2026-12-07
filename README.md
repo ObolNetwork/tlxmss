@@ -11,6 +11,11 @@ This repository implements threshold t-of-(2t-1) leanXMSS (EIP-8450) base on the
 
 See [`doc/dkg.md`](doc/dkg.md) for the DKG and [`doc/sign.md`](doc/sign.md) for signing.
 
+> [!NOTE]
+> This fork (branch `obol/single-layer`) targets the single-tree leanXMSS of leanVM [`2af6d8f`](https://github.com/leanEthereum/leanVM/commit/2af6d8f490ec198bed25d87948c89bd896b87832) (leanVM #1019): one XMSS tree of height 32 over WOTS+C keys of $64$ chains, a $32$ B public key `root || P` and a $1{,}556$ B signature. One ceremony generates the key and a tree over its first $2^k$ keys, with a public surrogate node (a hash of `P` alone) for each subtree with no keys. The unmodified `lean_xmss::verify` of leanVM checks the signatures.
+>
+> `doc/dkg.md`, `doc/sign.md`, the slides and the Lean proofs in [`formal/`](formal) still describe the two-layer protocol of upstream (top tree, bottom trees, top keys that sign bottom roots). The proofs do not cover the single tree, its vote (kind byte 3, over the rows, the commitments and the root) or the removal of the bottom-tree locks.
+
 ## Cluster
 
 The table compares threshold BLS with threshold leanXMSS for some $t$-of-$n$ clusters. Each cell is the number of faulty operators that the cluster tolerates.
@@ -50,7 +55,7 @@ Build the binary.
 cargo build --release
 ```
 
-Start each operator in its own terminal. An operator with `--admin` accepts admin commands after it connects to all peers.
+Start each operator in its own terminal. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number, and the default quorum is the first $t$ operators, so give `--admin` to the lowest address.
 
 ```sh
 target/release/threshold-lean-xmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --sk keys/p0 --admin 127.0.0.1:48360
@@ -58,50 +63,40 @@ target/release/threshold-lean-xmss serve --addr 127.0.0.1:47361 --peers 127.0.0.
 target/release/threshold-lean-xmss serve --addr 127.0.0.1:47362 --peers 127.0.0.1:47360 --peers 127.0.0.1:47361 --sk keys/p2
 ```
 
-Generate the key and its top tree, which prints the public key.
+Generate the key and its tree over the first `--leaves` keys, a power of two up to $2^{31}$, which prints the public key. A public surrogate node takes the place of each part of the tree of height $32$ with no keys. The operators hold the rows of all keys in memory during the ceremony, so the practical count is bounded by RAM. A key exists once; a second `dkg` fails.
 
 ```sh
-target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --top
+target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --leaves 1024
 ```
 
-Generate bottom tree 0, which holds the first 65536 signing leaves.
-
-```sh
-target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --bottom 0
-```
-
-Sign a 32-byte message at a leaf, which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
+Sign a 32-byte message at a leaf below the count of keys, which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
 
 ```sh
 target/release/threshold-lean-xmss sign --admin 127.0.0.1:48360 --leaf 0 --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc
 ```
 
-Verify the signature.
+Verify the signature with the unmodified verifier of leanVM.
 
 ```sh
 target/release/threshold-lean-xmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
 ```
 
-Generate another bottom tree when the leaves of the existing trees are used.
-
-```sh
-target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --bottom 1
-```
-
-`--leaves` on a `dkg` command generates only the first keys of the tree. The count is a power of two. A public surrogate node takes the place of each part of the tree with no keys. With a count below 65536, the ceremony runs fewer chains.
-
-To make PQ key registration fast, one can generate a key of $2^{10}$ top leaves and a bottom tree 0 of one key for the signature for proof of possession.
-
-```sh
-target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --top --leaves 1024
-target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --bottom 0 --leaves 1
-```
-
 ## Benchmark
 
-A key has a top tree of $2^{16}$ leaves, and each bottom tree has $2^{16}$ more. A leaf is a WOTS key of $58$ chains of length $4$.
+### DKG of the single tree
 
-### DKG
+A run of `dkg --leaves 1024` with all operators on one host (12 vCPUs, 31 GiB, shared by all operators), in the default collector mode with batches of $128$ chains. A key of $2^{10}$ leaves has $65{,}536$ chains of length $4$. The wall time is that of the `dkg` command, which includes the seed generation. The bytes and the peak RSS are of the tree ceremony, as the serve logs print them.
+
+| Group  | Wall time | Rounds per batch (chains / commitments) | Sent per operator | Peak RSS per operator |
+| ------ | --------: | --------------------------------------- | ----------------: | --------------------: |
+| 2-of-3 |   $7.8$ s | $198$ / $100$                           |         $904$ MB  |      $668$–$684$ MB   |
+| 3-of-5 |  $30.2$ s | $198$ / $100$                           |  $1.097$–$1.099$ GB |   $1.44$–$1.58$ GB  |
+
+The signatures of both runs, at leaves $0$, $1$ and $1023$, pass `verify`, and another message fails it.
+
+### DKG of the two layers (upstream numbers)
+
+The following tables are the numbers of upstream for the two-layer leanXMSS, with a top tree of $2^{16}$ leaves, bottom trees of $2^{16}$ more, and WOTS keys of $58$ chains of length $4$. No run of this fork measured them.
 
 The following table gives the traffic that each operator sends for one bottom tree. The average rate is over the $2^{16}$ epochs of $384$ s.
 
@@ -136,13 +131,13 @@ A quorum of $t$ operators signs in $2$ rounds with no MPC, as [`doc/sign.md`](do
 1. Each signer sends its part of $F(A_{\mathrm{rnd}}(e))$ to the other signers. Then each signer grinds the randomizer and finds the codeword.
 2. Each signer sends its part of $F(x_p)$ for each chain with a codeword digit below $3$. Then each signer unmasks the chain values.
 
-A part has $16$ B. Let $k$ be the number of chains with a digit below $3$. Then $23 \le k \le 58$, and $k \approx 37$ on average.
+A part has $16$ B. Let $k$ be the number of chains with a digit below $3$. The $64$ digits sum to $133$, so $20 \le k \le 59$, and $k \approx 35.2$ on average over the codewords.
 
-| Round          | Bytes from one signer to each other signer     | At $k = 37$ | At $k = 58$ |
+| Round          | Bytes from one signer to each other signer     | At $k = 35$ | At $k = 59$ |
 | -------------- | ---------------------------------------------- | ----------- | ----------- |
 | Agreement      | $36$, also to the operators outside the quorum | $36$ B      | $36$ B      |
 | 1              | $16$                                           | $16$ B      | $16$ B      |
-| 2              | $16 k$                                         | $592$ B     | $928$ B     |
-| Rounds 1 and 2 | $16 (k + 1)$                                   | $608$ B     | $944$ B     |
+| 2              | $16 k$                                         | $560$ B     | $944$ B     |
+| Rounds 1 and 2 | $16 (k + 1)$                                   | $576$ B     | $960$ B     |
 
-The signature has $2{,}404$ B.
+The signature has $1{,}556$ B: the leaf index, the randomizer, $64$ chain values and $32$ path nodes. In the local runs above, a `sign` command took $27$–$98$ ms.
