@@ -27,16 +27,12 @@ use crate::dkg::{self, Settings};
 use crate::node::net::{self, Network};
 use crate::node::store::{self, Tree, record};
 use crate::prawns::{self, ChainRow, Group, Operator};
-use crate::wots::{self, Digest, KEYS, Layer};
+use crate::wots::{self, Digest, MAX_KEYS, Message};
 
 pub type Outcome = Result<Vec<u8>, String>;
 
 pub enum Session {
-    KeygenTop {
-        leaves: u32,
-    },
-    KeygenBottom {
-        bottom: u32,
+    Keygen {
         leaves: u32,
     },
     Sign {
@@ -60,8 +56,7 @@ impl Session {
 
     pub fn bytes(&self) -> Vec<u8> {
         let (kind, number, message) = match self {
-            Session::KeygenTop { leaves } => (0, *leaves, vec![]),
-            Session::KeygenBottom { bottom, leaves } => (1, *bottom, leaves.to_le_bytes().to_vec()),
+            Session::Keygen { leaves } => (0, *leaves, vec![]),
             Session::Sign { leaf, quorum, message } => (2, *leaf, [members(quorum), message.clone()].concat()),
             Session::Acknowledge { leaf, message } => (3, *leaf, message.clone()),
         };
@@ -71,11 +66,7 @@ impl Session {
     pub fn parse(bytes: &[u8]) -> Session {
         let number = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
         match bytes[0] {
-            0 => Session::KeygenTop { leaves: number },
-            1 => Session::KeygenBottom {
-                bottom: number,
-                leaves: u32::from_le_bytes(bytes[5..9].try_into().unwrap()),
-            },
+            0 => Session::Keygen { leaves: number },
             2 => {
                 let (quorum, message) = parse_members(&bytes[5..]);
                 Session::Sign {
@@ -109,8 +100,8 @@ struct Server {
     settings: Settings,
     sessions: AtomicU32,
     announcing: Mutex<()>,
-    /// The lock of the first key generation, from the check of the key to the write of its files.
-    keygen_top: Mutex<()>,
+    /// The lock of the key generation, from the check of the key to the write of its files.
+    keygen: Mutex<()>,
 }
 
 impl Server {
@@ -145,42 +136,15 @@ impl Server {
 
     fn session(&self, request: &Session) -> Result<Session, String> {
         let key = store::key_exists(&self.dir);
-        let top_keys = || store::top_keys(&self.dir);
         match *request {
-            Session::KeygenTop { .. } if key => Err("the key exists".into()),
-            Session::KeygenTop { leaves } | Session::KeygenBottom { leaves, .. }
-                if !leaves.is_power_of_two() || leaves as usize > KEYS =>
-            {
-                Err(format!("the leaves must be a power of two up to {KEYS}"))
+            Session::Keygen { .. } if key => Err("the key exists".into()),
+            Session::Keygen { leaves } if !leaves.is_power_of_two() || leaves > MAX_KEYS => {
+                Err(format!("the leaves must be a power of two up to {MAX_KEYS}"))
             }
-            Session::KeygenTop { leaves } => Ok(Session::KeygenTop { leaves }),
-            _ if !key => Err("no key, run dkg --top first".into()),
-            Session::KeygenBottom { bottom, .. } if bottom as usize >= top_keys().unwrap_or(0) => {
-                Err("the bottom tree index must be less than the count of the top keys".into())
-            }
-            Session::KeygenBottom { bottom, .. } if store::tree_file(&self.dir, bottom).exists() => {
-                Err(format!("bottom tree {bottom} exists"))
-            }
-            Session::KeygenBottom { bottom, leaves } => {
-                store::admit(&self.dir, bottom, leaves).map(|()| Session::KeygenBottom { bottom, leaves })
-            }
+            Session::Keygen { leaves } => Ok(Session::Keygen { leaves }),
+            _ if !key => Err("no key, run dkg first".into()),
             Session::Sign { ref message, .. } if message.len() != 32 => Err("the message must be 32 bytes".into()),
-            Session::Sign { leaf, .. }
-                if top_keys().is_some_and(|count| wots::layer_index(leaf, 1) as usize >= count) =>
-            {
-                Err(format!("leaf {leaf} has no key"))
-            }
-            Session::Sign { leaf, .. } if !store::tree_file(&self.dir, wots::layer_index(leaf, 1)).exists() => {
-                let bottom = wots::layer_index(leaf, 1);
-                Err(match store::recorded(&self.dir, bottom)? {
-                    Some(count) if leaf as usize % KEYS >= count as usize => format!("leaf {leaf} has no key"),
-                    Some(count) => format!("no bottom tree {bottom}, run dkg --bottom {bottom} --leaves {count} first"),
-                    None => format!("no bottom tree {bottom}, run dkg --bottom {bottom} first"),
-                })
-            }
-            Session::Sign { leaf, .. }
-                if leaf as usize % KEYS >= Tree::open(&self.dir, wots::layer_index(leaf, 1)).keys =>
-            {
+            Session::Sign { leaf, .. } if leaf as usize >= Tree::open(&self.dir).keys => {
                 Err(format!("leaf {leaf} has no key"))
             }
             Session::Sign {
@@ -218,18 +182,14 @@ impl Server {
     async fn run(&self, session_id: u32, session: &Session) -> Outcome {
         let network = self.network.session(session_id);
         match session {
-            Session::KeygenTop { leaves } => {
-                let _writing = self.keygen_top.lock().await;
+            Session::Keygen { leaves } => {
+                let _writing = self.keygen.lock().await;
                 match store::key_exists(&self.dir) {
                     true => Err("the key exists".into()),
                     false => {
-                        dkg::keygen_top(&self.dir, &network, *leaves, &self.settings, &mut StdRng::from_os_rng()).await
+                        dkg::keygen(&self.dir, &network, *leaves, &self.settings, &mut StdRng::from_os_rng()).await
                     }
                 }
-            }
-            Session::KeygenBottom { bottom, leaves } => {
-                dkg::keygen_bottom(&self.dir, &network, *bottom, *leaves, &self.settings).await?;
-                Ok(store::read_pk(&self.dir))
             }
             Session::Sign { leaf, quorum, message } => sign(&self.dir, &network, *leaf, quorum, message).await,
             Session::Acknowledge { leaf, message } => acknowledge(&self.dir, &network, *leaf, message).await,
@@ -257,7 +217,7 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
         settings,
         sessions: AtomicU32::new(0),
         announcing: Mutex::new(()),
-        keygen_top: Mutex::new(()),
+        keygen: Mutex::new(()),
     });
     for j in (0..n).filter(|&j| j != id) {
         let mut announcements = server.network.receiver(j, 0);
@@ -302,43 +262,43 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
     }
 }
 
-/// The key share of the operator, the public key, the rows and the commitment of `leaf`, and the
-/// part of the signature after the bottom layer signature.
+/// The key share of the operator, the public key, the rows and the commitment of `leaf`, and its authentication path,
+/// the last part of the signature.
 #[instrument(skip_all)]
 fn load(dir: &Path, leaf: u32) -> (Group, Operator, Vec<u8>, Vec<ChainRow>, Digest, Vec<u8>) {
     let (group, operator) = Operator::load(dir);
     let pk = store::read_pk(dir);
-    let tree = Tree::open(dir, wots::layer_index(leaf, 1));
-    let tree_leaf = leaf as usize % wots::KEYS;
-    assert!(tree_leaf < tree.keys, "leaf {leaf} has no key");
-    let rest = [tree.path(tree_leaf), tree.top_signature()].concat();
+    let tree = Tree::open(dir);
+    let leaf = leaf as usize;
+    assert!(leaf < tree.keys, "leaf {leaf} has no key");
     (
         group,
         operator,
         pk,
-        tree.cpk(tree_leaf),
-        tree.commitment(tree_leaf),
-        rest,
+        tree.cpk(leaf),
+        tree.commitment(leaf),
+        tree.path(leaf),
     )
 }
 
 #[instrument(skip_all, fields(leaf = leaf))]
 pub async fn sign(dir: &Path, network: &Arc<Network>, leaf: u32, quorum: &[usize], message: &[u8]) -> Outcome {
     certified(dir, leaf, message)?;
-    let (group, operator, pk, cpk, commitment, rest) = load(dir, leaf);
+    let message: &Message = message.try_into().map_err(|_| "the message must be 32 bytes")?;
+    let (group, operator, pk, cpk, commitment, path) = load(dir, leaf);
     let mut channel = network.channel_among(quorum);
-    let key = (Layer::Bottom, leaf);
-    let bottom = prawns::sign(
+    let wots = prawns::sign(
         &mut channel,
         &group,
         &operator,
         quorum,
-        key,
+        leaf,
         message,
         (&cpk, &commitment),
     )
     .await?;
-    let signature = [&leaf.to_le_bytes()[..], &bottom, &rest].concat();
+    // The layout of a leanXMSS signature: the leaf index, the randomizer, the chain values and the path.
+    let signature = [&leaf.to_le_bytes()[..], &wots, &path].concat();
     match wots::verify(&pk, message, &signature) {
         true => Ok(signature),
         false => Err("the signature does not verify".into()),
@@ -389,7 +349,7 @@ mod tests {
     use std::thread;
 
     use crate::dealer;
-    use crate::dkg::tests::{aborts, settings};
+    use crate::dkg::tests::settings;
     use crate::node::serve::*;
     use crate::node::store::tests::{temp_dir, temp_dirs};
     use crate::prawns::tests::local_networks;
@@ -402,7 +362,7 @@ mod tests {
             settings: settings(dkg::BATCH_SIZE),
             sessions: AtomicU32::new(0),
             announcing: Mutex::new(()),
-            keygen_top: Mutex::new(()),
+            keygen: Mutex::new(()),
         }
     }
 
@@ -482,9 +442,9 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_of_the_dealer_admits_a_sign_request_at_its_keys_and_no_bottom_ceremony() {
+    fn a_directory_of_the_dealer_admits_a_sign_request_at_its_keys_and_no_ceremony() {
         let dirs = temp_dirs(3);
-        // The dealer gives bottom tree 0 the next power of two of 3 keys.
+        // The dealer gives the tree the next power of two of 3 keys.
         dealer::keygen(&dirs, 3, &mut StdRng::from_os_rng());
         let outcomes = local_networks(2, async |network, _| {
             let server = server(&dirs[network.id], network);
@@ -493,137 +453,136 @@ mod tests {
                 quorum: vec![server.id, (server.id + 1) % 3],
                 message: vec![3; 32],
             };
-            let keygen_bottom = Session::KeygenBottom { bottom: 0, leaves: 1 };
-            [sign(3), sign(4), sign(1 << 16), keygen_bottom].map(|request| server.session(&request).err())
+            [sign(3), sign(4), sign(1 << 16), Session::Keygen { leaves: 1 }]
+                .map(|request| server.session(&request).err())
         });
         let expected = [
             None,
             Some("leaf 4 has no key"),
-            Some("no bottom tree 1, run dkg --bottom 1 first"),
-            Some("the bottom tree index must be less than the count of the top keys"),
+            Some("leaf 65536 has no key"),
+            Some("the key exists"),
         ]
         .map(|error| error.map(String::from));
         assert_eq!(outcomes, vec![expected; 3]);
     }
 
+    /// The DKG of a `t`-of-`(2t - 1)` key with 8 keys, and quorum signatures of distinct messages at leaves 0, 1, 2
+    /// and 7. Each signature passes the unmodified verifier of leanVM, and fails for another message. A second message
+    /// at a used leaf gets no acknowledgement.
+    fn a_dkg_of_8_keys_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier(t: usize) {
+        let dirs = temp_dirs(2 * t - 1);
+        let quorum: Vec<usize> = (0..t).collect();
+        let leaves = [0u32, 1, 2, 7];
+        let outcomes = local_networks(t, async |network, _| {
+            let server = server(&dirs[network.id], network);
+            let pk = server.run(1, &Session::Keygen { leaves: 8 }).await.unwrap();
+            let (_, operator) = Operator::load(&server.dir);
+            assert_eq!(
+                (pk.len(), &pk[16..]),
+                (lean_xmss::PUB_KEY_SIZE, &operator.public_parameter[..])
+            );
+            let public_key = lean_xmss::LeanXmssPublicKey::from_bytes(pk.as_slice().try_into().unwrap());
+            let mut signatures = vec![];
+            for (k, &leaf) in (2..).step_by(2).zip(&leaves) {
+                let message = [leaf as u8 + 1; 32];
+                let acknowledge = Session::Acknowledge {
+                    leaf,
+                    message: message.to_vec(),
+                };
+                server.run(k, &acknowledge).await.unwrap();
+                if !quorum.contains(&server.id) {
+                    continue;
+                }
+                let sign = Session::Sign {
+                    leaf,
+                    quorum: quorum.clone(),
+                    message: message.to_vec(),
+                };
+                let bytes = server.run(k + 1, &sign).await.unwrap();
+                let signature = lean_xmss::LeanXmssSignature::from_bytes(bytes.as_slice().try_into().unwrap());
+                assert_eq!(signature.leaf_index(), leaf);
+                assert!(lean_xmss::verify(&public_key, &message, &signature));
+                assert!(!lean_xmss::verify(&public_key, &[0; 32], &signature));
+                signatures.push(bytes);
+            }
+            let again = Session::Acknowledge {
+                leaf: 0,
+                message: vec![9; 32],
+            };
+            let refused = server.run(20, &again).await.unwrap_err();
+            (pk, signatures, refused)
+        });
+        for (id, (pk, signatures, refused)) in outcomes.iter().enumerate() {
+            assert_eq!(*pk, outcomes[0].0);
+            let signed = if quorum.contains(&id) { leaves.len() } else { 0 };
+            assert_eq!(signatures.len(), signed);
+            assert!(
+                signatures
+                    .iter()
+                    .all(|signature| signature.len() == lean_xmss::SIG_SIZE)
+            );
+            assert_eq!(
+                refused,
+                "acknowledgement0 holds another message or an incomplete record"
+            );
+        }
+    }
+
     #[test]
-    fn a_key_with_4_top_keys_and_1_key_of_bottom_tree_0_signs_at_leaf_0_and_refuses_a_request_with_no_key() {
+    fn a_dkg_of_8_keys_at_2_of_3_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier() {
+        a_dkg_of_8_keys_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier(2);
+    }
+
+    #[test]
+    fn a_dkg_of_8_keys_at_3_of_5_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier() {
+        a_dkg_of_8_keys_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier(3);
+    }
+
+    #[test]
+    fn a_key_with_4_keys_signs_at_leaf_0_and_refuses_a_second_key_and_a_request_with_no_key() {
         let (dirs, message, quorum) = (temp_dirs(3), [3; 32], vec![0, 1]);
         let outcomes = local_networks(2, async |network, _| {
             // The key ceremony makes the directory of the operator.
             let server = server(&dirs[network.id].join("sk"), network);
-            let keygen_bottom = |bottom, leaves| Session::KeygenBottom { bottom, leaves };
             let sign = |leaf| Session::Sign {
                 leaf,
                 quorum: quorum.clone(),
                 message: message.to_vec(),
             };
+            let no_key =
+                [sign(0), Session::Keygen { leaves: 3 }].map(|request| server.session(&request).err().unwrap());
             let acknowledge = Session::Acknowledge {
                 leaf: 0,
                 message: message.to_vec(),
             };
-            // Two first top requests at one operator run one after the other, so the second finds the key.
-            let top = Session::KeygenTop { leaves: 4 };
-            let (pk, second) = tokio::join!(server.run(1, &top), server.run(7, &top));
+            // Two first requests at one operator run one after the other, so the second finds the key.
+            let keygen = Session::Keygen { leaves: 4 };
+            let (pk, second) = tokio::join!(server.run(1, &keygen), server.run(7, &keygen));
             assert_eq!(second, Err("the key exists".to_string()));
             let pk = pk.unwrap();
-            server.run(2, &keygen_bottom(0, 1)).await.unwrap();
             server.run(3, &acknowledge).await.unwrap();
             let verifies = match quorum.contains(&server.id) {
                 true => Some(wots::verify(&pk, &message, &server.run(4, &sign(0)).await.unwrap())),
                 false => None,
             };
-            let refused = [
-                sign(1),
-                sign(4 << 16),
-                keygen_bottom(4, 1),
-                keygen_bottom(0, 2),
-                keygen_bottom(1, 3),
-            ]
-            .map(|request| server.session(&request).err().unwrap());
-            // Operator 0 holds a lock of bottom tree 1 with 2 keys. So it votes for the abort of a ceremony with 1 key,
-            // and the others keep no lock. Then it removes the lock, whose root no ceremony gave, and the ceremony with
-            // 2 keys ends at each operator.
-            if server.id == 0 {
-                store::lock(&server.dir, 1, 2, &[7; 16]).unwrap();
-            }
-            let other_count = server.run(5, &keygen_bottom(1, 1)).await;
-            let kept = fs::read(server.dir.join("mpc/lock1")).ok();
-            let advice = [sign(1 << 16), sign((1 << 16) + 2)].map(|request| server.session(&request).err().unwrap());
-            if server.id == 0 {
-                fs::remove_file(server.dir.join("mpc/lock1")).unwrap();
-            }
-            let retry = server.run(6, &keygen_bottom(1, 2)).await.is_ok()
-                && store::tree_file(&server.dir, 1).exists()
-                && store::recorded(&server.dir, 1) == Ok(Some(2));
-            // The file of the operator of a version that recorded no count has no last byte. Such seeds get only
-            // full bottom trees.
-            let operator = fs::read(server.dir.join("prawns/operator")).unwrap();
-            fs::write(server.dir.join("prawns/operator"), &operator[..operator.len() - 1]).unwrap();
-            let no_count =
-                [keygen_bottom(2, 1), keygen_bottom(2, 1 << 16)].map(|request| server.session(&request).err());
-            fs::write(server.dir.join("mpc/lock3"), []).unwrap();
-            let incomplete = store::admit(&server.dir, 3, 1 << 16);
-            (
-                verifies,
-                refused,
-                other_count,
-                (kept, advice),
-                retry,
-                (no_count, incomplete),
-            )
+            let refused = [sign(4), keygen].map(|request| server.session(&request).err().unwrap());
+            (no_key, verifies, refused)
         });
-        let refused = [
-            "leaf 1 has no key",
-            "leaf 262144 has no key",
-            "the bottom tree index must be less than the count of the top keys",
-            "bottom tree 0 exists",
-            "the leaves must be a power of two up to 65536",
+        let no_key = [
+            "no key, run dkg first",
+            "the leaves must be a power of two up to 2147483648",
         ]
         .map(String::from);
-        let no_count = (
-            [
-                Some("a key that records no counts has only full bottom trees".to_string()),
-                None,
-            ],
-            Err("bottom tree 3 has an incomplete lock".to_string()),
-        );
-        let (other_counts, rest): (Vec<_>, Vec<_>) = outcomes
-            .into_iter()
-            .map(|(verifies, refused, other_count, kept, retry, no_count)| {
-                (other_count.unwrap_err(), (verifies, refused, kept, retry, no_count))
-            })
-            .unzip();
-        // Operator 0 refuses the count. Each other operator stops at the abort vote that reaches it first.
-        assert_eq!(
-            other_counts[0],
-            "bottom tree 1 must have the 2 keys of its earlier ceremony"
-        );
-        assert!(other_counts[1..].iter().all(|error| aborts(error)));
-        // Only operator 0 holds a lock of bottom tree 1 before the retry.
-        let known = (
-            Some([&[2, 0, 0, 0][..], &[7; 16]].concat()),
-            [
-                "no bottom tree 1, run dkg --bottom 1 --leaves 2 first",
-                "leaf 65538 has no key",
-            ]
-            .map(String::from),
-        );
-        let unknown = (
-            None,
-            ["no bottom tree 1, run dkg --bottom 1 first"; 2].map(String::from),
-        );
-        let expected = [(Some(true), known), (Some(true), unknown.clone()), (None, unknown)]
-            .map(|(verifies, kept)| (verifies, refused.clone(), kept, true, no_count.clone()));
-        assert_eq!(rest, expected);
+        let refused = ["leaf 4 has no key", "the key exists"].map(String::from);
+        let expected = [Some(true), Some(true), None].map(|verifies| (no_key.clone(), verifies, refused.clone()));
+        assert_eq!(outcomes, expected);
     }
 
     #[test]
     fn a_session_keeps_its_fields_in_the_announcement() {
         let (quorum, message) = (vec![0, 2], vec![3; 32]);
         let sessions = [
-            Session::KeygenTop { leaves: 4096 },
-            Session::KeygenBottom { bottom: 7, leaves: 2 },
+            Session::Keygen { leaves: 4096 },
             Session::Sign {
                 leaf: 9,
                 quorum,
@@ -633,7 +592,6 @@ mod tests {
         ];
         let bytes = [
             vec![0, 0, 16, 0, 0],
-            vec![1, 7, 0, 0, 0, 2, 0, 0, 0],
             [&[2, 9, 0, 0, 0, 2, 0, 2][..], &[3; 32]].concat(),
             [&[3, 9, 0, 0, 0][..], &[3; 32]].concat(),
         ];
