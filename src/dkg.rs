@@ -747,7 +747,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_rerand_the_check_and_the_opening_of_a_bottom_chain_batch_send_the_same_bytes_in_both_modes() {
+    fn the_rerand_the_check_and_the_opening_of_a_chain_batch_send_the_same_bytes_in_both_modes() {
         // The bytes that each operator sends in the rerand of the six lanes of 128 chains, in the
         // check and in the opening.
         for (t, expected) in [(2, (6_144, 3_072, 6_176)), (3, (12_288, 6_272, 24_832))] {
