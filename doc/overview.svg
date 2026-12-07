@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="430" viewBox="0 0 1100 430" font-family="Helvetica, Arial, sans-serif">
+  <title>tlxmss at a glance: a dealerless DKG makes one post-quantum key, it registers on chain, and operators sign each duty in one exchange</title>
+  <rect width="1100" height="430" fill="#ffffff"/>
+  <text x="32" y="40" font-size="22" font-weight="bold" fill="#0b0b0b">tlxmss: one post-quantum validator key, held by a cluster, made without a dealer</text>
+  <text x="32" y="64" font-size="13" fill="#52514e">Threshold leanXMSS for distributed validators: hash-only cryptography (Keccak), no lattices, no trusted dealer.</text>
+
+  <!-- panel 1: DKG -->
+  <rect x="32" y="92" width="320" height="270" rx="10" fill="#eef4fc" stroke="#2a78d6" stroke-width="1.5"/>
+  <text x="52" y="124" font-size="12" font-weight="bold" fill="#2a78d6">1 · ONCE, BEFORE REGISTERING</text>
+  <text x="52" y="150" font-size="17" font-weight="bold" fill="#0b0b0b">Dealerless key generation</text>
+  <g font-size="13" fill="#2b2b28">
+    <text x="52" y="178">Operators run an honest-majority MPC</text>
+    <text x="52" y="196">built only on hashes. It aborts if</text>
+    <text x="52" y="214">anyone cheats.</text>
+    <text x="52" y="244">Out come:</text>
+    <text x="64" y="264">• one 32 B public key and a VRF root</text>
+    <text x="64" y="284">• a ~210 B secret share per operator</text>
+    <text x="64" y="304">• a public cache, ~3 KB per leaf</text>
+  </g>
+  <text x="52" y="340" font-size="12" fill="#52514e">2-of-3 · 3-of-5 · 3-of-4 · pruned keys</text>
+
+  <!-- arrow -->
+  <path d="M358,227 L382,227" stroke="#8a8984" stroke-width="2"/>
+  <path d="M382,221 L392,227 L382,233 Z" fill="#8a8984"/>
+
+  <!-- panel 2: register -->
+  <rect x="398" y="92" width="304" height="270" rx="10" fill="#eefaf4" stroke="#1baf7a" stroke-width="1.5"/>
+  <text x="418" y="124" font-size="12" font-weight="bold" fill="#118a5e">2 · ON CHAIN (EIP-8483)</text>
+  <text x="418" y="150" font-size="17" font-weight="bold" fill="#0b0b0b">Register the key</text>
+  <g font-size="13" fill="#2b2b28">
+    <text x="418" y="178">The cluster signs a proof of</text>
+    <text x="418" y="196">possession at leaf 0. The withdrawal</text>
+    <text x="418" y="214">address submits key + VRF root +</text>
+    <text x="418" y="232">proof to the registration contract.</text>
+    <text x="418" y="262">Checked against the contract's own</text>
+    <text x="418" y="280">code: it accepts the threshold proof,</text>
+    <text x="418" y="298">and rejects a tampered one.</text>
+  </g>
+  <text x="418" y="340" font-size="12" fill="#52514e">1,668 B registration · leaf 0 reserved</text>
+
+  <!-- arrow -->
+  <path d="M708,227 L732,227" stroke="#8a8984" stroke-width="2"/>
+  <path d="M732,221 L742,227 L732,233 Z" fill="#8a8984"/>
+
+  <!-- panel 3: sign -->
+  <rect x="748" y="92" width="320" height="270" rx="10" fill="#fdf3ec" stroke="#eb6834" stroke-width="1.5"/>
+  <text x="768" y="124" font-size="12" font-weight="bold" fill="#c4521f">3 · EVERY DUTY</text>
+  <text x="768" y="150" font-size="17" font-weight="bold" fill="#0b0b0b">Sign in one exchange</text>
+  <g font-size="13" fill="#2b2b28">
+    <text x="768" y="178">Consensus (QBFT) picks the message</text>
+    <text x="768" y="196">and the leaf. Each node's first share</text>
+    <text x="768" y="214">rides on its COMMIT, then one more</text>
+    <text x="768" y="232">exchange gives a standard signature.</text>
+    <text x="768" y="262">No MPC at signing time. Any client</text>
+    <text x="768" y="280">verifies it like a solo validator's.</text>
+  </g>
+  <text x="768" y="340" font-size="12" fill="#52514e">1,556 B · ~0.14 s at 35 ms RTT</text>
+
+  <text x="32" y="400" font-size="12" fill="#8a8984">Experimental proof of concept, unaudited. Builds on han0110/threshold-lean-xmss and the PRAWNS threshold PRF (ePrint 2026/2142).</text>
+</svg>
