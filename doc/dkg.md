@@ -8,6 +8,12 @@
 
 This note gives the MPC building blocks that the protocol uses, and a toy example for understanding.
 
+> [!NOTE]
+> Sections 1 to 3 assume $n = 2t - 1$, where one replicated sharing serves both signing and the MPC. Section 4 gives the
+> other shapes the code supports, such as 3-of-4: the MPC then runs on a second sharing with terms of size
+> $m = \lfloor (n-1)/2 \rfloor$, and a conversion moves the PRF values into it. Read $t - 1$ as $m$ and $t$ as
+> $n - m$ in Sections 1 and 2 for the MPC sharing.
+
 ## 1. Building blocks
 
 ### 1.1 Legend
@@ -946,6 +952,163 @@ The named commitments of 3.1 are not in the note [Wam26](https://github.com/TomW
 - The quorum of a top session sends its parts of round 1 before it checks the held commitment and before a codeword search can fail, as [`sign.md`, 3.7](sign.md#37-the-top-layer) gives. In these two cases, `topRequestAnswer` gives no part of round 1.
 - A tree with fewer keys has surrogate nodes, and its vote hashes fewer leaves, rows and commitments. `treeGen` makes a full tree.
 - The collector of a gate, the order of the tuples and the layout of the frames differ in public details from `reshareCollector`, `layerGates` and the typed messages of the Lean model.
+
+## 4. Shapes other than $n = 2t - 1$
+
+This section covers $t$-of-$n$ with $m = \lfloor (n-1)/2 \rfloor < t - 1$, of which 3-of-4 is the one that is tested
+and benchmarked. It follows the BFT-shapes design note of 2026-12-07, which is not in this repository. Claims marked [arg]
+are argued here with no proof and need review. The Lean proofs in [`formal/`](../formal) do not cover two sharings or
+the conversion.
+
+### 4.1 Two sharings
+
+| symbol | meaning | 3-of-4 |
+| --- | --- | --- |
+| $\mathcal S$ | the signing terms, all $S$ with $\lvert S \rvert = t - 1$, held by the $n - t + 1$ operators outside | 6 pairs, 2 holders each |
+| $m$ | the MPC privacy threshold $\lfloor (n-1)/2 \rfloor$, the Shamir degree | 1 |
+| $\mathcal T$ | the MPC terms, all $T$ with $\lvert T \rvert = m$, held by $n - m$ operators | $\{0\}, \dots, \{3\}$, 3 holders each |
+| $k_S$ | the signing seed, the key of the PRF of PRAWNS | 3 per operator |
+| $k^M_T$ | the MPC key, the PRSS key of $\mathsf{Rand}$, the reshares, the coins and the conversion masks | 3 per operator |
+
+- Signing keeps PRAWNS on $\mathcal S$ (`Group`). Any $t$ operators hold every signing term, because $\lvert S \rvert <
+  t$, and $\mathsf{Eval}$ gives each term to its first holder in the quorum for any $n$.
+- The MPC runs on $\mathcal T$ (`MpcGroup`). The signing sharing cannot multiply: in 3-of-4 the terms $\{0,1\}$ and
+  $\{2,3\}$ have no common holder.
+- When $m = t - 1$ the two are the same set, the MPC keys are the signing seeds, and nothing below sends a byte. The code
+  keeps the messages, the files and the rounds of $n = 2t - 1$ unchanged, and so of 2-of-4 too.
+- The DKG supports $t$-of-$n$ only if $t - 1 \ge m$ (an MPC term in each signing term) and $n - t + 1 > m$ (an honest
+  holder of each signing term). So it refuses 5-of-7 and 5-of-6, whose integrity gap Section 4 of the design note
+  describes. In every supported shape $t - 1 - m \le n - 2m - 1 \le 1$, so a signing term has at most one receiver
+  below.
+
+### 4.2 Seed generation
+
+The commit-reveal and echo of 3.1 run as before, with more parts.
+
+- $P_i$ reveals to $P_j$ its part of $P$, its parts of the signing terms that both hold, its parts of the MPC terms that
+  both hold, and its pair part. In 3-of-4 that is $32 + 32 \cdot (1 + 2) + 32 = 160$ B.
+- $k^M_T$ derives with the kind byte 3, so it never equals a signing seed even where two holder sets coincide.
+- The echo hashes the shared signing seeds, then the byte 3 and the shared MPC keys. A split MPC part aborts at the echo
+  between two honest holders [arg, as for the seeds].
+- The vote of the seed generation also has $n$ and $t$, and so does the descriptor of the session round, so operators
+  with other shapes abort.
+- The operator file and the keystore hold only $k_S$ and $K_{ij}$, with the header $[\mathtt{0x80} \mid t, i, n]$. The
+  MPC keys are ceremony state: a retry of the tree needs them, so they stay in `prawns/mpc_keys` until the unanimous
+  vote on the tree, and then the operator overwrites and deletes the file. A coalition that corrupts an operator later
+  finds only the signing seeds and the pair keys, and faces the bound $t - 1$ (design note, Section 1.2). The memory of
+  the process is not zeroized.
+
+### 4.3 The conversion
+
+The batch knows its PRF inputs in advance: $x_{l,0}, x_{l,1}, x_{l,2}$ of each chain, or $A_{\mathrm{rnd}}(e)$ of each
+key. For each signing term $S$ the code fixes in public a correction term $T^\star_S \subseteq S$ with $\lvert
+T^\star_S \rvert = m$, its receivers $R_S = S \setminus T^\star_S$, and a sender $d_S \in \mathrm{holders}(S)$, both
+by `balance`. Then $\mathrm{holders}(T^\star_S) = \mathrm{holders}(S) \cup R_S$.
+
+1. Each holder of $S$ computes $f_S(x) = \mathrm{H16}(\texttt{"tlxmss-prf"} \,\Vert\, k_S \,\Vert\, x)$, as
+   $\mathsf{Eval}$ does.
+2. For each other MPC term $T \subseteq S$, the holders of $T$ draw the mask $r_{T,S}(x)$ from the stream of
+   $k^M_T$ under the tag $\texttt{"tlxmss-convert"}$, the session id, and a label of the batch channel, $S$ and the
+   position, at the words of the instance. The holders of $S$ hold every such $T$.
+3. The holders of $S$ compute $c_S(x) = f_S(x) + \sum_T r_{T,S}(x)$.
+4. $d_S$ sends $c_S$ of all inputs of the batch to $R_S$ in one round at the start of the batch. A frame of another
+   length aborts its receiver.
+5. Term $T^\star_S$ takes $c_S$, each other $T \subseteq S$ takes $r_{T,S}$, and each $T \not\subseteq S$ takes $0$.
+   The sum over $S$ is the replicated sharing $[\negthinspace[ F(x) ]\negthinspace]$ on $\mathcal T$.
+6. Each holder of $T^\star_S$ appends its copy of $c_S$, its own or the received one, to the view $h_{T^\star_S}$ of
+   1.9, each correction in its own place.
+
+The 3-of-4 table of the code:
+
+| $S$ | holders | $T^\star_S$ | receiver | masked | $d_S$ |
+| --- | --- | --- | --- | --- | --- |
+| {0,1} | 2, 3 | {1} | 0 | {0} | 2 |
+| {0,2} | 1, 3 | {0} | 2 | {2} | 3 |
+| {1,2} | 0, 3 | {2} | 1 | {1} | 3 |
+| {0,3} | 1, 2 | {0} | 3 | {3} | 1 |
+| {1,3} | 0, 2 | {3} | 1 | {1} | 0 |
+| {2,3} | 0, 1 | {3} | 2 | {2} | 0 |
+
+- **Cost.** No AND gate is added. A batch has one more round, 199 and 91 in collector mode, and the corrections are
+  $\binom{n}{t-1}(t-1-m)/n \cdot 16$ B per input per operator on average, 24 B in 3-of-4.
+- **Consistency [arg].** A holder of $T^\star_S$ is a holder of $S$ or a receiver. With $\lvert D \rvert \le m < n - t
+  + 1$, some holder of $S$ is honest, and its copy of $c_S$ is the true one. The views of $T^\star_S$ are compared
+  between every two holders at slice step 0 of the check, before anything opens. So a wrong $f_S$, a wrong copy sent by
+  $d_S$ or a wrong copy kept by a holder makes two honest views differ and aborts. Each correction has its own place in
+  the view: in the table, $P_0$ sends both corrections into $\{3\}$, to $P_1$ and to $P_2$. With the sum of the two in
+  the view, the same change to both would leave the two receivers equal, and the change would pass. A receiver that uses
+  another copy than its view in the MPC only adds an error, which the check catches as for any copy.
+- **Privacy [arg].** Fix $S$, $x$ and $D$ with $\lvert D \rvert \le m$. If $D$ meets $\mathrm{holders}(S)$, it knows
+  $f_S(x)$ anyway. Else $D \subseteq S$, and $D$ lacks every MPC term that contains $D$. A receiver $r \in R_S$ lacks
+  $k^M_T$ for the term $T \ni r$ in $S$, which is masked because $r \notin T^\star_S$. So $c_S$ is uniform to $D$. The
+  masks are fresh for each $(S, x, \mathrm{sid})$, so the corrections that $D$ receives are independent of the honest
+  values. A shared mask would leak: in the table, $P_1$ receives $c_{12}$ and $c_{13}$, both masked on $\{1\}$, and one
+  mask for both would give it $f_{12} + f_{13}$. After the conversion the run is the pipeline of 1 to 3 on a valid
+  $m$-private sharing.
+- **Two operators** in 3-of-4 hold every MPC term and read every wire, passively. That is the bound $m = 1$ of the
+  README, and the conversion adds nothing to it.
+
+### 4.4 The building blocks and the check at $n \ne 2m + 1$
+
+The open question of the design note is whether the check of [GS20](https://eprint.iacr.org/2020/134), as `check.rs`
+runs it, needs $n = 2m + 1$. It does not. Each place that uses the shape is listed here, for degree $m$ over $n \ge 2m
++ 1$ points.
+
+| block | what it uses | holds because | 3-of-4 |
+| --- | --- | --- | --- |
+| $\mathsf{Conv}$ | $\psi_T$ of degree $\lvert T \rvert = m$ with $\psi_T(0) = 1$, zero on $T$ | the share of $P_i$ is $V(\alpha_i)$ for $V = \sum_T v_T \psi_T$, $\deg V \le m$, $V(0) = v$; no use of $n$ | degree 1 |
+| $\mathsf{MulSh}$ | $\sum_i \lambda_i X(\alpha_i) Y(\alpha_i) = (XY)(0)$ | $\lambda$ are the Lagrange weights at 0 over all $n$ points, exact for degree $\le n - 1$, and $\deg XY \le 2m \le n - 1$ | $2 \le 3$, one point to spare |
+| $\mathsf{MulRep}$ | a common holder of each pair $(A, B)$ | $\lvert A \cup B \rvert \le 2m < n$ | 2 of 4 operators |
+| $\mathsf{OpenSh}$ | the first $m + 1$ shares fix the polynomial, and the other $n - m - 1$ must lie on it | the $n - m \ge m + 1$ honest shares fix $V$, so $\le m$ wrong shares lie off it | 2 checks |
+| $\mathsf{OpenRep}$ | an honest copy or hash of each term reaches each member | $n - m > m$ holders | 3 holders |
+| $\mathsf{Reshare}$, peer | $T_i = \{i+1, \dots, i+m\}$ distinct, $i \notin T_i$ | the two cases of 1.6 hold for each $T \supseteq D$ | $T_i = \{i+1\}$, all 4 terms filled |
+| $\mathsf{Reshare}$, collector | the collector of $T^\star$ holds it, rotated over its $n - m$ holders | as 1.6 | 3 rounds of rotation |
+| views | every two holders of a term compare | at least $n - m \ge 2$ holders | 3 pairs per term |
+
+The check (GS20, Protocols 13, 14, 15 and 17) is built from these blocks alone: $\mathsf{Conv}$ of the additive
+values, $\mathsf{MulSh}$ of two degree-$m$ sharings, the peer reshare, $\mathsf{OpenSh}$ and the coins
+$\mathsf{OpenSh}(\mathsf{Conv}(\mathsf{Rand}))$. The soundness of GS20 needs that the semi-honest gate is secure up to
+an additive attack, which holds for the replicated sharing of any adversary structure of sets of size $\le m$ with $2m
+< n$ (Q2) [CDI05](https://doi.org/10.1007/978-3-540-30576-7_19); that the honest shares of a degree-$m$ sharing fix its
+value; and that $n$ points fix a product of degree $2m$. A corrupt operator's Shamir share enters only its own
+additive term $\lambda_i x_i y_i$, so any deviation there is an additive error, as in GS20. None of this needs $n =
+2m + 1$, which only makes $\deg XY = n - 1$ tight; at $n > 2m + 1$ the products are overdetermined, and nothing reads
+the spare points. The bound $(d + 2(R+1))/(2^{128} - 2)$ is unchanged [arg].
+
+The code needed three changes for this: the collector rotation runs over $n - m$ holders (with $t$ it never reached the
+third holder at 3-of-4, which only skewed the loads), the peer terms have $m$ members, and $\mathsf{OpenSh}$
+interpolates on $m + 1$ points. The tests run the honest check, an additive error, a wrong tuple copy, a split view, a
+split collector forward, a wrong output copy and an off-polynomial coin at 3-of-4 in both reshare modes, and each
+deviation aborts.
+
+### 4.5 Signing at 3-of-4
+
+- Signing is unchanged: a signer uses its $\binom{n-1}{t-1}$ signing seeds and $n - 1$ pair keys, never the MPC keys.
+- Line 8 of [BBDLN26, Fig. 3](https://eprint.iacr.org/2026/2142), $t > (n + \lvert D \rvert)/2$, holds for
+  $\lvert D \rvert \le 2t - n - 1$, which is $1 = m$ at 3-of-4. Two quorums of 3 among 4 share two operators, one of
+  them honest, and its record of the leaf stops a second message. So 3-of-4 needs no agreement layer for its
+  unforgeability bound; see [`sign.md`, 4](sign.md#4-security).
+- The acknowledgements of the proof of concept use $f = \lfloor (n-1)/2 \rfloor$, which is $n/2$ at odd $n$ as before,
+  and $1$ with $Q = 3$ at 3-of-4.
+
+### 4.6 Traffic and time at 3-of-4
+
+The design note models 1,108,206 B per leaf per operator in collector mode: 1,094,310 B for the AND gates at 1.25 bits
+per AND per operator, 6,176 B for $\mathsf{Rerand}$, 3,088 B for $\mathsf{OpenRep}$ and 4,632 B for the corrections.
+
+One run of `bench/run.py --t 3 --n 4` at commit `1a1decb`, on one host of 12 vCPUs shared by the four operators and
+a fuzz job (load about 12), in collector mode with batches of 128 chains and 24 in flight, no link emulation:
+
+| leaves | wall time | rounds (chains / keys) | sent per leaf per operator (min / mean / max) | peak RSS per operator |
+| ---: | ---: | --- | --- | --- |
+| 1,024 | 24.9 s | 199 / 101 | 1,109,134 / 1,110,804 / 1,112,734 B | 0.82–0.91 GB |
+| 4,096 | 89.4 s | 199 / 101 | 1,109,134 / 1,110,804 / 1,112,734 B | 0.90–1.04 GB |
+
+- The mean is 0.24% above the model. The residual is the check, the coins, the session, the vote and the frames, as the
+  note's 0.18% at 2-of-3.
+- Against the measured 883,199 B of 2-of-3 it is 1.26×, almost all of it the reshare of the AND gates for even $n$.
+- pqdv's `_gb_per_tree(4, 1, 64)` gives 662,730 B per leaf, which understates by 40%, as the note says.
+- The signatures at 4 leaves of each run pass `verify`.
 
 ## References
 

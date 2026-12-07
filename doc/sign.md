@@ -214,6 +214,8 @@ The game differs from [BBDLN26, Fig. 3](https://eprint.iacr.org/2026/2142) in th
 
 - $\mathsf{Eval}$ and the signing oracle take the quorum $J$, as [BBDLN26, Sec. 4](https://eprint.iacr.org/2026/2142) allows.
 - Line 8 requires $t > (n + \lvert D \rvert)/2$, which fails for $n = 2t - 1$, $\lvert D \rvert = t - 1$ and $t \ge 2$. In its place, the honest operators agree on one message for each key, as in 4.1.
+  - In general line 8 holds iff $\lvert D \rvert \le 2t - n - 1$: two quorums of $t$ then share an honest operator, whose record of the key stops a second message.
+  - At 3-of-4 that is $\lvert D \rvert \le 1$, which is the bound $m = 1$ of the key generation ([`dkg.md`, 4.5](dkg.md#45-signing-at-3-of-4)). So 3-of-4 needs no agreement for its unforgeability bound, and the record of each honest operator is enough. At 5-of-7 line 8 holds only up to 2, below its $m = 3$ (design note, Section 2.8).
 - $c_e$ from the key generation fixes the randomizer value $F(A_{\mathrm{rnd}}(e))$, in place of the commit-reveal of [BBDLN26, Sec. 3.4](https://eprint.iacr.org/2026/2142). So the same $m$ at key $e$ gives the same signature again.
 
 The corruption is adaptive [BBDLN26, Def. 3.2](https://eprint.iacr.org/2026/2142), for at most $t - 1$ operators over the lifetime of the key.

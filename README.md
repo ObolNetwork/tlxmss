@@ -3,7 +3,7 @@
 > [!WARNING]
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
-This repository implements threshold t-of-(2t-1) leanXMSS (EIP-8450) base on the [leanXMSS note](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex).
+This repository implements threshold t-of-n leanXMSS (EIP-8450), for n = 2t-1 and the shapes of the table below such as 3-of-4, base on the [leanXMSS note](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex).
 
 - Key generation is an honest-majority MPC over the replicated secret sharing of [Cramer, Damgard and Ishai](https://doi.org/10.1007/978-3-540-30576-7_19).
 - The batch check of [Goyal and Song](https://eprint.iacr.org/2020/134) is the defense of the MPC against malicious operators, with abort.
@@ -35,7 +35,11 @@ Both schemes run QBFT before each signature, and an honest operator signs only t
 | 5-of-7  | $4$                       | $4$                                     | $\textcolor{red}{3}$                 | $2$    | $2$      |
 | 5-of-9  | $4$                       | $4$                                     | $4$                                  | $2$    | $3$      |
 
-The DKG of leanXMSS is an MPC with only symmetric primitives. Such an MPC keeps its secrets against fewer than $n/2$ corrupt operators. It computes the one-time keys of each tree, so its limit is also the limit of the unforgeability. The rows for 3-of-4 and 5-of-7 assume a DKG with an MPC at that limit.
+The DKG of leanXMSS is an MPC with only symmetric primitives. Such an MPC keeps its secrets against fewer than $n/2$ corrupt operators. It computes the one-time keys of each tree, so its limit is also the limit of the unforgeability.
+
+- For $n = 2t - 1$ (2-of-3, 3-of-5, 4-of-7, 5-of-9) one replicated sharing serves both signing and the MPC.
+- For 3-of-4 the MPC runs on a second sharing with terms of $m = \lfloor (n-1)/2 \rfloor = 1$ operator, and the DKG converts the PRF values of the signing sharing into it with one more round per batch. Its unforgeability is $m = 1$ against a coalition during the DKG; the operators erase the MPC keys after the vote. See [`doc/dkg.md`, Section 4](doc/dkg.md#4-shapes-other-than-n--2t---1).
+- The DKG refuses 5-of-7 and 5-of-6: a coalition of $m$ there holds a whole signing term and could input its PRF values unchecked.
 
 A trusted dealer computes the trees in the clear, so the limit of the MPC does not apply.
 
@@ -55,12 +59,18 @@ Build the binary.
 cargo build --release
 ```
 
-Start each operator in its own terminal. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number. The default quorum of a sign request is the operator that takes it and the next $t - 1$ operators.
+Start each operator in its own terminal. `--threshold` sets $t$ of a new key; it defaults to $(n+1)/2$ for an odd count $n$ of operators and is required for an even $n$, such as `--threshold 3` with 4 operators. The `dkg` command also takes `--threshold`, which overrides the setting of each operator. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number. The default quorum of a sign request is the operator that takes it and the next $t - 1$ operators.
 
 ```sh
 target/release/tlxmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --sk keys/p0 --admin 127.0.0.1:48360
 target/release/tlxmss serve --addr 127.0.0.1:47361 --peers 127.0.0.1:47360 --peers 127.0.0.1:47362 --sk keys/p1
 target/release/tlxmss serve --addr 127.0.0.1:47362 --peers 127.0.0.1:47360 --peers 127.0.0.1:47361 --sk keys/p2
+```
+
+For 3-of-4, start four operators with `--threshold 3`, for example:
+
+```sh
+target/release/tlxmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --peers 127.0.0.1:47363 --sk keys/p0 --threshold 3 --admin 127.0.0.1:48360
 ```
 
 Generate the key and its tree over the first `--leaves` keys, a power of two up to $2^{31}$, which prints the public key. A public surrogate node takes the place of each part of the tree of height $32$ with no keys. The operators hold the rows of all keys in memory during the ceremony, so the practical count is bounded by RAM. A key exists once; a second `dkg` fails.
@@ -81,7 +91,7 @@ Verify the signature with the unmodified verifier of leanVM.
 target/release/tlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
 ```
 
-A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when an operator is silent. The acknowledgements need all $n$ operators, so one silent operator stops every signing until it is back.
+A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when an operator is silent. The acknowledgements need all $n$ operators, so one silent operator stops every signing until it is back. A signer needs $Q = \lfloor (n + f)/2 \rfloor + 1$ acknowledgements of the same message with $f = \lfloor (n-1)/2 \rfloor$: $3$ at 2-of-3, $4$ at 3-of-5 and $3$ at 3-of-4.
 
 ### Keystore and public cache
 
@@ -92,7 +102,7 @@ TLXMSS_PASSWORD=... target/release/tlxmss export --sk keys/p0 --out p0.keystore.
 ```
 
 - The keystore has the shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md): version `5`, scheme `tlxmss`, a `crypto` section with scrypt ($N = 2^{18}$, `r = 8`, `p = 1`; or `--kdf pbkdf2` with $2^{18}$ rounds of HMAC-SHA-256), a 64-byte decryption key, AES-256-CTR and the SHA-256 checksum.
-- The secret is the `operator` file of the DKG and then the VRF seed ($178 + 32$ B at 2-of-3). The clear fields are `pubkey`, `threshold`, `operators`, `index`, `vrf_root` and `vrf_slots` if the key has a VRF tree, `leaves` and `cache_checksum`.
+- The secret is the `operator` file of the DKG and then the VRF seed ($178 + 32$ B at 2-of-3, $243 + 32$ B at 3-of-4). It never holds the MPC keys of a 3-of-4 ceremony. The clear fields are `pubkey`, `threshold`, `operators`, `index`, `vrf_root` and `vrf_slots` if the key has a VRF tree, `leaves` and `cache_checksum`.
 - The cache is an SSZ container: a header `{leaves: uint64, public_parameter: Bytes16, root: Bytes16}` of $40$ B, then for each key `{rows: Vector[Vector[Bytes16, 3], 64], commitment: Bytes16}` of $3{,}088$ B. It leaves out the Merkle levels. A load rebuilds them from the chain ends, checks the root against `pubkey` and the SHA-256 against `cache_checksum`, and then reads the rows of a key from the file when it signs.
 
 Start an operator from its keystore in place of `--sk`. The leaf records go to `--data-dir`, which must survive restarts: a fresh data dir forgets which roots the operator acknowledged. An operator from a keystore runs no DKG.
@@ -129,8 +139,9 @@ A run of `dkg --leaves 1024` with all operators on one host (12 vCPUs, 31 GiB, s
 | ------ | --------: | --------------------------------------- | ----------------: | --------------------: |
 | 2-of-3 |   $7.8$ s | $198$ / $100$                           |         $904$ MB  |      $668$–$684$ MB   |
 | 3-of-5 |  $30.2$ s | $198$ / $100$                           |  $1.097$–$1.099$ GB |   $1.44$–$1.58$ GB  |
+| 3-of-4 |  $24.9$ s | $199$ / $101$                           |  $1.136$–$1.139$ GB |   $0.82$–$0.91$ GB  |
 
-The signatures of both runs, at leaves $0$, $1$ and $1023$, pass `verify`, and another message fails it.
+The signatures of the 2-of-3 and 3-of-5 runs, at leaves $0$, $1$ and $1023$, pass `verify`, and another message fails it. The 3-of-4 row is a later run of `bench/run.py --t 3 --n 4` on the same host with a fuzz job beside it: $1{,}110{,}804$ B per leaf per operator on average ($1.26\times$ 2-of-3; the model of the design note gives $1{,}108{,}206$ B), and at $4{,}096$ leaves $89.4$ s and $0.90$–$1.04$ GB. Its signatures at 4 leaves pass `verify`.
 
 ### DKG of the two layers (upstream numbers)
 
