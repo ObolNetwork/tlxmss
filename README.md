@@ -55,7 +55,7 @@ Build the binary.
 cargo build --release
 ```
 
-Start each operator in its own terminal. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number, and the default quorum is the first $t$ operators, so give `--admin` to the lowest address.
+Start each operator in its own terminal. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number. The default quorum of a sign request is the operator that takes it and the next $t - 1$ operators.
 
 ```sh
 target/release/thlxmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --sk keys/p0 --admin 127.0.0.1:48360
@@ -79,6 +79,44 @@ Verify the signature with the unmodified verifier of leanVM.
 
 ```sh
 target/release/thlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
+```
+
+A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when an operator is silent. The acknowledgements need all $n$ operators, so one silent operator stops every signing until it is back.
+
+### Keystore and public cache
+
+Export the key share of an operator to a keystore and its public cache. The password comes from `THLX_PASSWORD` or from `--password-file` (without its final newline). The command prints the public key, and the SHA-256 of the cache to stderr. The caches of all operators are the same file.
+
+```sh
+THLX_PASSWORD=... target/release/thlxmss export --sk keys/p0 --out p0.keystore.json --cache cache.ssz
+```
+
+- The keystore has the shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md): version `5`, scheme `thlxmss`, a `crypto` section with scrypt ($N = 2^{18}$, `r = 8`, `p = 1`; or `--kdf pbkdf2` with $2^{18}$ rounds of HMAC-SHA-256), a 64-byte decryption key, AES-256-CTR and the SHA-256 checksum.
+- The secret is the `operator` file of the DKG and then the VRF seed ($178 + 32$ B at 2-of-3). The clear fields are `pubkey`, `threshold`, `operators`, `index`, `vrf_root` and `vrf_slots` if the key has a VRF tree, `leaves` and `cache_checksum`.
+- The cache is an SSZ container: a header `{leaves: uint64, public_parameter: Bytes16, root: Bytes16}` of $40$ B, then for each key `{rows: Vector[Vector[Bytes16, 3], 64], commitment: Bytes16}` of $3{,}088$ B. It leaves out the Merkle levels. A load rebuilds them from the chain ends, checks the root against `pubkey` and the SHA-256 against `cache_checksum`, and then reads the rows of a key from the file when it signs.
+
+Start an operator from its keystore in place of `--sk`. The leaf records go to `--data-dir`, which must survive restarts: a fresh data dir forgets which roots the operator acknowledged. An operator from a keystore runs no DKG.
+
+```sh
+THLX_PASSWORD=... target/release/thlxmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --keystore p0.keystore.json --cache cache.ssz --data-dir data/p0 --admin 127.0.0.1:48360
+```
+
+### Library
+
+A validator client signs through `thlxmss::signer::ThresholdSigner`, with no tokio types of its own. The signer runs on its own threads and also answers the sessions of its peers.
+
+```rust
+let key = KeyShare::from_keystore(&Keystore::read(path)?, &password, &cache)?;
+// `network` is any transport: `net::connect` over TCP, `net::memory(n)` in process, or `Network::new` over frame sinks.
+let signer = ThresholdSigner::new(key, &data_dir, network, Duration::from_secs(8))?;
+let ticket = signer.submit(leaf, signing_root); // or submit_with_quorum(leaf, root, &quorum)
+// Later, on the client's own loop:
+match ticket.poll() {
+    None => {} // not done yet
+    Some(Ok(signature)) => {} // 1,556 bytes, checked with lean_xmss::verify
+    Some(Err(SignError::Refused(_))) => {} // another root at this leaf, or a bad request
+    Some(Err(SignError::Timeout | SignError::Failed(_))) => {} // retry, maybe with another quorum
+}
 ```
 
 ## Benchmark

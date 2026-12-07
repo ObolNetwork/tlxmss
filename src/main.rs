@@ -1,16 +1,18 @@
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::str::FromStr;
 use std::time::Duration;
-use std::{io, thread};
+use std::{env, fs, io, thread};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use thlxmss::dkg::mpc::LANES;
 use thlxmss::dkg::mpc::reshare::Reshare;
 use thlxmss::dkg::{BATCH_SIZE, Settings};
+use thlxmss::keystore::{Kdf, Keystore};
 use thlxmss::node::serve::{KeySource, Session};
 use thlxmss::node::{net, serve};
+use thlxmss::signer::{self, KeyShare};
 use thlxmss::wots;
 use tikv_jemallocator::Jemalloc;
 use tokio::net::TcpStream;
@@ -41,8 +43,25 @@ enum Command {
             help = "The party host:port of another operator, once for each other operator"
         )]
         peers: Vec<String>,
-        #[arg(long, help = "The directory of the key share of this operator")]
-        sk: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "keystore",
+            conflicts_with = "keystore",
+            help = "The directory of the key share of this operator, where the DKG writes it"
+        )]
+        sk: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = ["cache", "data_dir"],
+            help = "A keystore of `export` in place of --sk, with its password in THLX_PASSWORD or --password-file"
+        )]
+        keystore: Option<PathBuf>,
+        #[arg(long, help = "The public cache of the keystore")]
+        cache: Option<PathBuf>,
+        #[arg(long, help = "The directory of the leaf records of a keystore")]
+        data_dir: Option<PathBuf>,
+        #[arg(long, help = "A file that holds the password of the keystore")]
+        password_file: Option<PathBuf>,
         #[arg(
             long,
             value_enum,
@@ -75,6 +94,19 @@ enum Command {
             help = "The seconds that a signing, with its acknowledgements, can take before it fails"
         )]
         sign_timeout: u64,
+    },
+    #[command(about = "Writes the key share of a DKG directory to a keystore and its public cache")]
+    Export {
+        #[arg(long, help = "The directory of the key share, as for serve --sk")]
+        sk: PathBuf,
+        #[arg(long, help = "The new keystore file")]
+        out: PathBuf,
+        #[arg(long, help = "The new public cache file")]
+        cache: PathBuf,
+        #[arg(long, help = "A file that holds the password, else THLX_PASSWORD")]
+        password_file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = KdfName::Scrypt, help = "The key derivation of the keystore")]
+        kdf: KdfName,
     },
     #[command(about = "Generates the key and its tree of the first keys, and prints the public key")]
     Dkg {
@@ -153,6 +185,10 @@ async fn main() {
             admin,
             peers,
             sk,
+            keystore,
+            cache,
+            data_dir,
+            password_file,
             reshare,
             batch_size,
             concurrency,
@@ -166,7 +202,19 @@ async fn main() {
                 concurrency: concurrency.get(),
                 time_limit: Duration::from_secs(time_limit),
             };
-            let source = KeySource::Dir(sk);
+            let source = match (sk, keystore, cache, data_dir) {
+                (Some(sk), ..) => KeySource::Dir(sk),
+                (None, Some(keystore), Some(cache), Some(records)) => {
+                    let password = password(password_file.as_deref());
+                    let keystore = Keystore::read(&keystore).unwrap_or_else(fail);
+                    let key = KeyShare::from_keystore(&keystore, &password, &cache).unwrap_or_else(fail);
+                    KeySource::Keystore {
+                        key: Box::new(key),
+                        records,
+                    }
+                }
+                _ => unreachable!("clap requires --sk or --keystore, --cache and --data-dir"),
+            };
             serve::serve(
                 &addr,
                 admin.as_deref(),
@@ -176,6 +224,22 @@ async fn main() {
                 Duration::from_secs(sign_timeout),
             )
             .await
+        }
+        Command::Export {
+            sk,
+            out,
+            cache,
+            password_file,
+            kdf,
+        } => {
+            let password = password(password_file.as_deref());
+            let kdf = match kdf {
+                KdfName::Scrypt => Kdf::default(),
+                KdfName::Pbkdf2 => Kdf::Pbkdf2 { c: 262_144 },
+            };
+            let keystore = signer::export(&sk, &password, kdf, &out, &cache).unwrap_or_else(fail);
+            eprintln!("cache_checksum {}", keystore.cache_checksum);
+            println!("{}", keystore.pubkey);
         }
         Command::Dkg {
             admin,
@@ -215,6 +279,28 @@ async fn main() {
             exit(!valid as i32);
         }
     }
+}
+
+#[derive(Clone, ValueEnum)]
+enum KdfName {
+    Scrypt,
+    Pbkdf2,
+}
+
+/// The password of a keystore, from the file without a final newline, or else from `THLX_PASSWORD`.
+fn password(file: Option<&Path>) -> String {
+    match file {
+        Some(file) => {
+            let text = fs::read_to_string(file).unwrap_or_else(|error| fail(format!("{}: {error}", file.display())));
+            text.strip_suffix('\n').unwrap_or(&text).to_string()
+        }
+        None => env::var("THLX_PASSWORD").unwrap_or_else(|_| fail("give --password-file or THLX_PASSWORD")),
+    }
+}
+
+fn fail<T>(error: impl std::fmt::Display) -> T {
+    eprintln!("{error}");
+    exit(1)
 }
 
 #[derive(Clone)]
