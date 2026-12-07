@@ -64,7 +64,10 @@ pub const VRF_SEED: &Tag = &tag(b"tlxmss-vrf-seed");
 pub const SESSION: &Tag = &tag(b"tlxmss-session");
 
 /// The settings of the key ceremonies of an operator.
+#[derive(Clone, Copy)]
 pub struct Settings {
+    /// The threshold `t` of a new key, by default `(n + 1) / 2` for odd `n`.
+    pub threshold: Option<usize>,
     pub reshare: Reshare,
     pub batch_size: usize,
     pub concurrency: usize,
@@ -100,11 +103,12 @@ async fn masked_batch(
     addresses: impl Fn(usize) -> Vec<Digest>,
     public: impl Fn(usize, usize) -> Option<HashPublic>,
 ) -> Result<(Vec<ChainRow>, u64), String> {
-    let x_0 = addresses(0);
-    let mut tuples = Tuples::new(party, padded_words(x_0.len(), 3, 6));
-    let words = x_0.len().div_ceil(LANES);
+    let xs = [addresses(0), addresses(1), addresses(2)];
+    let mut tuples = Tuples::new(party, padded_words(xs[0].len(), 3, 6));
+    let inputs = convert(party, channel, &xs, &mut tuples).await?;
+    let words = xs[0].len().div_ceil(LANES);
     let mut state = Replicated::new(party, words);
-    prf_inputs(party, &x_0, &mut state, [0, 1]);
+    add_inputs(&inputs[0], &mut state, [0, 1]);
     let mut published = Replicated::<6>::new(party, words);
     let mut ands = 0;
     for step in 0..3 {
@@ -122,7 +126,7 @@ async fn masked_batch(
             }
         }
         if step < 2 {
-            prf_inputs(party, &addresses(step + 1), &mut published, [2 * step, 2 * step + 1]);
+            add_inputs(&inputs[step + 1], &mut published, [2 * step, 2 * step + 1]);
         }
     }
     let cpk = checked_open(party, channel, &published, tuples)
@@ -132,7 +136,7 @@ async fn masked_batch(
             (0..LANES)
                 .map(move |slot| [0, 1, 2].map(|p| lanes_digest(opened[2 * p].0[slot], opened[2 * p + 1].0[slot])))
         })
-        .take(x_0.len())
+        .take(xs[0].len())
         .collect();
     Ok((cpk, ands))
 }
@@ -147,8 +151,9 @@ async fn commitment_batch(
     let x_0: Vec<Digest> = keys.iter().map(|&e| randomizer_address(e, 0)).collect();
     let words = keys.len().div_ceil(LANES);
     let mut tuples = Tuples::new(party, padded_words(keys.len(), 1, 2));
+    let inputs = convert(party, channel, &[x_0], &mut tuples).await?;
     let mut state = Replicated::new(party, words);
-    prf_inputs(party, &x_0, &mut state, [0, 1]);
+    add_inputs(&inputs[0], &mut state, [0, 1]);
     let [p0, p1] = digest_lanes(public_parameter);
     let public = |instance: usize| {
         let [a0, a1] = digest_lanes(&randomizer_address(*keys.get(instance)?, 1));
@@ -337,16 +342,17 @@ async fn unanimous<T>(
     }
 }
 
-/// `seed_gen` in three rounds. Each operator commits to and reveals `[contribution to P || seed parts
-/// of the terms shared with j || pair part for j]` for each `j`. Then it echoes `[H(all P
-/// contributions) || hash of the seeds shared with j]`, and it aborts on a mismatch.
+/// `seed_gen` in three rounds. Each operator commits to and reveals `[contribution to P || parts of the signing terms
+/// shared with j || parts of the MPC terms shared with j || pair part for j]` for each `j`. Then it echoes `[H(all P
+/// contributions) || hash of the keys shared with j]`, and it aborts on a mismatch.
 ///
-/// It also returns the VRF seed, `H(VRF_SEED || contributions)`, which every operator knows.
+/// - At `n = 2t - 1` there are no MPC parts, and the MPC keys are the signing seeds, as upstream.
+/// - It also returns the VRF seed, `H(VRF_SEED || contributions)`, which every operator knows.
 pub async fn seed_gen(
-    group: &Group,
+    group: &MpcGroup,
     network: &Arc<Network>,
     rng: &mut impl CryptoRng,
-) -> Result<(Operator, Key), String> {
+) -> Result<(Operator, Vec<Key>, Key), String> {
     let id = network.id;
     let contribution: Key = rng.random();
     let parts = setup::Parts::random(group, rng);
@@ -363,8 +369,8 @@ pub async fn seed_gen(
         .collect();
     let contributions_hash = setup::derive(KeyKind::Parameter, &[&contributions]);
     let revealed: Vec<&[u8]> = received.iter().map(|bytes| &bytes[32.min(bytes.len())..]).collect();
-    let (sk, k_ij) = parts.keys(group, id, &revealed);
-    let seed_digest = |j: usize| setup::shared_keys_hash(group, id, j, &sk);
+    let keys = parts.keys(group, id, &revealed);
+    let seed_digest = |j: usize| setup::shared_keys_hash(group, id, j, &keys);
     let echo = |j: usize| [&contributions_hash[..], &seed_digest(j)].concat();
     let echoes = channel.exchange_bytes((0..group.n).map(echo).collect()).await?;
     let others = || (0..group.n).filter(|&j| j != id);
@@ -378,10 +384,18 @@ pub async fn seed_gen(
     let operator = Operator {
         id,
         public_parameter: contributions_hash[..16].try_into().unwrap(),
-        sk,
-        k_ij,
+        sk: keys.sk,
+        k_ij: keys.pairs,
     };
-    Ok((operator, vrf_seed))
+    Ok((operator, keys.mpc, vrf_seed))
+}
+
+/// The vote of the seed generation, on `P`, and on `n` and `t` if the group is not `t`-of-`(2t - 1)`.
+fn seed_vote(group: &Group, public_parameter: &Digest) -> Key {
+    match group.native() {
+        true => tagged_hash(VOTE, &[&[0], public_parameter]),
+        false => tagged_hash(VOTE, &[&[0], public_parameter, &[group.n as u8, group.t as u8]]),
+    }
 }
 
 fn digest_lanes(digest: &Digest) -> [u64; 2] {
@@ -392,13 +406,150 @@ fn lanes_digest(low: u64, high: u64) -> Digest {
     load_at(&[low, high], 0)
 }
 
-/// Adds the shares of `F(x)` for each instance into the lanes `lanes` of the held terms. The public
-/// part does not change.
-fn prf_inputs<const W: usize>(party: &Party, xs: &[Digest], blocks: &mut Replicated<W>, lanes: [usize; 2]) {
-    for (block, xs) in blocks.blocks_mut().zip(xs.chunks(LANES)) {
-        for (slot, x) in xs.iter().enumerate() {
-            for (seed, words) in party.seeds.iter().zip(&mut block[1..]) {
-                let [low, high] = digest_lanes(&truncated_hash(PRF, &[seed, x]));
+/// The MPC sharing of the PRF inputs of a batch: for each position, the value of each held MPC term at each instance.
+type Inputs = Vec<Vec<Vec<Digest>>>;
+
+/// The conversion of `F(x)` from the signing sharing into the MPC sharing, at each address `x` of each position, as
+/// Section 2.4 of the design note and `doc/dkg.md`, Section 3.4, give it.
+///
+/// - Each holder of a signing term `S` computes `f_S(x) = H16(PRF || k_S || x)` in the clear.
+/// - At `n = 2t - 1` the term `S` is an MPC term and takes `f_S(x)`, as upstream. Nothing moves.
+/// - Else each MPC term `T` in `S` other than `T*_S` takes a fresh mask `r_T` of its own key, and `T*_S` takes the
+///   correction `c_S = f_S(x) + sum r_T`. The holders of `S` hold every such `T`, so they know all masks.
+/// - The sender `d_S` sends `c_S` to the receivers `S \ T*_S` in one round for the whole batch, and each holder of
+///   `T*_S` appends its copy of `c_S` to the view of `T*_S`. So the view comparison of the check aborts before
+///   anything opens if two honest copies differ.
+/// - A mask stream has its own tag and a label with the channel of the batch, `S` and the position, and its words at
+///   the instance. So each mask is fresh for each `(S, x, session)`, and two signing terms with a common masked term do
+///   not share a mask. The pitfall of Section 2.4 of the note is that a shared mask gives the receiver a sum of PRF
+///   terms.
+/// - A frame of the wrong length pads with zeros or truncates, and the views decide.
+async fn convert(
+    party: &Party,
+    channel: &mut Channel,
+    positions: &[Vec<Digest>],
+    tuples: &mut Tuples,
+) -> Result<Inputs, String> {
+    let (group, id) = (&party.group, party.id);
+    // `f[ls][p][instance]`, the PRF value of held signing term `ls`.
+    let f: Vec<Vec<Vec<Digest>>> = party
+        .prf_seeds
+        .iter()
+        .map(|seed| {
+            let values = |xs: &Vec<Digest>| xs.iter().map(|x| truncated_hash(PRF, &[seed, x])).collect();
+            positions.iter().map(values).collect()
+        })
+        .collect();
+    if group.coincides() {
+        return Ok((0..positions.len())
+            .map(|p| f.iter().map(|f| f[p].clone()).collect())
+            .collect());
+    }
+    let conversion = &group.conversion;
+    let digests = |words: &[u64]| -> Vec<Digest> {
+        let pairs = words.as_chunks::<2>().0.iter();
+        pairs.map(|&[low, high]| lanes_digest(low, high)).collect()
+    };
+    // The mask of held MPC term `k` for signing term `s` at each position.
+    let masks: Vec<Vec<Option<Vec<Vec<Digest>>>>> = (0..party.held.len())
+        .map(|k| {
+            let masks = |s: usize| {
+                let draw = |p: usize| {
+                    let words = party.conversion_mask(&party.seeds[k], channel, s, p, 2 * positions[p].len());
+                    digests(&words)
+                };
+                (0..positions.len()).map(draw).collect()
+            };
+            let masked = |s: usize| conversion[s].masked.contains(&party.held[k]);
+            (0..conversion.len()).map(|s| masked(s).then(|| masks(s))).collect()
+        })
+        .collect();
+    // `c[s][p][instance]` of each held signing term `s`.
+    let mut own: Vec<Option<Vec<Vec<Digest>>>> = vec![None; conversion.len()];
+    for (ls, &s) in party.sign_held.iter().enumerate() {
+        let corrections = (0..positions.len()).map(|p| {
+            let held_masks = conversion[s].masked.iter().map(|&term| {
+                let k = party.local(term).expect("a holder of S holds each MPC term in S");
+                &masks[k][s].as_ref().unwrap()[p]
+            });
+            held_masks.fold(f[ls][p].clone(), |c, mask| {
+                c.iter().zip(mask).map(|(&c, &r)| wots::xor(c, r)).collect()
+            })
+        });
+        own[s] = Some(corrections.collect());
+    }
+    let words = |s: usize, to: usize| -> Vec<u64> {
+        let c = own[s].as_ref().unwrap();
+        let values = c
+            .iter()
+            .enumerate()
+            .flat_map(|(p, c)| c.iter().enumerate().map(move |(i, &c)| (p, i, c)));
+        #[cfg(test)]
+        let values = values.map(|(p, i, c)| (p, i, (party.corrections)(s, to, p, i, c)));
+        #[cfg(not(test))]
+        let _ = to;
+        values.flat_map(|(_, _, c)| digest_lanes(&c)).collect()
+    };
+    // The signing terms whose corrections go from `i` to `j`, in term order.
+    let sent = |i: usize, j: usize| -> Vec<usize> {
+        let goes = |s: &usize| conversion[*s].sender == i && conversion[*s].receivers.contains(&j);
+        (0..conversion.len()).filter(goes).collect()
+    };
+    let outgoing: Vec<Vec<u64>> = (0..group.n)
+        .map(|j| match j == id {
+            true => vec![],
+            false => sent(id, j).into_iter().flat_map(|s| words(s, j)).collect(),
+        })
+        .collect();
+    #[cfg(test)]
+    let outgoing = (party.tamper)(channel, outgoing);
+    let received = channel.exchange(outgoing).await?;
+    let correction_words: usize = positions.iter().map(|xs| 2 * xs.len()).sum();
+    let mut copies: Vec<Option<Vec<u64>>> = (0..conversion.len())
+        .map(|s| own[s].is_some().then(|| words(s, id)))
+        .collect();
+    for (j, mut frame) in received.into_iter().enumerate().filter(|&(j, _)| j != id) {
+        let terms = sent(j, id);
+        frame.resize(terms.len() * correction_words, 0);
+        for (s, words) in terms.into_iter().zip(frame.chunks(correction_words)) {
+            copies[s] = Some(words.to_vec());
+        }
+    }
+    // Each held MPC term `T` takes the copies of `c_S` with `T*_S = T`, which join its view, and its masks.
+    let mut inputs: Inputs = positions
+        .iter()
+        .map(|xs| vec![vec![[0; 16]; xs.len()]; party.held.len()])
+        .collect();
+    for (k, &term) in party.held.iter().enumerate() {
+        for s in (0..conversion.len()).filter(|&s| conversion[s].star == term) {
+            let copy = copies[s].as_ref().expect("a holder of T*_S holds S or receives c_S");
+            tuples.inputs[k].extend_from_slice(copy);
+            let mut values = digests(copy).into_iter();
+            for (p, xs) in positions.iter().enumerate() {
+                for value in inputs[p][k].iter_mut().take(xs.len()) {
+                    *value = wots::xor(*value, values.next().unwrap());
+                }
+            }
+        }
+        for mask in masks[k].iter().flatten() {
+            for (p, mask) in mask.iter().enumerate() {
+                for (value, &r) in inputs[p][k].iter_mut().zip(mask) {
+                    *value = wots::xor(*value, r);
+                }
+            }
+        }
+    }
+    Ok(inputs)
+}
+
+/// Adds the values `values[k][instance]` of the held MPC terms into the lanes `lanes` of their parts. The public part
+/// does not change.
+fn add_inputs<const W: usize>(values: &[Vec<Digest>], blocks: &mut Replicated<W>, lanes: [usize; 2]) {
+    let instances = values.first().map_or(0, Vec::len);
+    for (b, block) in blocks.blocks_mut().enumerate() {
+        for slot in (0..LANES).take_while(|slot| b * LANES + slot < instances) {
+            for (values, words) in values.iter().zip(&mut block[1..]) {
+                let [low, high] = digest_lanes(&values[b * LANES + slot]);
                 words[lanes[0]].0[slot] ^= low;
                 words[lanes[1]].0[slot] ^= high;
             }
@@ -408,9 +559,20 @@ fn prf_inputs<const W: usize>(party: &Party, xs: &[Digest], blocks: &mut Replica
 
 /// The descriptor of a ceremony of the tree with `leaves` keys. It has each setting that changes the messages of the
 /// ceremony. The first word was the tree number of the two layers, and it is 0.
-fn descriptor(leaves: u32, settings: &Settings) -> Vec<u8> {
+///
+/// A group other than `t`-of-`(2t - 1)` also has `n` and `t`, so operators with other shapes abort in the session
+/// round. The descriptor of upstream keeps its bytes.
+fn descriptor(leaves: u32, settings: &Settings, group: &Group) -> Vec<u8> {
     let (reshare, batch_size) = (settings.reshare as u64, settings.batch_size as u64);
-    [0, leaves.into(), reshare, batch_size].map(u64::to_le_bytes).concat()
+    let shape = match group.native() {
+        true => vec![],
+        false => vec![group.n as u64, group.t as u64],
+    };
+    [vec![0, leaves.into(), reshare, batch_size], shape]
+        .concat()
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect()
 }
 
 /// The session id of the messages of the session round, the hash of the descriptor and the fresh values of all
@@ -430,10 +592,11 @@ async fn party(
     leaves: u32,
     group: MpcGroup,
     operator: &Operator,
+    mpc_keys: &[Key],
     network: &Arc<Network>,
     settings: &Settings,
 ) -> Result<Arc<Party>, String> {
-    let descriptor = descriptor(leaves, settings);
+    let descriptor = descriptor(leaves, settings, &group.sign);
     let message = [&descriptor[..], &rand::random::<Key>()].concat();
     let outgoing = vec![message.clone(); network.n];
     let mut messages = network.channel().exchange_bytes(outgoing).await?;
@@ -442,6 +605,7 @@ async fn party(
     Ok(Arc::new(Party::new(
         group,
         operator,
+        mpc_keys,
         network.clone(),
         settings.reshare,
         settings.batch_size,
@@ -465,9 +629,13 @@ fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: 
 /// Generates the key, its seeds and its tree with the first `leaves` keys, a power of two, and returns the public key
 /// `root || P`.
 ///
-/// - The seed generation runs once. If the tree ceremony fails, a retry keeps the seeds and `P`.
+/// - The group is `t`-of-`n` for the `n` operators of the network and the threshold of `settings`, by default
+///   `(n + 1) / 2` for odd `n`.
+/// - The seed generation runs once. If the tree ceremony fails, a retry keeps the seeds, the MPC keys and `P`.
 /// - Nothing signs during the ceremony, so a failed or repeated ceremony needs no lock: only the tree of a unanimous
 ///   vote reaches the disk, with the public key.
+/// - After the vote it erases the MPC keys of a group whose MPC has its own sharing, so a later coalition finds only
+///   the signing seeds and the pair keys (Section 1.2 of the design note).
 pub async fn keygen(
     dir: &Path,
     network: &Arc<Network>,
@@ -476,22 +644,37 @@ pub async fn keygen(
     settings: &Settings,
     rng: &mut (impl CryptoRng + Send),
 ) -> Result<Vec<u8>, String> {
-    let (group, operator, vrf_seed) = match Operator::exists(dir) {
+    let (group, operator, mpc_keys, vrf_seed) = match Operator::exists(dir) {
         true => {
-            let (group, operator) = Operator::load(dir);
-            (group, operator, store::read_vrf_seed(dir))
+            let (sign, operator) = Operator::load(dir);
+            if settings.threshold.is_some_and(|t| t != sign.t) || sign.n != network.n {
+                return Err(format!("the key share is {}-of-{}", sign.t, sign.n));
+            }
+            let group = MpcGroup::new(sign);
+            let mpc_keys = match group.coincides() {
+                true => operator.sk.clone(),
+                false => store::read_mpc_keys(dir).ok_or("the MPC keys of the seed generation are erased")?,
+            };
+            (group, operator, mpc_keys, store::read_vrf_seed(dir))
         }
         false => {
-            let group = Group::new(network.n.div_ceil(2));
+            let t = settings
+                .threshold
+                .map_or_else(|| Group::default_threshold(network.n), Ok)?;
+            let sign = Group::shape(network.n, t)?;
+            let group = MpcGroup::new(sign.clone());
             let seed_gen = async || {
-                let (operator, vrf_seed) = seed_gen(&group, network, rng).await?;
-                let vote = tagged_hash(VOTE, &[&[0], &operator.public_parameter]);
-                Ok(((operator, vrf_seed), vote))
+                let (operator, mpc_keys, vrf_seed) = seed_gen(&group, network, rng).await?;
+                let vote = seed_vote(&sign, &operator.public_parameter);
+                Ok(((operator, mpc_keys, vrf_seed), vote))
             };
-            let (operator, vrf_seed) = unanimous(network, settings.time_limit, seed_gen).await?;
+            let (operator, mpc_keys, vrf_seed) = unanimous(network, settings.time_limit, seed_gen).await?;
             store::write_vrf_seed(dir, &vrf_seed);
-            operator.write(dir, group.t);
-            (group, operator, vrf_seed)
+            if !group.coincides() {
+                store::write_mpc_keys(dir, &mpc_keys);
+            }
+            operator.write(dir, &sign);
+            (group, operator, mpc_keys, vrf_seed)
         }
     };
     // The VRF tree over slots `0..vrf_slots`, in the clear: every operator builds the same one.
@@ -499,10 +682,9 @@ pub async fn keygen(
         let key = lean_vrf::VrfKey::pruned(vrf_seed, 0..vrf_slots).expect("a nonempty slot range");
         key.root()
     });
-    let group = MpcGroup::new(group);
     let public_parameter = operator.public_parameter;
     let tree = async || {
-        let party = party(leaves, group, &operator, network, settings).await?;
+        let party = party(leaves, group, &operator, &mpc_keys, network, settings).await?;
         let keys: Vec<u32> = (0..leaves).collect();
         let (leaves, cpk, commitments, ..) = ceremony(&party, public_parameter, &keys, settings.concurrency).await?;
         let levels = wots::levels(&public_parameter, leaves);
@@ -517,6 +699,7 @@ pub async fn keygen(
         store::write_vrf_root(dir, vrf_slots, &vrf_root);
     }
     store::write_pk(dir, &pk);
+    store::erase_mpc_keys(dir);
     Ok([pk, vrf_root.map_or(vec![], |r| r.to_vec())].concat())
 }
 
@@ -544,6 +727,7 @@ pub mod tests {
     /// The settings of an operator in peer mode with this batch size.
     pub fn settings(batch_size: usize) -> Settings {
         Settings {
+            threshold: None,
             reshare: Reshare::Peer,
             batch_size,
             concurrency: 4,
@@ -586,15 +770,17 @@ pub mod tests {
     fn seed_gen_gives_each_key_to_its_holders_in_a_file_that_loads_back() {
         let group = Group::new(2);
         let operators = local_networks(2, async |network, _| {
-            seed_gen(&Group::new(2), &network, &mut StdRng::from_os_rng())
+            seed_gen(&MpcGroup::new(Group::new(2)), &network, &mut StdRng::from_os_rng())
                 .await
                 .unwrap()
         });
         assert!(
-            operators.iter().all(|(_, vrf_seed)| *vrf_seed == operators[0].1),
-            "one VRF seed for all"
+            operators
+                .iter()
+                .all(|(operator, mpc_keys, vrf_seed)| *vrf_seed == operators[0].2 && *mpc_keys == operator.sk),
+            "one VRF seed for all, and the seeds are the MPC keys"
         );
-        let operators: Vec<Operator> = operators.into_iter().map(|(operator, _)| operator).collect();
+        let operators: Vec<Operator> = operators.into_iter().map(|(operator, ..)| operator).collect();
         let seed = |i: usize, term: usize| {
             let local = group.held(i).iter().position(|&k| k == term).unwrap();
             operators[i].sk[local]
@@ -610,7 +796,7 @@ pub mod tests {
         assert!(operators.iter().all(|o| o.public_parameter == public_parameter));
         let dir = temp_dir();
         for operator in &operators {
-            operator.write(&dir, 2);
+            operator.write(&dir, &group);
             let (loaded_group, loaded) = Operator::load(&dir);
             let fields = |o: &Operator| (o.id, o.public_parameter, o.sk.clone(), o.k_ij.clone());
             assert_eq!((loaded_group.t, fields(&loaded)), (2, fields(operator)));
@@ -659,7 +845,7 @@ pub mod tests {
                     corrupt_seed_gen(&network, t, commit, echo).await;
                     None
                 }
-                _ => seed_gen(&Group::new(t), &network, &mut StdRng::from_os_rng())
+                _ => seed_gen(&MpcGroup::new(Group::new(t)), &network, &mut StdRng::from_os_rng())
                     .await
                     .err(),
             });
@@ -759,7 +945,8 @@ pub mod tests {
                 let words = instances.len().div_ceil(LANES);
                 let (mut state, mut channel) = (Replicated::new(&party, words), party.network.channel());
                 let mut tuples = Tuples::new(&party, 0);
-                prf_inputs(&party, &xs, &mut state, [0, 1]);
+                let inputs = convert(&party, &mut channel, std::slice::from_ref(&xs), &mut tuples).await.unwrap();
+                add_inputs(&inputs[0], &mut state, [0, 1]);
                 let public = |k: usize| {
                     let &(e, chain, step) = instances.get(k)?;
                     Some(hash_public(&public_parameter, e, chain, step))
@@ -885,15 +1072,25 @@ pub mod tests {
                 // Operator 2 sends the value `[j; 32]` to operator `j`, and then plays with the session id of operator
                 // 0.
                 2 => {
-                    let descriptor = descriptor(2, &settings);
+                    let descriptor = descriptor(2, &settings, &Group::new(2));
                     let message = |j: usize| [&descriptor[..], &[j as u8; 32]].concat();
                     let mut channel = network.channel();
                     let mut messages = channel.exchange_bytes((0..3).map(message).collect()).await.unwrap();
                     messages[2] = message(0);
                     let session = session(&descriptor, &messages).unwrap();
-                    Arc::new(Party::new(group, &operator, network, Reshare::Peer, 4, session))
+                    Arc::new(Party::new(
+                        group,
+                        &operator,
+                        &operator.sk,
+                        network,
+                        Reshare::Peer,
+                        4,
+                        session,
+                    ))
                 }
-                _ => party(2, group, &operator, &network, &settings).await.unwrap(),
+                _ => party(2, group, &operator, &operator.sk, &network, &settings)
+                    .await
+                    .unwrap(),
             };
             let mut channel = party.network.channel();
             let (mut blocks, mut tuples) = (Replicated::new(&party, 1), Tuples::new(&party, 0));
@@ -918,7 +1115,9 @@ pub mod tests {
             // same label.
             let run = async |number: u32| {
                 let network = network.session(number);
-                let party = party(2, group.clone(), &operator, &network, &settings).await.unwrap();
+                let party = party(2, group.clone(), &operator, &operator.sk, &network, &settings)
+                    .await
+                    .unwrap();
                 let stream = party.rand(&party.network.channel(), 0, 2).column(0, 0).to_vec();
                 (party.session, stream)
             };

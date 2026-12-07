@@ -29,7 +29,7 @@ use tracing::{info, instrument};
 use crate::dkg::{self, Settings};
 use crate::node::net::{self, Network};
 use crate::node::store::{self, record};
-use crate::prawns::{self, Operator};
+use crate::prawns::{self, Group, Operator};
 use crate::signer::KeyShare;
 use crate::wots::{self, MAX_KEYS, Message};
 
@@ -40,6 +40,8 @@ pub enum Session {
         leaves: u32,
         /// The VRF tree covers slots `0..vrf_slots`; none at 0.
         vrf_slots: u32,
+        /// The threshold of the new key, else the setting of each operator.
+        threshold: Option<usize>,
     },
     Sign {
         leaf: u32,
@@ -62,7 +64,19 @@ impl Session {
 
     pub fn bytes(&self) -> Vec<u8> {
         let (kind, number, message) = match self {
-            Session::Keygen { leaves, vrf_slots } => (0, *leaves, vrf_slots.to_le_bytes().to_vec()),
+            Session::Keygen {
+                leaves,
+                vrf_slots,
+                threshold,
+            } => {
+                // A threshold follows as one byte, so a session without one keeps its bytes.
+                let threshold = threshold.map(|t| t as u8);
+                (
+                    0,
+                    *leaves,
+                    [&vrf_slots.to_le_bytes()[..], threshold.as_slice()].concat(),
+                )
+            }
             Session::Sign { leaf, quorum, message } => (2, *leaf, [members(quorum), message.clone()].concat()),
             Session::Acknowledge { leaf, message } => (3, *leaf, message.clone()),
         };
@@ -76,6 +90,7 @@ impl Session {
             0 => Session::Keygen {
                 leaves: number,
                 vrf_slots: bytes.get(5..9).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())),
+                threshold: bytes.get(9).map(|&t| t as usize),
             },
             2 => {
                 let (quorum, message) = parse_members(&bytes[5..]).ok_or_else(malformed)?;
@@ -206,7 +221,18 @@ impl Server {
             Session::Keygen { vrf_slots, .. } if vrf_slots > 1 << lean_vrf::VRF_TREE_DEPTH => {
                 Err(format!("the VRF slots must be at most 2^{}", lean_vrf::VRF_TREE_DEPTH))
             }
-            Session::Keygen { leaves, vrf_slots } => Ok(Session::Keygen { leaves, vrf_slots }),
+            Session::Keygen { threshold, .. } if self.keygen_threshold(threshold).is_err() => {
+                Err(self.keygen_threshold(threshold).unwrap_err())
+            }
+            Session::Keygen {
+                leaves,
+                vrf_slots,
+                threshold,
+            } => Ok(Session::Keygen {
+                leaves,
+                vrf_slots,
+                threshold,
+            }),
             Session::Acknowledge { .. } => Err("an admin request is a dkg or a sign request".into()),
             Session::Sign {
                 leaf,
@@ -246,12 +272,28 @@ impl Server {
         }
     }
 
+    /// The threshold of a key ceremony with the threshold of the request, if any, and the shape check.
+    fn keygen_threshold(&self, threshold: Option<usize>) -> Result<usize, String> {
+        let setting = self.keygen.as_ref().and_then(|(_, settings)| settings.threshold);
+        let n = self.network.n;
+        let t = threshold.or(setting).map_or_else(|| Group::default_threshold(n), Ok)?;
+        Group::shape(n, t).map(|group| group.t)
+    }
+
     pub(crate) async fn run(&self, session_id: u32, session: &Session) -> Outcome {
         let network = self.network.session(session_id);
         match session {
-            Session::Keygen { leaves, vrf_slots } => {
+            Session::Keygen {
+                leaves,
+                vrf_slots,
+                threshold,
+            } => {
                 let Some((dir, settings)) = &self.keygen else {
                     return Err("this operator has no key directory".into());
+                };
+                let settings = &Settings {
+                    threshold: Some(self.keygen_threshold(*threshold)?),
+                    ..*settings
                 };
                 let _writing = self.keygen_lock.lock().await;
                 if store::key_exists(dir) {
@@ -416,9 +458,12 @@ pub async fn sign(
 
 /// The exchange of acknowledgements. It certifies `(leaf, message)` when `Q` operators acknowledge
 /// exactly this pair.
+///
+/// `f = (n - 1) / 2` is the DKG bound `m`, which bounds the unforgeability of every supported shape, and it is `n / 2`
+/// at odd `n`, as upstream. At 3-of-4, `f = 1` and `Q = 3`, so one silent operator does not stop the signing.
 #[instrument(skip_all, fields(leaf = leaf))]
 pub async fn acknowledge(dir: &Path, network: &Arc<Network>, leaf: u32, message: &[u8]) -> Outcome {
-    let (n, f) = (network.n, network.n / 2);
+    let (n, f) = (network.n, (network.n - 1) / 2);
     let q = (n + f) / 2 + 1;
     let own = match message.len() {
         32 => record(dir, &format!("acknowledgement{leaf}"), message),
@@ -570,6 +615,7 @@ mod tests {
                 Session::Keygen {
                     leaves: 1,
                     vrf_slots: 0,
+                    threshold: None,
                 },
             ]
             .map(|request| server.session(&request).err())
@@ -613,6 +659,7 @@ mod tests {
                     &Session::Keygen {
                         leaves: 8,
                         vrf_slots: 64,
+                        threshold: None,
                     },
                 )
                 .await
@@ -702,6 +749,7 @@ mod tests {
                 Session::Keygen {
                     leaves: 3,
                     vrf_slots: 0,
+                    threshold: None,
                 },
             ]
             .map(|request| server.session(&request).err().unwrap());
@@ -713,6 +761,7 @@ mod tests {
             let keygen = Session::Keygen {
                 leaves: 4,
                 vrf_slots: 0,
+                threshold: None,
             };
             let (pk, second) = tokio::join!(server.run(1, &keygen), server.run(7, &keygen));
             assert_eq!(second, Err("the key exists".to_string()));
@@ -742,6 +791,7 @@ mod tests {
             Session::Keygen {
                 leaves: 4096,
                 vrf_slots: 0,
+                threshold: None,
             },
             Session::Sign {
                 leaf: 9,

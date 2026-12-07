@@ -31,23 +31,21 @@ impl Operator {
     }
 
     /// Writes the file of the operator, readable only by its owner.
-    pub fn write(&self, dir: &Path, t: usize) {
-        let file = prawns(dir, "operator");
-        create_folder(&file);
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(file)
-            .and_then(|mut file| file.write_all(&self.bytes(t)))
-            .unwrap();
+    pub fn write(&self, dir: &Path, group: &Group) {
+        write_secret(&prawns(dir, "operator"), &self.bytes(group));
     }
 
     /// The file of an operator holds `t`, the operator number, `P`, the seeds and the pair keys.
-    pub fn bytes(&self, t: usize) -> Vec<u8> {
+    ///
+    /// - At `n = 2t - 1` the header is `[t, id]`, as upstream.
+    /// - Else it is `[0x80 | t, id, n]`. No upstream file has a first byte above 16.
+    pub fn bytes(&self, group: &Group) -> Vec<u8> {
+        let header = match group.native() {
+            true => vec![group.t as u8, self.id as u8],
+            false => vec![0x80 | group.t as u8, self.id as u8, group.n as u8],
+        };
         [
-            &[t as u8, self.id as u8][..],
+            &header[..],
             &self.public_parameter,
             &self.sk.concat(),
             &self.k_ij.concat(),
@@ -59,26 +57,44 @@ impl Operator {
         Operator::from_bytes(&fs::read(prawns(dir, "operator")).unwrap()).unwrap()
     }
 
-    /// The group and the operator from the bytes of [`Operator::bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<(Group, Operator), String> {
+    /// The signing group, the operator number and the length of the header of the bytes of [`Operator::bytes`]. The
+    /// shape must be one that the DKG supports.
+    pub fn header(bytes: &[u8]) -> Result<(Group, usize, usize), String> {
         let incomplete = || "the file of the operator is not complete".to_string();
-        let (&t, &id) = (
+        let (&first, &id) = (
             bytes.first().ok_or_else(incomplete)?,
             bytes.get(1).ok_or_else(incomplete)?,
         );
-        if !(1..=16).contains(&t) || id as usize >= 2 * t as usize - 1 {
-            return Err(format!("operator {id} of a group with threshold {t}"));
+        let (t, n, length) = match first & 0x80 {
+            0 => (first as usize, (2 * first as usize).saturating_sub(1), 2),
+            _ => (
+                (first & 0x7f) as usize,
+                *bytes.get(2).ok_or_else(incomplete)? as usize,
+                3,
+            ),
+        };
+        let group = Group::shape(n, t).map_err(|_| format!("operator {id} of a group with threshold {t} of {n}"))?;
+        if id as usize >= n || (length == 3) == group.native() {
+            return Err(format!("operator {id} of a group with threshold {t} of {n}"));
         }
-        let group = Group::new(t as usize);
-        let held = group.held(id as usize).len();
-        let end = Operator::size(&group, id as usize);
+        Ok((group, id as usize, length))
+    }
+
+    /// The group and the operator from the bytes of [`Operator::bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<(Group, Operator), String> {
+        let (group, id, header) = Operator::header(bytes)?;
+        let held = group.held(id).len();
+        let end = Operator::size(&group, id);
         if bytes.len() != end {
-            return Err(incomplete());
+            return Err("the file of the operator is not complete".to_string());
         }
-        let keys: Vec<Key> = bytes[18..end].chunks(32).map(|k| k.try_into().unwrap()).collect();
+        let keys: Vec<Key> = bytes[header + 16..end]
+            .chunks(32)
+            .map(|k| k.try_into().unwrap())
+            .collect();
         let operator = Operator {
-            id: id as usize,
-            public_parameter: bytes[2..18].try_into().unwrap(),
+            id,
+            public_parameter: bytes[header..header + 16].try_into().unwrap(),
             sk: keys[..held].to_vec(),
             k_ij: keys[held..].to_vec(),
         };
@@ -87,7 +103,51 @@ impl Operator {
 
     /// The length of [`Operator::bytes`] for operator `id` of `group`.
     pub fn size(group: &Group, id: usize) -> usize {
-        18 + 32 * (group.held(id).len() + group.n)
+        let header = if group.native() { 2 } else { 3 };
+        header + 16 + 32 * (group.held(id).len() + group.n)
+    }
+}
+
+/// Writes a new secret file, readable only by its owner.
+fn write_secret(file: &Path, bytes: &[u8]) {
+    create_folder(file);
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut file| file.write_all(bytes))
+        .unwrap();
+}
+
+/// The file of the PRSS keys of the held MPC terms, when the MPC has its own sharing. It is ceremony state, not part of
+/// the key share: a retry of the tree after a failure needs it, and the operator deletes it after the unanimous vote on
+/// the tree. No keystore holds it.
+fn mpc_keys_file(dir: &Path) -> PathBuf {
+    prawns(dir, "mpc_keys")
+}
+
+pub fn write_mpc_keys(dir: &Path, keys: &[Key]) {
+    write_secret(&mpc_keys_file(dir), &keys.concat());
+}
+
+/// The PRSS keys of the held MPC terms, if the file is there.
+pub fn read_mpc_keys(dir: &Path) -> Option<Vec<Key>> {
+    let bytes = fs::read(mpc_keys_file(dir)).ok()?;
+    Some(bytes.chunks(32).map(|key| key.try_into().unwrap()).collect())
+}
+
+/// Erases the PRSS keys of the MPC terms: it overwrites the file with zeros, syncs it, and removes it.
+pub fn erase_mpc_keys(dir: &Path) {
+    let file = mpc_keys_file(dir);
+    if let Ok(length) = fs::metadata(&file).map(|metadata| metadata.len()) {
+        if let Ok(mut handle) = OpenOptions::new().write(true).open(&file) {
+            let _ = handle
+                .write_all(&vec![0; length as usize])
+                .and_then(|()| handle.sync_all());
+        }
+        fs::remove_file(file).unwrap();
     }
 }
 
@@ -99,16 +159,7 @@ pub fn write_pk(dir: &Path, pk: &[u8]) {
 
 /// The VRF seed that `seed_gen` gives, which all operators know.
 pub fn write_vrf_seed(dir: &Path, seed: &[u8; 32]) {
-    let file = prawns(dir, "vrf_seed");
-    create_folder(&file);
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(file)
-        .and_then(|mut file| file.write_all(seed))
-        .unwrap();
+    write_secret(&prawns(dir, "vrf_seed"), seed);
 }
 
 pub fn read_vrf_seed(dir: &Path) -> [u8; 32] {

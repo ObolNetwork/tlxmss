@@ -7,6 +7,7 @@ use std::path::Path;
 
 use rand::{CryptoRng, Rng};
 
+use crate::dkg::mpc::MpcGroup;
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Key, Operator, prf};
 use crate::wots::{self, Digest, LOG_LIFETIME, MAX_KEYS, V, prf_address, randomizer_address, xor};
@@ -59,7 +60,7 @@ pub fn deal(
     let pk = [levels[LOG_LIFETIME][0], public_parameter].concat();
     let tree = Tree::bytes(&levels, &cpk, &commitments);
     for (id, dir) in dirs.iter().enumerate() {
-        operator(group, id, public_parameter, all_seeds, k_ij).write(dir.as_ref(), group.t);
+        operator(group, id, public_parameter, all_seeds, k_ij).write(dir.as_ref(), group);
         store::write_tree(dir.as_ref(), &tree);
         store::write_pk(dir.as_ref(), &pk);
     }
@@ -81,6 +82,15 @@ pub fn operator(group: &Group, id: usize, public_parameter: Digest, all_seeds: &
         public_parameter,
         sk: group.held(id).iter().map(|&k| all_seeds[k]).collect(),
         k_ij: k_ij[id].clone(),
+    }
+}
+
+/// The PRSS keys of all MPC terms of `group`. At `n = 2t - 1` they are the seeds `all_seeds` of the signing terms, as
+/// the DKG has them, and else fresh keys.
+pub fn mpc_keys(group: &MpcGroup, all_seeds: &[Key], rng: &mut impl CryptoRng) -> Vec<Key> {
+    match group.coincides() {
+        true => all_seeds.to_vec(),
+        false => (0..group.terms.len()).map(|_| rng.random()).collect(),
     }
 }
 

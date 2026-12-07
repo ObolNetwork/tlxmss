@@ -44,6 +44,9 @@ pub const LANES: usize = 4;
 
 const RSS_PRSS: &Tag = &tag(b"rss-prss");
 
+/// The tag of the conversion masks of `dkg::convert`.
+pub const CONVERT: &Tag = &tag(b"tlxmss-convert");
+
 pub trait Lane: Copy + BitXor<Output = Self> {
     fn rotate_left(self, n: u32) -> Self;
     fn splat(word: u64) -> Self;
@@ -93,33 +96,53 @@ impl Lane for Word {
     }
 }
 
-/// A group with the tables of the MPC.
+/// The conversion of one signing term `S` into the MPC sharing, `dkg::convert`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conversion {
+    /// `T*_S`, the MPC term in `S` that takes the correction `c_S`.
+    pub star: usize,
+    /// `d_S`, the holder of `S` that sends `c_S`.
+    pub sender: usize,
+    /// `S \ T*_S`, the holders of `T*_S` that do not hold `S` and receive `c_S`. None at `n = 2t - 1`.
+    pub receivers: Vec<usize>,
+    /// The other MPC terms in `S`, each of which takes a fresh mask of its own key.
+    pub masked: Vec<usize>,
+}
+
+/// The MPC access structure with the tables of the MPC, `MpcGroup` of the design note.
+///
+/// - It derefs to the replicated sharing of the MPC, whose terms are all sets of `m = (n - 1) / 2` operators. So
+///   `t` of the deref is `m + 1`, the Shamir degree plus one.
+/// - `sign` is the signing group of the key. At `n = 2t - 1` it is the same sharing, the MPC keys are the signing
+///   seeds and the conversion has no messages, as upstream.
 #[derive(Clone)]
 pub struct MpcGroup {
     pub group: Group,
+    pub sign: Group,
+    /// The conversion of each signing term, in term order.
+    pub conversion: Vec<Conversion>,
     /// The pairs of terms whose products each operator adds. `balance` gives each pair to one
     /// holder of both terms.
     pub product_pairs: Vec<Vec<(usize, usize)>>,
     /// The holder that adds the pseudorandom value of each term into its gate contributions, and
     /// that sends its copy in `open`. `balance` gives each term to one of its holders.
     pub owner: Vec<usize>,
-    /// The collected term and the collector of each gate, in rotation.
+    /// The collected term and the collector of each gate, in rotation over the `n - m` holders of each term.
     pub collectors: Vec<(usize, usize)>,
     /// The term `T_i` that each operator `i` fills in peer mode. It contains the operators `i + 1`
-    /// to `i + t - 1` modulo `n`.
+    /// to `i + m` modulo `n`.
     pub peer_terms: Vec<usize>,
     /// `phi[i][k]` weights held term `k` of operator `i` in its Shamir share. It is the value at
-    /// `alpha(i)` of the polynomial of degree `t - 1` that is one at zero and zero at the
+    /// `alpha(i)` of the polynomial of degree `m` that is one at zero and zero at the
     /// operators of the term.
     pub phi: Vec<Vec<F128>>,
     /// `lambda[i]` weights the share of operator `i`. The weighted shares of a polynomial of
-    /// degree at most `2t - 2` add up to its value at zero.
+    /// degree at most `n - 1`, and so of a product of degree `2m`, add up to its value at zero.
     pub lambda: Vec<F128>,
-    /// The rows that give the shares of operators `t` to `n - 1`, and last the secret, from the
-    /// shares of operators 0 to `t - 1`.
+    /// The rows that give the shares of operators `m + 1` to `n - 1`, and last the secret, from the
+    /// shares of operators 0 to `m`.
     interpolation: Vec<Vec<F128>>,
 }
-
 fn alpha(i: usize) -> F128 {
     F128::new(i as u64 + 1, 0)
 }
@@ -162,6 +185,44 @@ fn balance(n: usize, eligible: &[Vec<usize>]) -> Vec<usize> {
     owner
 }
 
+/// The conversion of each signing term of `sign` into the MPC sharing `mpc`, as Section 2.4 of the design note.
+///
+/// - At `n = 2t - 1` each signing term is an MPC term, so `T*_S = S` and nothing moves.
+/// - Else `T*_S` is `S` less the `t - 1 - m` receivers. The receivers and then the sender are the least loaded
+///   eligible operators, in term order, with the lowest index on a tie.
+fn conversion(sign: &Group, mpc: &Group) -> Vec<Conversion> {
+    let position = |set: u32| mpc.terms.iter().position(|&term| term == set);
+    let (mut received, mut sent) = (vec![0; sign.n], vec![0; sign.n]);
+    sign.terms
+        .iter()
+        .enumerate()
+        .map(|(s, &set)| {
+            let members: Vec<usize> = (0..sign.n).filter(|&i| set >> i & 1 == 1).collect();
+            let mut receivers = vec![];
+            for _ in 0..(sign.t - 1).saturating_sub(mpc.t - 1) {
+                let free = members.iter().filter(|i| !receivers.contains(*i));
+                let &least = free.min_by_key(|&&i| (received[i], i)).unwrap();
+                received[least] += 1;
+                receivers.push(least);
+            }
+            receivers.sort();
+            let star_set = receivers.iter().fold(set, |star, &i| star & !(1 << i));
+            let star = position(star_set).expect("an MPC term in each signing term");
+            let sender = *sign.holders(s).iter().min_by_key(|&&i| (sent[i], i)).unwrap();
+            sent[sender] += 1;
+            let masked = (0..mpc.terms.len())
+                .filter(|&k| k != star && mpc.terms[k] & !set == 0)
+                .collect();
+            Conversion {
+                star,
+                sender,
+                receivers,
+                masked,
+            }
+        })
+        .collect()
+}
+
 impl Deref for MpcGroup {
     type Target = Group;
 
@@ -171,14 +232,20 @@ impl Deref for MpcGroup {
 }
 
 impl MpcGroup {
-    pub fn new(group: Group) -> MpcGroup {
-        let (n, t, terms) = (group.n, group.t, &group.terms);
+    /// The tables of the MPC of the signing group `sign`.
+    pub fn new(sign: Group) -> MpcGroup {
+        let m = (sign.n - 1) / 2;
+        let group = match sign.t == m + 1 {
+            true => sign.clone(),
+            false => Group::with_shape(sign.n, m + 1),
+        };
+        let (n, terms) = (group.n, &group.terms);
         let holds = |i: usize, k: usize| group.holds(i, k);
         let holders = |k: usize| (0..n).filter(move |&i| holds(i, k));
         let pairs: Vec<(usize, usize)> = (0..terms.len())
             .flat_map(|a| (0..terms.len()).map(move |b| (a, b)))
             .collect();
-        // Two terms contain at most `2t - 2` of the `2t - 1` operators, so some operator holds
+        // Two terms contain at most `2m` of the `n >= 2m + 1` operators, so some operator holds
         // both.
         let pair_holders: Vec<Vec<usize>> = pairs
             .iter()
@@ -193,12 +260,13 @@ impl MpcGroup {
             .collect();
         let term_holders: Vec<Vec<usize>> = (0..terms.len()).map(|k| holders(k).collect()).collect();
         let owner = balance(n, &term_holders);
-        let collectors = (0..t)
-            .flat_map(|round| (0..terms.len()).map(move |k| (k, holders(k).nth((round + k) % t).unwrap())))
+        let count = n - m;
+        let collectors = (0..count)
+            .flat_map(|round| (0..terms.len()).map(move |k| (k, holders(k).nth((round + k) % count).unwrap())))
             .collect();
         let peer_terms = (0..n)
             .map(|i| {
-                let term = (1..t).fold(0, |term, d| term | 1 << ((i + d) % n));
+                let term = (1..=m).fold(0, |term, d| term | 1 << ((i + d) % n));
                 terms.iter().position(|&k| k == term).unwrap()
             })
             .collect();
@@ -211,26 +279,40 @@ impl MpcGroup {
             })
             .collect();
         let lambda = (0..n).map(|i| lagrange(alpha(i), others(n, i), F128::ZERO)).collect();
-        let basis = |at: F128| -> Vec<F128> { (0..t).map(|k| lagrange(alpha(k), others(t, k), at)).collect() };
+        let points = m + 1;
+        let basis =
+            |at: F128| -> Vec<F128> { (0..points).map(|k| lagrange(alpha(k), others(points, k), at)).collect() };
         MpcGroup {
+            conversion: conversion(&sign, &group),
             product_pairs,
             owner,
             collectors,
             peer_terms,
             phi,
             lambda,
-            interpolation: (t..n).map(alpha).chain([F128::ZERO]).map(basis).collect(),
+            interpolation: (points..n).map(alpha).chain([F128::ZERO]).map(basis).collect(),
             group,
+            sign,
         }
     }
 
-    /// The secret of the shares, if all shares lie on the polynomial of the first `t` shares.
+    /// `m`, the size of an MPC term, the Shamir degree and the most corrupt operators that the MPC tolerates.
+    pub fn m(&self) -> usize {
+        self.group.t - 1
+    }
+
+    /// Whether the MPC runs on the signing sharing itself, as at `n = 2t - 1`.
+    pub fn coincides(&self) -> bool {
+        self.group.terms == self.sign.terms
+    }
+
+    /// The secret of the shares, if all shares lie on the polynomial of degree `m` of the first `m + 1` shares.
     fn reconstruct(&self, shares: &[F128]) -> Option<F128> {
         let at = |basis: &[F128]| basis.iter().zip(shares).fold(F128::ZERO, |sum, (&b, &s)| sum + b * s);
         let (secret, others) = self.interpolation.split_last().unwrap();
         let consistent = others
             .iter()
-            .zip(&shares[self.t..])
+            .zip(&shares[self.m() + 1..])
             .all(|(basis, &share)| at(basis) == share);
         consistent.then(|| at(secret))
     }
@@ -330,6 +412,9 @@ pub struct Tuples {
     pub y: Vec<Vec<u64>>,
     pub z: Vec<Vec<u64>>,
     pub views: Vec<Vec<StepBy<Range<usize>>>>,
+    /// The corrections `c_S` of `dkg::convert` that each held term `T*_S` takes, one after the other. They are not
+    /// tuples, so they join only the view of the term, after its values in `z`.
+    pub inputs: Vec<Vec<u64>>,
 }
 
 impl Tuples {
@@ -341,6 +426,7 @@ impl Tuples {
             y: copies(),
             z: copies(),
             views: vec![vec![]; party.held.len()],
+            inputs: vec![vec![]; party.held.len()],
         }
     }
 
@@ -367,6 +453,8 @@ pub fn mul(pairs: &[(usize, usize)], x: impl Fn(usize) -> Word, y: impl Fn(usize
 pub type Tamper = fn(&Channel, Vec<Vec<u64>>) -> Vec<Vec<u64>>;
 #[cfg(test)]
 pub type Coins = fn(Vec<F128>) -> Vec<F128>;
+#[cfg(test)]
+pub type Corrections = fn(usize, usize, usize, usize, [u8; 16]) -> [u8; 16];
 
 pub struct Party {
     pub group: MpcGroup,
@@ -377,8 +465,13 @@ pub struct Party {
     pub mode: Reshare,
     /// The batch size that all operators of the ceremony use.
     pub batch_size: usize,
-    /// The seeds `seed_T` of the held terms, which key the PRF of `dkg::prf_inputs` and the streams of `rand`.
+    /// The PRSS keys of the held MPC terms, which key the streams of `rand`, the reshares, the coins and the masks of
+    /// `dkg::convert`. At `n = 2t - 1` they are the signing seeds, else the MPC keys of `dkg::seed_gen`.
     pub seeds: Vec<Key>,
+    /// The signing terms that this operator holds, in term order.
+    pub sign_held: Vec<usize>,
+    /// The seeds `k_S` of the held signing terms, which key only the PRF of `dkg::convert`.
+    pub prf_seeds: Vec<Key>,
     /// The pair key `K_ij` with each operator `j`, which keys the streams of the pairwise zero sharing.
     pairs: Vec<Key>,
     /// The session id of the ceremony, `dkg::session`, which each stream key hashes.
@@ -388,6 +481,10 @@ pub struct Party {
     /// the operator keeps.
     #[cfg(test)]
     pub tamper: Tamper,
+    /// A test changes each correction `c_S` of `dkg::convert` with this function, as a corrupt holder can. It gets the
+    /// signing term, the receiver (the operator itself for its own copy), the position, the instance and the value.
+    #[cfg(test)]
+    pub corrections: Corrections,
     /// A test makes a corrupt operator accept all view values with this flag.
     #[cfg(test)]
     pub ignores_views: bool,
@@ -398,26 +495,34 @@ pub struct Party {
 }
 
 impl Party {
+    /// The party of `operator` with the PRSS keys `mpc_keys` of its held MPC terms.
     pub fn new(
         group: MpcGroup,
         operator: &Operator,
+        mpc_keys: &[Key],
         network: Arc<Network>,
         mode: Reshare,
         batch_size: usize,
         session: Key,
     ) -> Party {
+        let held = group.held(network.id);
+        assert_eq!(mpc_keys.len(), held.len(), "a PRSS key for each held MPC term");
         Party {
-            held: group.held(network.id),
+            held,
+            sign_held: group.sign.held(network.id),
+            prf_seeds: operator.sk.clone(),
             group,
             id: network.id,
             network,
             mode,
             batch_size,
-            seeds: operator.sk.clone(),
+            seeds: mpc_keys.to_vec(),
             pairs: operator.k_ij.clone(),
             session,
             #[cfg(test)]
             tamper: |_, outgoing| outgoing,
+            #[cfg(test)]
+            corrections: |_, _, _, _, value| value,
             #[cfg(test)]
             ignores_views: false,
             #[cfg(test)]
@@ -443,7 +548,19 @@ impl Party {
         // The label holds the channel number, which is the low 32 bits of the tag, the round and the index.
         let number = channel.tag as u32 as u64;
         let label = (number << 32 | channel.rounds << 8 | index) as u128;
-        prg(key, &self.session, label, &mut words);
+        prg(RSS_PRSS, key, &self.session, label, &mut words);
+        words
+    }
+
+    /// The conversion mask stream of `key` in `length` words for signing term `s` at position `position` of the batch
+    /// on `channel`. It has its own tag, so it shares no AES key with the streams of `stream`, and its label holds the
+    /// channel number, `s` and the position. So two signing terms that mask the same MPC term draw two streams.
+    pub fn conversion_mask(&self, key: &Key, channel: &Channel, s: usize, position: usize, length: usize) -> Vec<u64> {
+        assert!(s < 1 << 24 && position < 1 << 8);
+        let mut words = vec![0; length];
+        let number = channel.tag as u32 as u64;
+        let label = (number << 32 | (s as u64) << 8 | position as u64) as u128;
+        prg(CONVERT, key, &self.session, label, &mut words);
         words
     }
 
@@ -481,11 +598,11 @@ impl Party {
     }
 }
 
-/// The stream of `seed` in session `session` at `label`. An AES block holds the label in its high 97 bits and the block
-/// counter in its low 31 bits.
-fn prg(seed: &Key, session: &Key, label: u128, target: &mut [u64]) {
+/// The stream of `seed` under `tag` in session `session` at `label`. An AES block holds the label in its high 97 bits
+/// and the block counter in its low 31 bits.
+fn prg(tag: &Tag, seed: &Key, session: &Key, label: u128, target: &mut [u64]) {
     assert!(label < 1 << 97 && target.len() <= 2 << 31);
-    let key = tagged_hash(RSS_PRSS, &[seed, session]);
+    let key = tagged_hash(tag, &[seed, session]);
     let cipher = Aes128::new(&Array(key[..16].try_into().unwrap()));
     for (counter, words) in target.chunks_mut(16).enumerate() {
         let mut blocks: [Block; 8] =
@@ -510,7 +627,7 @@ pub mod tests {
     use crate::dkg::mpc::setup::{COMMIT, DERIVE, SHARED_KEYS};
     use crate::dkg::mpc::*;
     use crate::dkg::{self, BATCH_SIZE};
-    use crate::prawns::tests::local_networks;
+    use crate::prawns::tests::local_group;
     use crate::{dealer, prawns};
 
     pub fn local_parties<T: Send>(
@@ -528,8 +645,18 @@ pub mod tests {
         batch_size: usize,
         run: impl AsyncFn(Party, Vec<Key>) -> T + Sync,
     ) -> Vec<T> {
-        local_keys(t, async |group, operator, network, all_seeds| {
-            let party = Party::new(group, &operator, network, reshare, batch_size, [0; 32]);
+        group_operators(&Group::new(t), reshare, batch_size, run)
+    }
+
+    /// [`local_operators`] for any signing group, with dealt MPC keys.
+    pub fn group_operators<T: Send>(
+        group: &Group,
+        reshare: Reshare,
+        batch_size: usize,
+        run: impl AsyncFn(Party, Vec<Key>) -> T + Sync,
+    ) -> Vec<T> {
+        group_keys(group, async |group, operator, mpc_keys, network, all_seeds| {
+            let party = Party::new(group, &operator, &mpc_keys, network, reshare, batch_size, [0; 32]);
             run(party, all_seeds).await
         })
     }
@@ -539,11 +666,28 @@ pub mod tests {
         t: usize,
         run: impl AsyncFn(MpcGroup, Operator, Arc<Network>, Vec<Key>) -> T + Sync,
     ) -> Vec<T> {
-        let (_, k_ij) = dealer::secrets(&Group::new(t), &mut StdRng::from_os_rng());
-        local_networks(t, async |network, all_seeds| {
-            let group = MpcGroup::new(Group::new(t));
-            let operator = dealer::operator(&group, network.id, [0; 16], &all_seeds, &k_ij);
+        group_keys(&Group::new(t), async |group, operator, _, network, all_seeds| {
             run(group, operator, network, all_seeds).await
+        })
+    }
+
+    /// [`local_keys`] for any signing group. `run` also gets the PRSS keys of the held MPC terms.
+    pub fn group_keys<T: Send>(
+        group: &Group,
+        run: impl AsyncFn(MpcGroup, Operator, Vec<Key>, Arc<Network>, Vec<Key>) -> T + Sync,
+    ) -> Vec<T> {
+        let rng = &mut StdRng::from_os_rng();
+        let (_, k_ij) = dealer::secrets(group, rng);
+        let mpc = MpcGroup::new(group.clone());
+        let all_mpc_keys = dealer::mpc_keys(&mpc, &[], rng);
+        local_group(group, async |network, all_seeds| {
+            let group = MpcGroup::new(group.clone());
+            let operator = dealer::operator(&group.sign, network.id, [0; 16], &all_seeds, &k_ij);
+            let mpc_keys: Vec<Key> = match group.coincides() {
+                true => operator.sk.clone(),
+                false => group.held(network.id).iter().map(|&k| all_mpc_keys[k]).collect(),
+            };
+            run(group, operator, mpc_keys, network, all_seeds).await
         })
     }
 
@@ -552,6 +696,7 @@ pub mod tests {
         let tags = [
             COPY,
             RSS_PRSS,
+            CONVERT,
             COMMIT,
             DERIVE,
             SHARED_KEYS,
@@ -572,7 +717,7 @@ pub mod tests {
         let words = |halves: [u8; 2], stream: u128, length: usize| {
             let seed: Key = from_fn(|byte| halves[byte / 16]);
             let mut words = vec![0; length];
-            prg(&seed, &[7; 32], stream, &mut words);
+            prg(RSS_PRSS, &seed, &[7; 32], stream, &mut words);
             words
         };
         let whole = words([2, 3], 4, 40);
