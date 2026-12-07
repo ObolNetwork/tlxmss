@@ -91,6 +91,7 @@ def main() -> None:
     ap.add_argument("--bin", default="target/release/thlxmss")
     ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
     ap.add_argument("--exits", type=int, default=4, help="pre-signed exits, at leaves 2..")
+    ap.add_argument("--vrf-slots", type=int, default=1 << 16, help="the VRF tree covers slots 0..N")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
@@ -118,16 +119,33 @@ def main() -> None:
         time.sleep(2)
 
         t0 = time.time()
-        pk = bytes.fromhex(run([a.bin, "dkg", "--admin", admin, "--leaves", str(a.leaves)]))
-        print(f"DKG 2-of-3, {a.leaves} leaves: {time.time() - t0:.1f} s, pubkey {pk.hex()}")
+        out = subprocess.run([a.bin, "dkg", "--admin", admin, "--leaves", str(a.leaves), "--vrf-slots", str(a.vrf_slots)],
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            sys.exit(f"dkg failed:\n{out.stderr[-2000:]}")
+        pk = bytes.fromhex(out.stdout.strip().splitlines()[-1])
+        vrf_root = bytes.fromhex(next(l.split()[1] for l in out.stderr.splitlines() if l.startswith("vrf_root ")))
+        print(f"DKG 2-of-3, {a.leaves} leaves, VRF over {a.vrf_slots} slots: {time.time() - t0:.1f} s")
+        print(f"  pubkey   {pk.hex()}\n  vrf_root {vrf_root.hex()}")
+
+        # Every operator holds the same VRF seed; check it, and the root and a proof, with py-lean-pq.
+        seeds = {open(f"{d}/p{i}/prawns/vrf_seed", "rb").read() for i in range(3)}
+        vrf_ok = len(seeds) == 1
+        if py_lean_pq:
+            key = py_lean_pq.VrfKey.from_seed_pruned(seeds.pop(), 0, a.vrf_slots)
+            vrf_ok &= key.root() == vrf_root
+            try:
+                py_lean_pq.vrf_verify(vrf_root, 7, key.proof(7))
+            except Exception:
+                vrf_ok = False
+        print(f"  one VRF seed at all operators, root and slot-7 proof check with py-lean-pq: {vrf_ok}")
 
         withdrawal_credentials = bytes.fromhex("02" + "00" * 11) + bytes.fromhex("ab" * 20)  # demo 0x02 address
-        vrf_root = bytes(32)  # PLACEHOLDER: a DV's VRF key is a separate open question
         plan = [(0, "proof of possession (provisional)", pop_root(pk)),
                 (1, "preregistration", preregistration_root(pk, withdrawal_credentials, vrf_root))]
         plan += [(2 + k, f"exit {k + 1} (provisional)", exit_root(pk)) for k in range(a.exits)]
 
-        ok = True
+        ok = vrf_ok
         for leaf, what, msg in plan:
             t0 = time.time()
             sig = bytes.fromhex(run([a.bin, "sign", "--admin", admin, "--leaf", str(leaf), "--msg", msg.hex()]))
