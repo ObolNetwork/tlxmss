@@ -532,4 +532,53 @@ mod tests {
             assert!((timeout..timeout * 5).contains(&elapsed), "{elapsed:?}");
         }
     }
+
+    #[test]
+    fn all_operators_that_submit_one_duty_at_once_get_one_signature() {
+        let dirs = temp_dirs(3);
+        let keys = dealt(&dirs);
+        let public_key = keys[0].public_key();
+        let signers = signers(keys, &dirs, TIMEOUT);
+        for leaf in 0..8 {
+            let root = [leaf as u8 + 0x40; 32];
+            // Each operator starts its own acknowledgements and signing, with its default quorum.
+            let tickets: Vec<Ticket> = signers.iter().map(|signer| signer.submit(leaf, root)).collect();
+            let signatures: Vec<Signature> = tickets.into_iter().map(|ticket| ticket.wait().unwrap()).collect();
+            assert!(signatures.iter().all(|signature| *signature == signatures[0]));
+            assert!(verifies(&public_key, &root, &signatures[0]));
+        }
+    }
+
+    #[test]
+    fn a_keystore_whose_clear_fields_do_not_match_its_secret_or_cache_is_refused() {
+        let dirs = temp_dirs(3);
+        dealt(&dirs);
+        let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
+        let keystore = export(&dirs[1], PASSWORD, FAST, &path, &cache).unwrap();
+        assert_eq!(keystore.vrf_root, None);
+        let load = |change: &dyn Fn(&mut Keystore)| {
+            let mut changed = keystore.clone();
+            change(&mut changed);
+            KeyShare::from_keystore(&changed, PASSWORD, &cache).err()
+        };
+        assert_eq!(load(&|_| {}), None);
+        let mismatch =
+            Some("the secret of the keystore does not match its threshold, operators, index or pubkey".into());
+        assert_eq!(load(&|k| k.index = 2), mismatch);
+        assert_eq!(load(&|k| k.threshold = 3), mismatch);
+        assert_eq!(load(&|k| k.pubkey.replace_range(40..42, "00")), mismatch);
+        let another = Some("the cache is of another key".to_string());
+        assert_eq!(load(&|k| k.pubkey.replace_range(..2, "00")), another);
+        assert_eq!(
+            load(&|k| k.leaves = 16),
+            Some("the cache has 8 keys, the keystore 16".into())
+        );
+        let no_seed = Some("the keystore has a vrf_root and no VRF seed".to_string());
+        assert_eq!(
+            load(&|k| (k.vrf_root, k.vrf_slots) = (Some(hex::encode([1; 32])), Some(4))),
+            no_seed
+        );
+        let wrong = Some("the password is wrong or the keystore is damaged".to_string());
+        assert_eq!(KeyShare::from_keystore(&keystore, "another", &cache).err(), wrong);
+    }
 }
