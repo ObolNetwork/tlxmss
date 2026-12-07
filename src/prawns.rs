@@ -53,7 +53,12 @@ pub struct Operator {
     pub k_ij: Vec<Key>,
 }
 
-#[derive(Clone)]
+/// The signing group of PRAWNS, `SignGroup` of the design note: `t`-of-`n` with the replicated sharing whose terms are
+/// all sets of `t - 1` operators. A term is held by the `n - t + 1` operators outside it.
+///
+/// The MPC of the DKG builds a second structure of this type, [`crate::dkg::mpc::MpcGroup`], with the terms of size
+/// `m = (n - 1) / 2`. At `n = 2t - 1` the two are the same.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub n: usize,
     pub t: usize,
@@ -61,14 +66,62 @@ pub struct Group {
     pub terms: Vec<u32>,
 }
 
+/// The signing group, by the name of the design note.
+pub type SignGroup = Group;
+
 impl Group {
+    /// The `t`-of-`(2t - 1)` group of upstream.
     pub fn new(t: usize) -> Group {
         assert!((1..=16).contains(&t), "the threshold t must be in 1..=16");
-        let n = 2 * t - 1;
+        Group::with_shape(2 * t - 1, t)
+    }
+
+    /// The replicated sharing of `t`-of-`n`, with all sets of `t - 1` operators as terms, in the order of their bit
+    /// sets. It does not check that the DKG supports the shape, as [`Group::shape`] does.
+    pub fn with_shape(n: usize, t: usize) -> Group {
+        assert!(
+            (1..=31).contains(&n) && (1..=n).contains(&t),
+            "the shape {t}-of-{n} is not in 1 <= t <= n <= 31"
+        );
         let terms = (0..1u32 << n)
             .filter(|set| set.count_ones() as usize + 1 == t)
             .collect();
         Group { n, t, terms }
+    }
+
+    /// The `t`-of-`n` signing group of a key that the DKG supports.
+    ///
+    /// - The MPC of the DKG runs on the terms of size `m = (n - 1) / 2`, so it keeps its secrets against `m`.
+    /// - The conversion of `dkg::convert` from the signing sharing needs `t - 1 >= m`, so each signing term contains an
+    ///   MPC term.
+    /// - Its consistency needs an honest holder of each signing term, `n - t + 1 > m`. 5-of-7 and 5-of-6 fail this, the
+    ///   integrity gap of Section 4 of the design note, and the DKG refuses them.
+    pub fn shape(n: usize, t: usize) -> Result<Group, String> {
+        let m = n.saturating_sub(1) / 2;
+        if !(1..=31).contains(&n) || !(1..=n).contains(&t) {
+            return Err(format!("the shape {t}-of-{n} is not in 1 <= t <= n <= 31"));
+        }
+        if t - 1 < m || n - t < m {
+            let range = (m + 1, n - m);
+            return Err(format!(
+                "the DKG supports {t}-of-{n} only for t in {}..={} at n = {n}",
+                range.0, range.1
+            ));
+        }
+        Ok(Group::with_shape(n, t))
+    }
+
+    /// The default threshold for `n` operators, `(n + 1) / 2` for odd `n` as upstream. An even `n` has no default.
+    pub fn default_threshold(n: usize) -> Result<usize, String> {
+        match n % 2 {
+            1 => Ok(n.div_ceil(2)),
+            _ => Err(format!("{n} operators need an explicit threshold")),
+        }
+    }
+
+    /// Whether this is the `t`-of-`(2t - 1)` group of upstream, whose files and messages keep their bytes.
+    pub fn native(&self) -> bool {
+        self.n == 2 * self.t - 1
     }
 
     pub fn holds(&self, i: usize, k: usize) -> bool {
@@ -77,6 +130,10 @@ impl Group {
 
     pub fn held(&self, i: usize) -> Vec<usize> {
         (0..self.terms.len()).filter(|&k| self.holds(i, k)).collect()
+    }
+
+    pub fn holders(&self, k: usize) -> Vec<usize> {
+        (0..self.n).filter(|&i| self.holds(i, k)).collect()
     }
 }
 
@@ -270,12 +327,15 @@ pub mod tests {
     use crate::wots::tests::signature;
     use crate::wots::{LOG_LIFETIME, address, tweak};
 
-    /// Each operator runs `run` with its network and random seeds of all terms.
     /// Runs `run` at each operator of a `t`-of-`(2t - 1)` group in memory, with the [`crate::node::net::memory`]
-    /// transport in place of TCP.
+    /// transport in place of TCP. Each operator gets its network and the random seeds of all terms.
     pub fn memory_networks<T: Send>(t: usize, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
-        let group = Group::new(t);
-        let (all_seeds, _) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        memory_group(&Group::new(t), run)
+    }
+
+    /// [`memory_networks`] for any group.
+    pub fn memory_group<T: Send>(group: &Group, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
+        let (all_seeds, _) = dealer::secrets(group, &mut StdRng::from_os_rng());
         let networks = crate::node::net::memory(group.n);
         thread::scope(|s| {
             let handles: Vec<_> = networks
@@ -303,8 +363,12 @@ pub mod tests {
     }
 
     pub fn local_networks<T: Send>(t: usize, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
-        let group = Group::new(t);
-        let (all_seeds, _) = dealer::secrets(&group, &mut StdRng::from_os_rng());
+        local_group(&Group::new(t), run)
+    }
+
+    /// [`local_networks`] for any group.
+    pub fn local_group<T: Send>(group: &Group, run: impl AsyncFn(Arc<Network>, Vec<Key>) -> T + Sync) -> Vec<T> {
+        let (all_seeds, _) = dealer::secrets(group, &mut StdRng::from_os_rng());
         let listeners: Vec<TcpListener> = (0..group.n)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -343,8 +407,9 @@ pub mod tests {
 
     #[test]
     fn quorum_parts_combine_into_the_prf() {
-        for t in [2, 3, 4] {
-            let group = Group::new(t);
+        let shapes = [(3, 2), (5, 3), (7, 4), (4, 3), (4, 2), (6, 4), (7, 5), (6, 5)];
+        for group in shapes.map(|(n, t)| Group::with_shape(n, t)) {
+            let t = group.t;
             let rng = &mut StdRng::from_os_rng();
             let (all_seeds, all_pairs) = dealer::secrets(&group, rng);
             let operators: Vec<Operator> = (0..group.n)
@@ -361,9 +426,33 @@ pub mod tests {
                     .iter()
                     .map(|&id| eval(&group, &operators[id], &quorum, &[x], &[0; 32])[0])
                     .fold([0; 16], xor);
-                assert_eq!(combined, expected);
+                assert_eq!(combined, expected, "{t}-of-{}", group.n);
             }
         }
+    }
+
+    #[test]
+    fn the_dkg_supports_the_shapes_with_an_honest_holder_of_each_signing_term_and_an_mpc_term_in_it() {
+        for (n, t) in [
+            (1, 1),
+            (3, 2),
+            (5, 3),
+            (7, 4),
+            (9, 5),
+            (4, 3),
+            (4, 2),
+            (6, 4),
+            (6, 3),
+            (7, 4),
+        ] {
+            let group = Group::shape(n, t).unwrap();
+            assert_eq!(group.native(), n == 2 * t - 1);
+        }
+        for (n, t) in [(7, 5), (6, 5), (5, 2), (5, 4), (4, 4), (4, 1), (7, 3), (33, 17), (3, 4)] {
+            assert!(Group::shape(n, t).is_err(), "{t}-of-{n}");
+        }
+        assert_eq!(Group::default_threshold(5), Ok(3));
+        assert!(Group::default_threshold(4).is_err());
     }
 
     #[test]

@@ -3,9 +3,9 @@
 //!
 //! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64),
 //!   AES-256-CTR under the first half of the decryption key, and the checksum `SHA256(dk[32..64] || ciphertext)`.
-//! - The secret is the operator file of the DKG (`t`, the operator number, `P`, the term seeds and the pair keys) and
-//!   then the VRF seed of 32 bytes, if the key has one. It is longer than the 32-byte account seed of ERC-8519, and
-//!   its length depends on `t`.
+//! - The secret is the operator file of the DKG (`t`, the operator number, `n` unless `n = 2t - 1`, `P`, the term seeds
+//!   and the pair keys) and then the VRF seed of 32 bytes, if the key has one. It is longer than the 32-byte account
+//!   seed of ERC-8519, and its length depends on `t` and `n`. It never holds the MPC keys of a ceremony.
 //! - The clear fields name the key: the group public key, the threshold, the count of operators, the operator number,
 //!   the VRF root and its slot count, the count of keys of the tree, and the SHA-256 of the public cache.
 //! - The checksum covers only the ciphertext. A loader checks the clear fields against the secret (threshold, operator
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::prawns::{Group, Operator};
+use crate::prawns::Operator;
 
 /// The keystore version of ERC-8519.
 pub const VERSION: u64 = 5;
@@ -91,11 +91,8 @@ impl Secret {
 
     pub fn parse(bytes: &[u8]) -> Result<Secret, String> {
         let damaged = || "the secret of the keystore is damaged".to_string();
-        let (&t, &id) = (bytes.first().ok_or_else(damaged)?, bytes.get(1).ok_or_else(damaged)?);
-        if !(1..=16).contains(&t) || id as usize >= 2 * t as usize - 1 {
-            return Err(damaged());
-        }
-        let size = Operator::size(&Group::new(t as usize), id as usize);
+        let (group, id, _) = Operator::header(bytes).map_err(|_| damaged())?;
+        let size = Operator::size(&group, id);
         let vrf_seed = match bytes.len().checked_sub(size) {
             Some(0) => None,
             Some(32) => Some(bytes[size..].try_into().unwrap()),

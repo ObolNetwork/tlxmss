@@ -122,10 +122,25 @@ where
     views.map(view_value).collect()
 }
 
-/// `compareOut`, the values of the views under `weights` to each other operator, for the terms that both hold.
+/// `compareOut`, the values of the views under `weights` to each other operator, for the terms that both hold. The view
+/// of a term is its values in `z` and then its conversion inputs, padded with zeros to whole pieces.
 fn compare_out(party: &Party, weights: &[F128], tuples: &Tuples) -> Vec<Vec<u64>> {
-    let views = tuples.views.iter().zip(&tuples.z);
-    let pieces = views.map(|(view, z)| view.iter().cloned().flatten().map(|at| z[at..].first_chunk().unwrap()));
+    let inputs: Vec<Vec<u64>> = tuples
+        .inputs
+        .iter()
+        .map(|inputs| {
+            [
+                &inputs[..],
+                &vec![0; inputs.len().next_multiple_of(LANES) - inputs.len()],
+            ]
+            .concat()
+        })
+        .collect();
+    let views = tuples.views.iter().zip(&tuples.z).zip(&inputs);
+    let pieces = views.map(|((view, z), inputs)| {
+        let values = view.iter().cloned().flatten().map(|at| z[at..].first_chunk().unwrap());
+        values.chain(inputs.as_chunks::<LANES>().0)
+    });
     let values = view_values(weights, pieces);
     let shared = |j: usize| {
         let held = party.held.iter().zip(&values);
@@ -403,7 +418,13 @@ async fn de_linearization(
 ) -> Result<(Slices, Shamir, Vec<Vec<u64>>), String> {
     let length = slice_length(tuples.x[0].len());
     let coins = (SLICES * length).next_power_of_two().trailing_zeros() as usize;
-    let view_bits = 64 * tuples.x[0].len() + 2 * 128 * (halvings(length) + 1);
+    let inputs = tuples
+        .inputs
+        .iter()
+        .map(|inputs| inputs.len().next_multiple_of(LANES))
+        .max()
+        .unwrap_or(0);
+    let view_bits = 64 * (tuples.x[0].len() + inputs) + 2 * 128 * (halvings(length) + 1);
     let weights = view_bits.next_power_of_two().trailing_zeros() as usize;
     let values = party.coin(channel, coins + weights).await?;
     let slices = Slices::new(tuples, length, &values[..coins]);
@@ -886,6 +907,7 @@ mod tests {
             y: vec![y],
             z: vec![z],
             views: vec![],
+            inputs: vec![],
         };
         (tuples, slices)
     }

@@ -185,7 +185,7 @@ pub fn export(dir: &Path, password: &str, kdf: Kdf, keystore: &Path, cache: &Pat
         cache_checksum,
     };
     let secret = Secret {
-        operator: key.operator.bytes(key.group.t),
+        operator: key.operator.bytes(&key.group),
         vrf_seed: key.vrf_seed,
     };
     let written = Keystore::new(&secret, &public, password, kdf);
@@ -392,6 +392,7 @@ mod tests {
                         let keygen = Session::Keygen {
                             leaves: 8,
                             vrf_slots: 64,
+                            threshold: None,
                         };
                         Runtime::new().unwrap().block_on(server.run(1, &keygen)).unwrap()
                     })

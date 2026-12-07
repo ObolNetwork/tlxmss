@@ -29,7 +29,7 @@ use tracing_subscriber::{EnvFilter, Layer, Registry, fmt};
 static GLOBAL: Jemalloc = Jemalloc;
 
 #[derive(Parser)]
-#[command(about = "A t-of-(2t - 1) threshold leanXMSS key (EIP-8450)")]
+#[command(about = "A t-of-n threshold leanXMSS key (EIP-8450)")]
 enum Command {
     #[command(about = "Runs one operator, which connects to all others and then accepts commands")]
     Serve {
@@ -62,6 +62,11 @@ enum Command {
         data_dir: Option<PathBuf>,
         #[arg(long, help = "A file that holds the password of the keystore")]
         password_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "The threshold t of a new key: (n + 1) / 2 if not given for an odd count n of operators, required for an even n"
+        )]
+        threshold: Option<usize>,
         #[arg(
             long,
             value_enum,
@@ -123,6 +128,11 @@ enum Command {
             help = "Also make the validator's VRF tree over slots 0..N, from a seed all operators know; prints its root to stderr"
         )]
         vrf_slots: u32,
+        #[arg(
+            long,
+            help = "The threshold t of the key, else the --threshold of each operator's serve"
+        )]
+        threshold: Option<usize>,
     },
     #[command(about = "Signs a 32-byte message at a leaf and prints the signature")]
     Sign {
@@ -189,6 +199,7 @@ async fn main() {
             cache,
             data_dir,
             password_file,
+            threshold,
             reshare,
             batch_size,
             concurrency,
@@ -197,6 +208,7 @@ async fn main() {
         } => {
             parallel::init();
             let settings = Settings {
+                threshold,
                 reshare,
                 batch_size,
                 concurrency: concurrency.get(),
@@ -245,8 +257,14 @@ async fn main() {
             admin,
             leaves,
             vrf_slots,
+            threshold,
         } => {
-            let reply = request(&admin, Session::Keygen { leaves, vrf_slots }).await;
+            let session = Session::Keygen {
+                leaves,
+                vrf_slots,
+                threshold,
+            };
+            let reply = request(&admin, session).await;
             if reply.len() == 64 {
                 eprintln!("vrf_root {}", hex::encode(&reply[32..]));
             }
