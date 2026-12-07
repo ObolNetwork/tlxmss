@@ -34,6 +34,8 @@ pub type Outcome = Result<Vec<u8>, String>;
 pub enum Session {
     Keygen {
         leaves: u32,
+        /// The VRF tree covers slots `0..vrf_slots`; none at 0.
+        vrf_slots: u32,
     },
     Sign {
         leaf: u32,
@@ -56,7 +58,7 @@ impl Session {
 
     pub fn bytes(&self) -> Vec<u8> {
         let (kind, number, message) = match self {
-            Session::Keygen { leaves } => (0, *leaves, vec![]),
+            Session::Keygen { leaves, vrf_slots } => (0, *leaves, vrf_slots.to_le_bytes().to_vec()),
             Session::Sign { leaf, quorum, message } => (2, *leaf, [members(quorum), message.clone()].concat()),
             Session::Acknowledge { leaf, message } => (3, *leaf, message.clone()),
         };
@@ -66,7 +68,10 @@ impl Session {
     pub fn parse(bytes: &[u8]) -> Session {
         let number = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
         match bytes[0] {
-            0 => Session::Keygen { leaves: number },
+            0 => Session::Keygen {
+                leaves: number,
+                vrf_slots: bytes.get(5..9).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())),
+            },
             2 => {
                 let (quorum, message) = parse_members(&bytes[5..]);
                 Session::Sign {
@@ -138,10 +143,13 @@ impl Server {
         let key = store::key_exists(&self.dir);
         match *request {
             Session::Keygen { .. } if key => Err("the key exists".into()),
-            Session::Keygen { leaves } if !leaves.is_power_of_two() || leaves > MAX_KEYS => {
+            Session::Keygen { leaves, .. } if !leaves.is_power_of_two() || leaves > MAX_KEYS => {
                 Err(format!("the leaves must be a power of two up to {MAX_KEYS}"))
             }
-            Session::Keygen { leaves } => Ok(Session::Keygen { leaves }),
+            Session::Keygen { vrf_slots, .. } if vrf_slots > 1 << lean_vrf::VRF_TREE_DEPTH => {
+                Err(format!("the VRF slots must be at most 2^{}", lean_vrf::VRF_TREE_DEPTH))
+            }
+            Session::Keygen { leaves, vrf_slots } => Ok(Session::Keygen { leaves, vrf_slots }),
             _ if !key => Err("no key, run dkg first".into()),
             Session::Sign { ref message, .. } if message.len() != 32 => Err("the message must be 32 bytes".into()),
             Session::Sign { leaf, .. } if leaf as usize >= Tree::open(&self.dir).keys => {
@@ -182,12 +190,13 @@ impl Server {
     async fn run(&self, session_id: u32, session: &Session) -> Outcome {
         let network = self.network.session(session_id);
         match session {
-            Session::Keygen { leaves } => {
+            Session::Keygen { leaves, vrf_slots } => {
                 let _writing = self.keygen.lock().await;
                 match store::key_exists(&self.dir) {
                     true => Err("the key exists".into()),
                     false => {
-                        dkg::keygen(&self.dir, &network, *leaves, &self.settings, &mut StdRng::from_os_rng()).await
+                        let rng = &mut StdRng::from_os_rng();
+                        dkg::keygen(&self.dir, &network, *leaves, *vrf_slots, &self.settings, rng).await
                     }
                 }
             }
@@ -453,8 +462,16 @@ mod tests {
                 quorum: vec![server.id, (server.id + 1) % 3],
                 message: vec![3; 32],
             };
-            [sign(3), sign(4), sign(1 << 16), Session::Keygen { leaves: 1 }]
-                .map(|request| server.session(&request).err())
+            [
+                sign(3),
+                sign(4),
+                sign(1 << 16),
+                Session::Keygen {
+                    leaves: 1,
+                    vrf_slots: 0,
+                },
+            ]
+            .map(|request| server.session(&request).err())
         });
         let expected = [
             None,
@@ -473,6 +490,15 @@ mod tests {
         dkg_of_8_keys_signs(t, false)
     }
 
+    /// The VRF root that a DKG with 64 VRF slots gives is the root of the VRF tree of the stored seed, and a proof of
+    /// that tree verifies against it.
+    fn check_vrf(dir: &std::path::Path, root: &[u8]) {
+        let seed = store::read_vrf_seed(dir);
+        let key = lean_vrf::VrfKey::pruned(seed, 0..64).unwrap();
+        assert_eq!(key.root().as_slice(), root);
+        assert!(lean_vrf::verify_vrf_proof(&key.root(), 5, &key.proof(5).unwrap()));
+    }
+
     /// As above, over the in-memory transport (`in_memory`) or TCP.
     fn dkg_of_8_keys_signs(t: usize, in_memory: bool) {
         let dirs = temp_dirs(2 * t - 1);
@@ -480,7 +506,18 @@ mod tests {
         let leaves = [0u32, 1, 2, 7];
         let outcomes = networks(in_memory, t, async |network, _| {
             let server = server(&dirs[network.id], network);
-            let pk = server.run(1, &Session::Keygen { leaves: 8 }).await.unwrap();
+            let reply = server
+                .run(
+                    1,
+                    &Session::Keygen {
+                        leaves: 8,
+                        vrf_slots: 64,
+                    },
+                )
+                .await
+                .unwrap();
+            let pk = reply[..32].to_vec();
+            check_vrf(&server.dir, &reply[32..]);
             let (_, operator) = Operator::load(&server.dir);
             assert_eq!(
                 (pk.len(), &pk[16..]),
@@ -559,14 +596,23 @@ mod tests {
                 quorum: quorum.clone(),
                 message: message.to_vec(),
             };
-            let no_key =
-                [sign(0), Session::Keygen { leaves: 3 }].map(|request| server.session(&request).err().unwrap());
+            let no_key = [
+                sign(0),
+                Session::Keygen {
+                    leaves: 3,
+                    vrf_slots: 0,
+                },
+            ]
+            .map(|request| server.session(&request).err().unwrap());
             let acknowledge = Session::Acknowledge {
                 leaf: 0,
                 message: message.to_vec(),
             };
             // Two first requests at one operator run one after the other, so the second finds the key.
-            let keygen = Session::Keygen { leaves: 4 };
+            let keygen = Session::Keygen {
+                leaves: 4,
+                vrf_slots: 0,
+            };
             let (pk, second) = tokio::join!(server.run(1, &keygen), server.run(7, &keygen));
             assert_eq!(second, Err("the key exists".to_string()));
             let pk = pk.unwrap();
@@ -592,7 +638,10 @@ mod tests {
     fn a_session_keeps_its_fields_in_the_announcement() {
         let (quorum, message) = (vec![0, 2], vec![3; 32]);
         let sessions = [
-            Session::Keygen { leaves: 4096 },
+            Session::Keygen {
+                leaves: 4096,
+                vrf_slots: 0,
+            },
             Session::Sign {
                 leaf: 9,
                 quorum,
@@ -601,7 +650,7 @@ mod tests {
             Session::Acknowledge { leaf: 9, message },
         ];
         let bytes = [
-            vec![0, 0, 16, 0, 0],
+            vec![0, 0, 16, 0, 0, 0, 0, 0, 0],
             [&[2, 9, 0, 0, 0, 2, 0, 2][..], &[3; 32]].concat(),
             [&[3, 9, 0, 0, 0][..], &[3; 32]].concat(),
         ];
