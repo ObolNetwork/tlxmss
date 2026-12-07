@@ -1,55 +1,64 @@
-# Threshold leanXMSS
+# tlxmss
+
+**Threshold leanXMSS for distributed validators.** A cluster of operators makes one post-quantum validator key with no
+trusted dealer, registers it on chain, and signs each duty together. Every signature is a standard leanXMSS
+signature, which clients verify exactly as they verify a solo validator's.
+
+![tlxmss at a glance](doc/overview.svg)
 
 > [!WARNING]
-> This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
+> Experimental proof of concept: no security audit, no complete security proof. Do not use it with real funds.
 
-This repository implements threshold t-of-n leanXMSS (EIP-8450), for n = 2t-1 and for 3-of-4 (the DKG refuses 5-of-7 and 5-of-6, see below), base on the [leanXMSS note](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex).
+## TL;DR
 
-- Key generation is an honest-majority MPC over the replicated secret sharing of [Cramer, Damgard and Ishai](https://doi.org/10.1007/978-3-540-30576-7_19).
-- The batch check of [Goyal and Song](https://eprint.iacr.org/2020/134) is the defense of the MPC against malicious operators, with abort.
-- Signing uses the threshold PRF of [PRAWNS](https://eprint.iacr.org/2026/2142) and needs no MPC.
+- **Hash-only.** Key generation and signing use Keccak and nothing else: no lattices, no elliptic curves, no trusted
+  setup.
+- **Dealerless key generation.**
+  - An honest-majority MPC (CDI05 replicated sharing) computes the one-time keys.
+  - The Goyal–Song batch check makes every honest operator abort if anyone cheats.
+- **Signing needs no MPC.** It uses the [PRAWNS](https://eprint.iacr.org/2026/2142) threshold PRF in two rounds. In a
+  consensus-driven client such as charon, the first round rides on the QBFT COMMIT, so a duty costs one exchange after
+  agreement.
+- **The consensus-specs `pq` parameters.** Single-tree leanXMSS of height 32 with 64 chains, a 32 B public key and a
+  1,556 B signature, as in leanVM [`2af6d8f`](https://github.com/leanEthereum/leanVM/commit/2af6d8f490ec198bed25d87948c89bd896b87832).
+  Upstream `lean_xmss::verify` and py-lean-pq 0.22 accept every signature.
+- **Keys cover only the leaves you use.** A key covers a power-of-two prefix of leaves; everything else is a public
+  surrogate. A ~3-year validator key is 2^18 leaves.
 
-See [`doc/dkg.md`](doc/dkg.md) for the DKG and [`doc/sign.md`](doc/sign.md) for signing.
+## Status
 
-> [!NOTE]
-> This fork (branch `obol/single-layer`) targets the single-tree leanXMSS of leanVM [`2af6d8f`](https://github.com/leanEthereum/leanVM/commit/2af6d8f490ec198bed25d87948c89bd896b87832) (leanVM #1019): one XMSS tree of height 32 over WOTS+C keys of $64$ chains, a $32$ B public key `root || P` and a $1{,}556$ B signature. One ceremony generates the key and a tree over its first $2^k$ keys, with a public surrogate node (a hash of `P` alone) for each subtree with no keys. The unmodified `lean_xmss::verify` of leanVM checks the signatures.
->
-> `doc/dkg.md`, `doc/sign.md`, the slides and the Lean proofs in [`formal/`](formal) still describe the two-layer protocol of upstream (top tree, bottom trees, top keys that sign bottom roots). The proofs do not cover the single tree, its vote (kind byte 3, over the rows, the commitments and the root) or the removal of the bottom-tree locks.
+| | |
+|---|---|
+| **Cluster shapes** | 2-of-3, 3-of-5, and 3-of-4 (the MPC runs on its own sharing; see [`doc/dkg.md` §4](doc/dkg.md)). 5-of-7 and 5-of-6 are refused for now. |
+| **Keys** | Pruned single-tree keys. A VRF seed the operators draw together, so RANDAO needs no threshold round. |
+| **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "tlxmss"`) holds the ~210 B secret. A byte-identical SSZ cache of public rows, ~3.1 KB per leaf, can be recovered from any operator. |
+| **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
+| **On-chain registration** | [`demo/prereg.py`](demo/prereg.py) signs the EIP-8483 proof of possession at leaf 0. [`demo/eip8483`](demo/eip8483) runs it against the Hegota registration contract (ethereum/sys-asm#60), which accepts it. |
+| **Measured** | 2-of-3: 883 KB sent per leaf per operator; a ~3-year key in 38.5 min with three operators on one host. 3-of-4: 1.11 MB per leaf. Signing: tens of ms on a LAN, ~0.14 s at 35 ms RTT inside charon's QBFT. |
 
-## Cluster
+## Cluster security
 
-The table compares threshold BLS with threshold leanXMSS for some $t$-of-$n$ clusters. Each cell is the number of faulty operators that the cluster tolerates.
+Each cell is the number of compromised operators the cluster tolerates before a forgery.
 
-Both schemes run QBFT before each signature, and an honest operator signs only the message that QBFT decides. QBFT tolerates $f = \lfloor (n-1)/3 \rfloor$ Byzantine operators with the quorum $q = \lfloor (n+f)/2 \rfloor + 1$. Each cluster of the table has $t \le q$.
+| Cluster | BLS | leanXMSS, DKG, strict agreement | leanXMSS, DKG, QBFT agreement |
+|---|---|---|---|
+| 2-of-3 | 1 | 1 | 0 |
+| 3-of-4 | 2 | 1 | 1 |
+| 3-of-5 | 2 | 2 | 2 |
+| 5-of-7 (not yet supported) | 4 | 3 | 2 |
 
-- Unforgeability is against a static coalition of corrupt operators.
-- Safety is against Byzantine operators. No two messages get a signature for one slot.
-- Liveness is against offline operators. The other operators continue to sign.
+Three limits are at work:
+- **The MPC.** A hash-only MPC keeps its secrets only while fewer than half the operators are corrupt, so a DKG key
+  tolerates at most `m = floor((n-1)/2)`.
+- **Equivocation.** A one-time key must sign one message per leaf. If the agreement layer can be split, two quorums can
+  sign two messages at one leaf, and two signatures at one leaf allow a forgery at roughly 2^54–2^62 hashes. So the
+  bound is also `2·Q − n − 1` for an agreement quorum `Q`.
+  - "Strict agreement" is this crate's built-in acknowledgement round. Its quorum is `floor((n+t-1)/2) + 1`: all `n`
+    for 2-of-3 and 3-of-4, and 4 of 5 for 3-of-5.
+  - QBFT agreement uses QBFT's quorum, which trades this bound for liveness.
+- **The threshold.** `t − 1`, as for BLS.
 
-| Cluster | Unforgeability <br> (BLS) | Unforgeability <br> (leanXMSS + dealer) | Unforgeability <br> (leanXMSS + DKG) | Safety | Liveness |
-| ------- | ------------------------- | --------------------------------------- | ------------------------------------ | ------ | -------- |
-| 2-of-3  | $1$                       | $1$                                     | $1$                                  | $0$    | $1$      |
-| 3-of-4  | $2$                       | $2$                                     | $\textcolor{red}{1}$                 | $1$    | $1$      |
-| 3-of-5  | $2$                       | $2$                                     | $2$                                  | $1$    | $1$      |
-| 4-of-7  | $3$                       | $3$                                     | $3$                                  | $2$    | $2$      |
-| 5-of-7  | $4$                       | $4$                                     | $\textcolor{red}{3}$                 | $2$    | $2$      |
-| 5-of-9  | $4$                       | $4$                                     | $4$                                  | $2$    | $3$      |
-
-The DKG of leanXMSS is an MPC with only symmetric primitives. Such an MPC keeps its secrets against fewer than $n/2$ corrupt operators. It computes the one-time keys of each tree, so its limit is also the limit of the unforgeability.
-
-- For $n = 2t - 1$ (2-of-3, 3-of-5, 4-of-7, 5-of-9) one replicated sharing serves both signing and the MPC.
-- For 3-of-4 the MPC runs on a second sharing with terms of $m = \lfloor (n-1)/2 \rfloor = 1$ operator, and the DKG converts the PRF values of the signing sharing into it with one more round per batch. Its unforgeability is $m = 1$ against a coalition during the DKG; the operators erase the MPC keys after the vote. See [`doc/dkg.md`, Section 4](doc/dkg.md#4-shapes-other-than-n--2t---1).
-- The DKG refuses 5-of-7 and 5-of-6: a coalition of $m$ there holds a whole signing term and could input its PRF values unchecked.
-
-A trusted dealer computes the trees in the clear, so the limit of the MPC does not apply.
-
-| Property                           | Faulty operators that the cluster tolerates |
-| ---------------------------------- | ------------------------------------------- |
-| Unforgeability (BLS)               | $t - 1$                                     |
-| Unforgeability (leanXMSS + dealer) | $t - 1$                                     |
-| Unforgeability (leanXMSS + DKG)    | $\min(t - 1, \lfloor (n-1)/2 \rfloor)$      |
-| Safety                             | $f$                                         |
-| Liveness                           | $n - q$                                     |
+A trusted dealer would lift the MPC bound but not the equivocation bound.
 
 ## Usage
 
@@ -190,3 +199,22 @@ A part has $16$ B. Let $k$ be the number of chains with a digit below $3$. The $
 | Rounds 1 and 2 | $16 (k + 1)$                                   | $576$ B     | $960$ B     |
 
 The signature has $1{,}556$ B: the leaf index, the randomizer, $64$ chain values and $32$ path nodes. In the local runs above, a `sign` command took $27$–$98$ ms.
+
+## Credits and licence
+
+- **Origin.** tlxmss is a fork of [han0110/threshold-lean-xmss](https://github.com/han0110/threshold-lean-xmss) by Han:
+  the DKG, the GS20 check, PRAWNS signing, and the Lean proofs in [`formal/`](formal). Those proofs model his
+  two-layer protocol, not this fork's single tree, 3-of-4 conversion or consensus-driven signing.
+- **This fork, by Obol** ([pqdv](https://github.com/ObolNetwork/pqdv) has the analysis):
+  - single-tree leanXMSS;
+  - non-`2t − 1` shapes;
+  - the VRF seed, keystore, SSZ cache, signer API and C ABI;
+  - the EIP-8483 demo.
+- **Based on:**
+  - the [PRAWNS](https://eprint.iacr.org/2026/2142) threshold PRF;
+  - [CDI05](https://doi.org/10.1007/978-3-540-30576-7_19) replicated secret sharing;
+  - the [Goyal–Song](https://eprint.iacr.org/2020/134) batch check;
+  - the [leanXMSS](https://github.com/leanEthereum/leanVM) scheme and its verifier.
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option, as upstream.
+
