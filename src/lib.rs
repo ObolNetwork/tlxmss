@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod dealer;
+pub mod cache;
 pub mod dkg;
 pub mod keystore;
 pub mod node;
