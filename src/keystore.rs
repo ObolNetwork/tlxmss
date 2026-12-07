@@ -1,5 +1,5 @@
 //! This module holds the keystore of an operator: a JSON file in the shape of ERC-2335 and ERC-8519, version 5, with
-//! the scheme `thlxmss`.
+//! the scheme `tlxmss`.
 //!
 //! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64),
 //!   AES-256-CTR under the first half of the decryption key, and the checksum `SHA256(dk[32..64] || ciphertext)`.
@@ -30,7 +30,7 @@ use crate::prawns::{Group, Operator};
 pub const VERSION: u64 = 5;
 
 /// The scheme of a threshold leanXMSS key share.
-pub const SCHEME: &str = "thlxmss";
+pub const SCHEME: &str = "tlxmss";
 
 /// The length of the decryption key, as ERC-8519 sets it.
 const DKLEN: usize = 64;
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(json(&|_| {}), Ok(keystore.clone()));
         assert_eq!(
             json(&|value| value["scheme"] = json!("leanxmss")),
-            Err("the keystore scheme Some(\"leanxmss\") is not \"thlxmss\"".into())
+            Err("the keystore scheme Some(\"leanxmss\") is not \"tlxmss\"".into())
         );
         assert_eq!(
             json(&|value| value["version"] = json!(4)),
@@ -456,13 +456,13 @@ mod tests {
         // An ERC-8519 keystore of a single key has another scheme.
         assert_eq!(
             Keystore::parse(SCRYPT),
-            Err("the keystore scheme Some(\"leanxmss\") is not \"thlxmss\"".into())
+            Err("the keystore scheme Some(\"leanxmss\") is not \"tlxmss\"".into())
         );
         let mut changed = keystore.clone();
         changed.scheme = "leanxmss".into();
         assert_eq!(
             changed.decrypt("a password"),
-            Err("the keystore scheme \"leanxmss\" is not \"thlxmss\"".into())
+            Err("the keystore scheme \"leanxmss\" is not \"tlxmss\"".into())
         );
         let mut changed = keystore;
         changed.version = 4;

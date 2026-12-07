@@ -6,7 +6,7 @@
 //! - A dropped channel sends an abort frame to its members, in place of the disconnection of the leanSPHINCS prototype.
 //! - A receive on the channel then fails after the frames that arrived before the abort frame.
 //! - The reader ignores an abort frame for a channel that it does not know yet.
-//! - For benchmarks, `THLX_UPLOAD_MBPS` and `THLX_RTT_MS` emulate this operator's link: one upload rate shared by all
+//! - For benchmarks, `TLXMSS_UPLOAD_MBPS` and `TLXMSS_RTT_MS` emulate this operator's link: one upload rate shared by all
 //!   its peers, and a one-way delay of half the RTT on each frame. Unset, frames go out as fast as TCP takes them.
 
 use std::collections::HashMap;
@@ -46,7 +46,7 @@ impl Link {
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| *v > 0.0)
         };
-        let (mbps, rtt_ms) = (var("THLX_UPLOAD_MBPS"), var("THLX_RTT_MS"));
+        let (mbps, rtt_ms) = (var("TLXMSS_UPLOAD_MBPS"), var("TLXMSS_RTT_MS"));
         if mbps.is_none() && rtt_ms.is_none() {
             return None;
         }

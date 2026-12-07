@@ -273,7 +273,7 @@ impl ThresholdSigner {
         serve::create_records(records).map_err(|error| format!("{}: {error}", records.display()))?;
         let runtime = runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("thlxmss-signer")
+            .thread_name("tlxmss-signer")
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;

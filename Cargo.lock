@@ -753,34 +753,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thlxmss"
-version = "0.1.0"
-dependencies = [
- "aes",
- "clap",
- "ctr",
- "experimental_parallel",
- "experimental_primitives",
- "futures",
- "hex",
- "keccak256",
- "lean_vrf",
- "lean_xmss",
- "pbkdf2",
- "rand",
- "scrypt",
- "serde",
- "serde_json",
- "sha2",
- "tikv-jemallocator",
- "tokio",
- "tracing",
- "tracing-forest",
- "tracing-subscriber",
- "unicode-normalization",
-]
-
-[[package]]
 name = "thread_local"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -814,6 +786,34 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tlxmss"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "clap",
+ "ctr",
+ "experimental_parallel",
+ "experimental_primitives",
+ "futures",
+ "hex",
+ "keccak256",
+ "lean_vrf",
+ "lean_xmss",
+ "pbkdf2",
+ "rand",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tikv-jemallocator",
+ "tokio",
+ "tracing",
+ "tracing-forest",
+ "tracing-subscriber",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "tokio"

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Benchmark the thlxmss DKG and signing on localhost, optionally over an emulated link.
+"""Benchmark the tlxmss DKG and signing on localhost, optionally over an emulated link.
 
 For each (threshold, leaves, upload Mbps, RTT ms) it starts n = 2t-1 operators, runs one DKG of a `leaves` prefix,
 signs a few messages at spread-out leaves, verifies them with leanVM's verifier, and appends one CSV row.
 
-The link is emulated in the transport (THLX_UPLOAD_MBPS, THLX_RTT_MS): every operator gets the same upload cap,
+The link is emulated in the transport (TLXMSS_UPLOAD_MBPS, TLXMSS_RTT_MS): every operator gets the same upload cap,
 shared by its peers, and a one-way delay of half the RTT. All operators share this host's CPUs, so compute-bound rows
 are slower than on one machine per operator.
 
@@ -49,12 +49,12 @@ def one(binary, t, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
     n = 2 * t - 1
     d = tempfile.mkdtemp(prefix=f"t{t}-l{leaves}-u{mbps}-r{rtt}-", dir=workdir)
     env = dict(os.environ)
-    env.pop("THLX_UPLOAD_MBPS", None)
-    env.pop("THLX_RTT_MS", None)
+    env.pop("TLXMSS_UPLOAD_MBPS", None)
+    env.pop("TLXMSS_RTT_MS", None)
     if mbps:
-        env["THLX_UPLOAD_MBPS"] = str(mbps)
+        env["TLXMSS_UPLOAD_MBPS"] = str(mbps)
     if rtt:
-        env["THLX_RTT_MS"] = str(rtt)
+        env["TLXMSS_RTT_MS"] = str(rtt)
     ports = [port + i for i in range(n)]
     admin = f"127.0.0.1:{port + 100}"
     procs = []
@@ -109,7 +109,7 @@ def one(binary, t, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="target/release/thlxmss")
+    ap.add_argument("--bin", default="target/release/tlxmss")
     ap.add_argument("--t", type=int, nargs="+", default=[2])
     ap.add_argument("--leaves", type=int, nargs="+", default=[1024])
     ap.add_argument("--mbps", type=float, nargs="+", default=[0])
