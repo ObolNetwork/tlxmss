@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Benchmark the tlxmss DKG and signing on localhost, optionally over an emulated link.
 
-For each (threshold, leaves, upload Mbps, RTT ms) it starts n = 2t-1 operators, runs one DKG of a `leaves` prefix,
+For each (threshold, leaves, upload Mbps, RTT ms) it starts n operators (n = 2t-1 unless --n gives one count for each
+--t, as --t 3 --n 4 for 3-of-4), runs one DKG of a `leaves` prefix,
 signs a few messages at spread-out leaves, verifies them with leanVM's verifier, and appends one CSV row.
 
 The link is emulated in the transport (TLXMSS_UPLOAD_MBPS, TLXMSS_RTT_MS): every operator gets the same upload cap,
@@ -10,6 +11,7 @@ are slower than on one machine per operator.
 
 Usage:
   bench/run.py --t 2 --leaves 1024 4096 --mbps 0 100 500 --rtt 0 140 --out bench/results.csv
+  bench/run.py --t 3 --n 4 --leaves 1024 4096 --out bench/results-bft.csv
   (0 = no emulation for that knob)
 """
 
@@ -31,7 +33,7 @@ LINE = re.compile(
 )
 FIELDS = ["t", "n", "leaves", "concurrency", "batch_size", "upload_mbps", "rtt_ms", "dkg_wall_s", "ceremony_s", "sent_bytes_max", "sent_bytes_per_leaf",
           "chain_rounds", "key_rounds", "ands", "peak_rss_bytes_max", "sign_ms_median", "signatures_verified", "host_cpus",
-          "commit", "started"]
+          "commit", "started", "sent_bytes_min", "sent_bytes_mean", "peak_rss_bytes_min"]
 
 
 def seconds(value: str, unit: str) -> float:
@@ -45,9 +47,8 @@ def run(cmd, timeout=None):
     return out.stdout.strip().splitlines()[-1]
 
 
-def one(binary, t, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
-    n = 2 * t - 1
-    d = tempfile.mkdtemp(prefix=f"t{t}-l{leaves}-u{mbps}-r{rtt}-", dir=workdir)
+def one(binary, t, n, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
+    d = tempfile.mkdtemp(prefix=f"t{t}n{n}-l{leaves}-u{mbps}-r{rtt}-", dir=workdir)
     env = dict(os.environ)
     env.pop("TLXMSS_UPLOAD_MBPS", None)
     env.pop("TLXMSS_RTT_MS", None)
@@ -63,6 +64,8 @@ def one(binary, t, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
             cmd = [binary, "serve", "--addr", f"127.0.0.1:{p}", "--sk", f"{d}/p{i}",
                    "--concurrency", str(concurrency), "--batch-size", str(batch)]
             cmd += [x for j, q in enumerate(ports) if j != i for x in ("--peers", f"127.0.0.1:{q}")]
+            if n != 2 * t - 1:
+                cmd += ["--threshold", str(t)]
             if i == 0:
                 cmd += ["--admin", admin]
             procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(f"{d}/p{i}.log", "w"), env=env))
@@ -88,7 +91,8 @@ def one(binary, t, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
             ok += run([binary, "verify", "--pk", pk, "--msg", msg, "--sig", sig]) == "true"
         times.sort()
         g = stats[0]
-        sent = max(int(s.group(9)) for s in stats)
+        sents = [int(s.group(9)) for s in stats]
+        sent = max(sents)
         return {
             "t": t, "n": n, "leaves": leaves, "concurrency": concurrency, "batch_size": batch, "upload_mbps": mbps, "rtt_ms": rtt,
             "dkg_wall_s": round(wall, 2), "ceremony_s": round(max(seconds(s.group(2), s.group(3)) for s in stats), 2),
@@ -96,6 +100,8 @@ def one(binary, t, leaves, mbps, rtt, port, workdir, signs, concurrency, batch):
             "chain_rounds": g.group(5), "key_rounds": g.group(7), "ands": g.group(8),
             "peak_rss_bytes_max": max(int(s.group(10)) for s in stats),
             "sign_ms_median": round(times[len(times) // 2], 1), "signatures_verified": f"{ok}/{len(at)}",
+            "sent_bytes_min": min(sents), "sent_bytes_mean": round(sum(sents) / n),
+            "peak_rss_bytes_min": min(int(s.group(10)) for s in stats),
         }
     finally:
         for p in procs:
@@ -111,6 +117,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="target/release/tlxmss")
     ap.add_argument("--t", type=int, nargs="+", default=[2])
+    ap.add_argument("--n", type=int, nargs="+", default=None, help="the count of operators for each --t, else 2t-1")
     ap.add_argument("--leaves", type=int, nargs="+", default=[1024])
     ap.add_argument("--mbps", type=float, nargs="+", default=[0])
     ap.add_argument("--rtt", type=float, nargs="+", default=[0])
@@ -129,18 +136,20 @@ def main():
         w = csv.DictWriter(f, FIELDS)
         if new:
             w.writeheader()
-        for t, leaves, mbps, rtt, conc in itertools.product(a.t, a.leaves, a.mbps, a.rtt, a.concurrency):
+        ns = a.n or [2 * t - 1 for t in a.t]
+        assert len(ns) == len(a.t), "one --n for each --t"
+        for (t, n), leaves, mbps, rtt, conc in itertools.product(zip(a.t, ns), a.leaves, a.mbps, a.rtt, a.concurrency):
             assert leaves & (leaves - 1) == 0, "leaves must be a power of two"
             started = time.strftime("%Y-%m-%dT%H:%M:%S")
             try:
-                row = one(binary, t, leaves, mbps, rtt, a.port, workdir, a.signs, conc, a.batch_size)
+                row = one(binary, t, n, leaves, mbps, rtt, a.port, workdir, a.signs, conc, a.batch_size)
             except Exception as e:
-                print(f"t={t} leaves={leaves} mbps={mbps} rtt={rtt} concurrency={conc}: FAILED {e}", file=sys.stderr)
+                print(f"t={t} n={n} leaves={leaves} mbps={mbps} rtt={rtt} concurrency={conc}: FAILED {e}", file=sys.stderr)
                 continue
             row.update(host_cpus=os.cpu_count(), commit=commit, started=started)
             w.writerow(row)
             f.flush()
-            print(", ".join(f"{k}={row[k]}" for k in FIELDS[:18]), flush=True)
+            print(", ".join(f"{k}={row[k]}" for k in FIELDS[:18] + FIELDS[-3:]), flush=True)
 
 
 if __name__ == "__main__":
