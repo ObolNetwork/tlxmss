@@ -53,7 +53,7 @@ pub struct Operator {
     pub k_ij: Vec<Key>,
 }
 
-/// The signing group of PRAWNS, `SignGroup` of the design note: `t`-of-`n` with the replicated sharing whose terms are
+/// The signing group of PRAWNS, `SignGroup`: `t`-of-`n` with the replicated sharing whose terms are
 /// all sets of `t - 1` operators. A term is held by the `n - t + 1` operators outside it.
 ///
 /// The MPC of the DKG builds a second structure of this type, [`crate::dkg::mpc::MpcGroup`], with the terms of size
@@ -95,7 +95,7 @@ impl Group {
     /// - The conversion of `dkg::convert` from the signing sharing needs `t - 1 >= m`, so each signing term contains an
     ///   MPC term.
     /// - Its consistency needs an honest holder of each signing term, `n - t + 1 > m`. 5-of-7 and 5-of-6 fail this, the
-    ///   integrity gap of Section 4 of the design note, and the DKG refuses them.
+    ///   integrity gap of `doc/dkg.md`, Section 4.1, and the DKG refuses them.
     pub fn shape(n: usize, t: usize) -> Result<Group, String> {
         let m = n.saturating_sub(1) / 2;
         if !(1..=31).contains(&n) || !(1..=n).contains(&t) {

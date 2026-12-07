@@ -109,7 +109,7 @@ pub struct Conversion {
     pub masked: Vec<usize>,
 }
 
-/// The MPC access structure with the tables of the MPC, `MpcGroup` of the design note.
+/// The MPC access structure with the tables of the MPC (`doc/dkg.md`, Section 4.1).
 ///
 /// - It derefs to the replicated sharing of the MPC, whose terms are all sets of `m = (n - 1) / 2` operators. So
 ///   `t` of the deref is `m + 1`, the Shamir degree plus one.
@@ -185,7 +185,7 @@ fn balance(n: usize, eligible: &[Vec<usize>]) -> Vec<usize> {
     owner
 }
 
-/// The conversion of each signing term of `sign` into the MPC sharing `mpc`, as Section 2.4 of the design note.
+/// The conversion of each signing term of `sign` into the MPC sharing `mpc` (`doc/dkg.md`, Section 4.3).
 ///
 /// - At `n = 2t - 1` each signing term is an MPC term, so `T*_S = S` and nothing moves.
 /// - Else `T*_S` is `S` less one receiver: a supported shape has `t <= n - m`, so `t - 1 - m <= n - 2m - 1 <= 1`.
