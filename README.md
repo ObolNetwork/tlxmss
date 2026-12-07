@@ -58,27 +58,27 @@ cargo build --release
 Start each operator in its own terminal. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number, and the default quorum is the first $t$ operators, so give `--admin` to the lowest address.
 
 ```sh
-target/release/threshold-lean-xmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --sk keys/p0 --admin 127.0.0.1:48360
-target/release/threshold-lean-xmss serve --addr 127.0.0.1:47361 --peers 127.0.0.1:47360 --peers 127.0.0.1:47362 --sk keys/p1
-target/release/threshold-lean-xmss serve --addr 127.0.0.1:47362 --peers 127.0.0.1:47360 --peers 127.0.0.1:47361 --sk keys/p2
+target/release/thlxmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --sk keys/p0 --admin 127.0.0.1:48360
+target/release/thlxmss serve --addr 127.0.0.1:47361 --peers 127.0.0.1:47360 --peers 127.0.0.1:47362 --sk keys/p1
+target/release/thlxmss serve --addr 127.0.0.1:47362 --peers 127.0.0.1:47360 --peers 127.0.0.1:47361 --sk keys/p2
 ```
 
 Generate the key and its tree over the first `--leaves` keys, a power of two up to $2^{31}$, which prints the public key. A public surrogate node takes the place of each part of the tree of height $32$ with no keys. The operators hold the rows of all keys in memory during the ceremony, so the practical count is bounded by RAM. A key exists once; a second `dkg` fails.
 
 ```sh
-target/release/threshold-lean-xmss dkg --admin 127.0.0.1:48360 --leaves 1024
+target/release/thlxmss dkg --admin 127.0.0.1:48360 --leaves 1024
 ```
 
 Sign a 32-byte message at a leaf below the count of keys, which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
 
 ```sh
-target/release/threshold-lean-xmss sign --admin 127.0.0.1:48360 --leaf 0 --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc
+target/release/thlxmss sign --admin 127.0.0.1:48360 --leaf 0 --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc
 ```
 
 Verify the signature with the unmodified verifier of leanVM.
 
 ```sh
-target/release/threshold-lean-xmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
+target/release/thlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
 ```
 
 ## Benchmark

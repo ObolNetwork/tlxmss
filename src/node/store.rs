@@ -226,7 +226,7 @@ pub mod tests {
     }
 
     pub fn temp_dir() -> TempDir {
-        let dir = env::temp_dir().join(format!("threshold-lean-xmss-{}", rand::random::<u64>()));
+        let dir = env::temp_dir().join(format!("thlxmss-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         TempDir(dir)
     }

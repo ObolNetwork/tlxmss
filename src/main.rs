@@ -6,12 +6,12 @@ use std::time::Duration;
 use std::{io, thread};
 
 use clap::Parser;
-use threshold_lean_xmss::dkg::mpc::LANES;
-use threshold_lean_xmss::dkg::mpc::reshare::Reshare;
-use threshold_lean_xmss::dkg::{BATCH_SIZE, Settings};
-use threshold_lean_xmss::node::serve::Session;
-use threshold_lean_xmss::node::{net, serve};
-use threshold_lean_xmss::wots;
+use thlxmss::dkg::mpc::LANES;
+use thlxmss::dkg::mpc::reshare::Reshare;
+use thlxmss::dkg::{BATCH_SIZE, Settings};
+use thlxmss::node::serve::Session;
+use thlxmss::node::{net, serve};
+use thlxmss::wots;
 use tikv_jemallocator::Jemalloc;
 use tokio::net::TcpStream;
 use tracing_forest::ForestLayer;
