@@ -14,7 +14,7 @@ The signing roots follow the `pq` branch where it defines them. Two are PROVISIO
 them yet: the proof-of-possession message (a TODO in pq/fork.md) and the exit message (the exit system contract's EIP
 is still "EIPXXXX"). Both are built the same way as the others, under DEMO domains.
 
-Usage: demo/prereg.py [--bin target/release/threshold-lean-xmss] [--leaves 16] [--exits 4] [--dir DIR]
+Usage: demo/prereg.py [--bin target/release/thlxmss] [--leaves 16] [--exits 4] [--dir DIR]
 """
 
 import argparse
@@ -88,7 +88,7 @@ def run(cmd: list[str]) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="target/release/threshold-lean-xmss")
+    ap.add_argument("--bin", default="target/release/thlxmss")
     ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
     ap.add_argument("--exits", type=int, default=4, help="pre-signed exits, at leaves 2..")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
