@@ -78,6 +78,31 @@ pub fn write_pk(dir: &Path, pk: &[u8]) {
     fs::write(file, pk).unwrap();
 }
 
+/// The VRF seed that `seed_gen` gives, which all operators know.
+pub fn write_vrf_seed(dir: &Path, seed: &[u8; 32]) {
+    let file = prawns(dir, "vrf_seed");
+    create_folder(&file);
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut file| file.write_all(seed))
+        .unwrap();
+}
+
+pub fn read_vrf_seed(dir: &Path) -> [u8; 32] {
+    fs::read(prawns(dir, "vrf_seed")).unwrap().try_into().unwrap()
+}
+
+/// The slot count and the root of the VRF tree over slots `0..slots`.
+pub fn write_vrf_root(dir: &Path, slots: u32, root: &[u8; 32]) {
+    let file = prawns(dir, "vrf_root");
+    create_folder(&file);
+    fs::write(file, [&slots.to_le_bytes()[..], root].concat()).unwrap();
+}
+
 /// Whether the key exists, which is so when its public key is on disk.
 pub fn key_exists(dir: &Path) -> bool {
     prawns(dir, "pk").exists()

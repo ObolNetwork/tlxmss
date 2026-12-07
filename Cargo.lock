@@ -355,6 +355,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lean_vrf"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
 name = "lean_xmss"
 version = "0.1.0"
 source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
@@ -602,6 +610,7 @@ dependencies = [
  "futures",
  "hex",
  "keccak256",
+ "lean_vrf",
  "lean_xmss",
  "rand",
  "tikv-jemallocator",

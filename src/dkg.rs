@@ -55,6 +55,11 @@ pub const BATCH_SIZE: usize = 32 * LANES;
 /// The tag of the vote of a ceremony.
 pub const VOTE: &Tag = &tag(b"thlxmss-vote");
 
+/// The tag of the VRF seed. A validator's VRF secrets are known to all its operators: the seed is a hash of the
+/// contributions that each operator reveals to all in `seed_gen`, so no operator alone chooses it, and its tree needs
+/// no MPC.
+pub const VRF_SEED: &Tag = &tag(b"thlxmss-vrf-seed");
+
 /// The tag of the session id of a ceremony.
 pub const SESSION: &Tag = &tag(b"thlxmss-session");
 
@@ -335,7 +340,13 @@ async fn unanimous<T>(
 /// `seed_gen` in three rounds. Each operator commits to and reveals `[contribution to P || seed parts
 /// of the terms shared with j || pair part for j]` for each `j`. Then it echoes `[H(all P
 /// contributions) || hash of the seeds shared with j]`, and it aborts on a mismatch.
-pub async fn seed_gen(group: &Group, network: &Arc<Network>, rng: &mut impl CryptoRng) -> Result<Operator, String> {
+///
+/// It also returns the VRF seed, `H(VRF_SEED || contributions)`, which every operator knows.
+pub async fn seed_gen(
+    group: &Group,
+    network: &Arc<Network>,
+    rng: &mut impl CryptoRng,
+) -> Result<(Operator, Key), String> {
     let id = network.id;
     let contribution: Key = rng.random();
     let parts = setup::Parts::random(group, rng);
@@ -363,12 +374,14 @@ pub async fn seed_gen(group: &Group, network: &Arc<Network>, rng: &mut impl Cryp
     if let Some(j) = others().find(|&j| echoes[j][32..] != seed_digest(j)) {
         return Err(format!("operator {j} holds other seeds"));
     }
-    Ok(Operator {
+    let vrf_seed = tagged_hash(VRF_SEED, &[&contributions]);
+    let operator = Operator {
         id,
         public_parameter: contributions_hash[..16].try_into().unwrap(),
         sk,
         k_ij,
-    })
+    };
+    Ok((operator, vrf_seed))
 }
 
 fn digest_lanes(digest: &Digest) -> [u64; 2] {
@@ -439,10 +452,14 @@ async fn party(
 /// The vote of the tree, the hash of the rows of `cpk`, the commitments and the root. The seed vote has `P`. The Merkle
 /// levels follow from the rows and `P`, so the vote does not have them.
 ///
-/// The kind byte is 3. The two layers had the kinds 1 and 2, and the Lean proofs in `formal/` give their vectors.
-fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest) -> Key {
+/// The kind byte is 3. The two layers had the kinds 1 and 2, and the Lean proofs in `formal/` give their vectors. A key
+/// with a VRF tree also votes on its root, with the kind byte 4.
+fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: Option<&[u8; 32]>) -> Key {
     let (rows, commitments) = (cpk.as_flattened().as_flattened(), commitments.as_flattened());
-    tagged_hash(VOTE, &[&[3], rows, commitments, root])
+    match vrf_root {
+        None => tagged_hash(VOTE, &[&[3], rows, commitments, root]),
+        Some(vrf_root) => tagged_hash(VOTE, &[&[4], rows, commitments, root, vrf_root]),
+    }
 }
 
 /// Generates the key, its seeds and its tree with the first `leaves` keys, a power of two, and returns the public key
@@ -455,23 +472,33 @@ pub async fn keygen(
     dir: &Path,
     network: &Arc<Network>,
     leaves: u32,
+    vrf_slots: u32,
     settings: &Settings,
     rng: &mut (impl CryptoRng + Send),
 ) -> Result<Vec<u8>, String> {
-    let (group, operator) = match Operator::exists(dir) {
-        true => Operator::load(dir),
+    let (group, operator, vrf_seed) = match Operator::exists(dir) {
+        true => {
+            let (group, operator) = Operator::load(dir);
+            (group, operator, store::read_vrf_seed(dir))
+        }
         false => {
             let group = Group::new(network.n.div_ceil(2));
             let seed_gen = async || {
-                let operator = seed_gen(&group, network, rng).await?;
+                let (operator, vrf_seed) = seed_gen(&group, network, rng).await?;
                 let vote = tagged_hash(VOTE, &[&[0], &operator.public_parameter]);
-                Ok((operator, vote))
+                Ok(((operator, vrf_seed), vote))
             };
-            let operator = unanimous(network, settings.time_limit, seed_gen).await?;
+            let (operator, vrf_seed) = unanimous(network, settings.time_limit, seed_gen).await?;
+            store::write_vrf_seed(dir, &vrf_seed);
             operator.write(dir, group.t);
-            (group, operator)
+            (group, operator, vrf_seed)
         }
     };
+    // The VRF tree over slots `0..vrf_slots`, in the clear: every operator builds the same one.
+    let vrf_root = (vrf_slots > 0).then(|| {
+        let key = lean_vrf::VrfKey::pruned(vrf_seed, 0..vrf_slots).expect("a nonempty slot range");
+        key.root()
+    });
     let group = MpcGroup::new(group);
     let public_parameter = operator.public_parameter;
     let tree = async || {
@@ -480,14 +507,17 @@ pub async fn keygen(
         let (leaves, cpk, commitments, ..) = ceremony(&party, public_parameter, &keys, settings.concurrency).await?;
         let levels = wots::levels(&public_parameter, leaves);
         let root = levels[LOG_LIFETIME][0];
-        let vote = tree_vote(&cpk, &commitments, &root);
+        let vote = tree_vote(&cpk, &commitments, &root, vrf_root.as_ref());
         let pk = [root, public_parameter].concat();
         Ok(((store::Tree::bytes(&levels, &cpk, &commitments), pk), vote))
     };
     let (tree, pk) = unanimous(network, settings.time_limit, tree).await?;
     store::write_tree(dir, &tree);
+    if let Some(vrf_root) = vrf_root {
+        store::write_vrf_root(dir, vrf_slots, &vrf_root);
+    }
     store::write_pk(dir, &pk);
-    Ok(pk)
+    Ok([pk, vrf_root.map_or(vec![], |r| r.to_vec())].concat())
 }
 
 #[cfg(test)]
@@ -560,6 +590,11 @@ pub mod tests {
                 .await
                 .unwrap()
         });
+        assert!(
+            operators.iter().all(|(_, vrf_seed)| *vrf_seed == operators[0].1),
+            "one VRF seed for all"
+        );
+        let operators: Vec<Operator> = operators.into_iter().map(|(operator, _)| operator).collect();
         let seed = |i: usize, term: usize| {
             let local = group.held(i).iter().position(|&k| k == term).unwrap();
             operators[i].sk[local]
@@ -822,7 +857,7 @@ pub mod tests {
                     2 => other(),
                     _ => settings(BATCH_SIZE),
                 };
-                let outcome = keygen(dir, &network, 2, &settings, &mut StdRng::from_os_rng()).await;
+                let outcome = keygen(dir, &network, 2, 0, &settings, &mut StdRng::from_os_rng()).await;
                 (outcome.unwrap_err(), fs::read(dir.join("prawns/operator")).unwrap())
             });
             let other_ceremony = |error: &str| (0..3).any(|j| error == format!("operator {j} runs another ceremony"));
@@ -1008,7 +1043,7 @@ pub mod tests {
                 ..settings(BATCH_SIZE)
             };
             let (dir, rng) = (&generated[network.id], &mut StdRng::from_os_rng());
-            keygen(dir, &network, 2, &settings, rng).await.unwrap();
+            keygen(dir, &network, 2, 0, &settings, rng).await.unwrap();
             Operator::load(dir).1
         });
         let group = Group::new(2);
@@ -1025,6 +1060,8 @@ pub mod tests {
                 .unwrap()
                 .map(|file| file.unwrap().path())
                 .map(|file| (file.file_name().unwrap().to_owned(), fs::read(file).unwrap()))
+                // The dealer makes no VRF seed: the DKG draws it in seed_gen.
+                .filter(|(name, _)| name != "vrf_seed")
                 .collect();
             files.sort();
             files
@@ -1061,6 +1098,6 @@ pub mod tests {
         ]
         .concat();
         assert_eq!(expected.len(), 33 + 9 * 16);
-        assert_eq!(tree_vote(&cpk, &commitments, &root), keccak(&expected));
+        assert_eq!(tree_vote(&cpk, &commitments, &root, None), keccak(&expected));
     }
 }

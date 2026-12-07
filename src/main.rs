@@ -79,6 +79,12 @@ enum Command {
             help = "The count of the first keys of the tree of height 32 that the ceremony generates, a power of two up to 2^31"
         )]
         leaves: u32,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Also make the validator's VRF tree over slots 0..N, from a seed all operators know; prints its root to stderr"
+        )]
+        vrf_slots: u32,
     },
     #[command(about = "Signs a 32-byte message at a leaf and prints the signature")]
     Sign {
@@ -155,8 +161,16 @@ async fn main() {
             };
             serve::serve(&addr, admin.as_deref(), peers, sk, settings).await
         }
-        Command::Dkg { admin, leaves } => {
-            println!("{}", hex::encode(request(&admin, Session::Keygen { leaves }).await))
+        Command::Dkg {
+            admin,
+            leaves,
+            vrf_slots,
+        } => {
+            let reply = request(&admin, Session::Keygen { leaves, vrf_slots }).await;
+            if reply.len() == 64 {
+                eprintln!("vrf_root {}", hex::encode(&reply[32..]));
+            }
+            println!("{}", hex::encode(&reply[..32]))
         }
         Command::Sign {
             admin,
