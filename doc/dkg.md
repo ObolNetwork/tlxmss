@@ -3,6 +3,9 @@
 > [!WARNING]
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
+> [!NOTE]
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over its first $2^k$ keys with public surrogates (Section 3.1), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+
 This note gives the MPC building blocks that the protocol uses, and a toy example for understanding.
 
 ## 1. Building blocks
