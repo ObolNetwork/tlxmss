@@ -6,6 +6,8 @@
 //! - A dropped channel sends an abort frame to its members, in place of the disconnection of the leanSPHINCS prototype.
 //! - A receive on the channel then fails after the frames that arrived before the abort frame.
 //! - The reader ignores an abort frame for a channel that it does not know yet.
+//! - For benchmarks, `THLX_UPLOAD_MBPS` and `THLX_RTT_MS` emulate this operator's link: one upload rate shared by all
+//!   its peers, and a one-way delay of half the RTT on each frame. Unset, frames go out as fast as TCP takes them.
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -13,7 +15,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use futures::future::{select_all, try_join_all};
 use primitives::{cast_slice, cast_slice_mut};
@@ -27,6 +30,37 @@ const _: () = assert!(cfg!(target_endian = "little"));
 /// The sender that the read thread uses, and the receiver until a channel takes it.
 type Route = (UnboundedSender<Vec<u64>>, Option<UnboundedReceiver<Vec<u64>>>);
 type Frame = (u64, Vec<u64>);
+
+/// An emulated uplink: the time at which the link is free again, its rate, and the one-way delay.
+struct Link {
+    free_at: Mutex<Instant>,
+    nanos_per_byte: f64,
+    delay: Duration,
+}
+
+impl Link {
+    fn from_env() -> Option<Arc<Link>> {
+        let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        let (mbps, rtt_ms) = (var("THLX_UPLOAD_MBPS"), var("THLX_RTT_MS"));
+        if mbps.is_none() && rtt_ms.is_none() {
+            return None;
+        }
+        info!("emulated link: upload {mbps:?} Mbps, RTT {rtt_ms:?} ms");
+        Some(Arc::new(Link {
+            free_at: Mutex::new(Instant::now()),
+            nanos_per_byte: mbps.map_or(0.0, |m| 8e3 / m),
+            delay: Duration::from_secs_f64(rtt_ms.unwrap_or(0.0) / 2e3),
+        }))
+    }
+
+    /// Reserves the link for `bytes` and returns when they arrive at the peer.
+    fn arrival(&self, bytes: usize) -> Instant {
+        let mut free_at = self.free_at.lock().unwrap();
+        let start = (*free_at).max(Instant::now());
+        *free_at = start + Duration::from_nanos((bytes as f64 * self.nanos_per_byte) as u64);
+        *free_at + self.delay
+    }
+}
 type Routes = Arc<Mutex<Option<HashMap<u64, Route>>>>;
 
 pub struct Network {
@@ -65,6 +99,7 @@ pub fn connect(id: usize, listener: TcpListener, addresses: Vec<String>) -> Arc<
         connected(count);
     }
     let routes: Vec<Routes> = (0..n).map(|_| Arc::new(Mutex::new(Some(HashMap::new())))).collect();
+    let link = Link::from_env();
     let writers = streams
         .into_iter()
         .zip(&routes)
@@ -76,7 +111,14 @@ pub fn connect(id: usize, listener: TcpListener, addresses: Vec<String>) -> Arc<
             let (frames, queue) = unbounded_channel();
             let spawn = |name: &str| thread::Builder::new().name(format!("{name} {j}"));
             spawn("read").spawn(move || read(reader, routes)).unwrap();
-            spawn("write").spawn(move || write(stream, queue)).unwrap();
+            match link.clone() {
+                None => spawn("write").spawn(move || write(stream, queue)).unwrap(),
+                Some(link) => {
+                    let (paced, timed) = mpsc::channel();
+                    spawn("pace").spawn(move || pace(queue, &link, paced)).unwrap();
+                    spawn("write").spawn(move || write_timed(stream, timed)).unwrap()
+                }
+            };
             Some(frames)
         })
         .collect();
@@ -123,6 +165,43 @@ fn write(stream: TcpStream, mut queue: UnboundedReceiver<Frame>) {
             }
             match queue.try_recv() {
                 Ok(next) => frame = next,
+                Err(_) => break,
+            }
+        }
+        if writer.flush().is_err() {
+            return;
+        }
+    }
+}
+
+/// Stamps each frame with its arrival time on the emulated link, so frames queue on the shared uplink without
+/// blocking the senders.
+fn pace(mut queue: UnboundedReceiver<Frame>, link: &Link, paced: mpsc::Sender<(Instant, Frame)>) {
+    while let Some(frame) = queue.blocking_recv() {
+        let bytes = 16 + 8 * frame.1.len();
+        if paced.send((link.arrival(bytes), frame)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Writes each frame at its arrival time. The times of one peer only increase, so a FIFO is enough.
+fn write_timed(stream: TcpStream, timed: mpsc::Receiver<(Instant, Frame)>) {
+    let mut writer = BufWriter::with_capacity(1 << 16, stream);
+    while let Ok((mut at, mut frame)) = timed.recv() {
+        loop {
+            if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                if writer.flush().is_err() {
+                    return;
+                }
+                thread::sleep(wait);
+            }
+            let header = [frame.0, frame.1.len() as u64];
+            if writer.write_all(cast_slice(&header)).is_err() || writer.write_all(cast_slice(&frame.1)).is_err() {
+                return;
+            }
+            match timed.try_recv() {
+                Ok(next) => (at, frame) = next,
                 Err(_) => break,
             }
         }
