@@ -329,12 +329,19 @@ impl Network {
         })
     }
 
+    /// The frames of `tag` from `peer`. A tag has one receiver at a time: once its last receiver is gone, as for the
+    /// announcements of a signer that a client drops and builds again, the tag gets a new queue.
     pub fn receiver(&self, peer: usize, tag: u64) -> UnboundedReceiver<Vec<u64>> {
         let mut routes = self.routes[peer].lock().unwrap();
         let routes = routes
             .as_mut()
             .unwrap_or_else(|| panic!("operator {peer} disconnected"));
-        route(routes, tag).1.take().unwrap()
+        let route = route(routes, tag);
+        if route.1.is_none() && route.0.is_closed() {
+            let (sender, receiver) = unbounded_channel();
+            *route = (sender, Some(receiver));
+        }
+        route.1.take().unwrap()
     }
 
     pub fn send(&self, peer: usize, tag: u64, words: Vec<u64>) {
