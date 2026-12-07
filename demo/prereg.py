@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Pre-registration demo: a dealerless 2-of-3 DKG, then the cluster signs a DV's one-off messages.
+
+Leaf layout (the DV leaf-allocation proposal):
+  leaf 0          proof of possession of the registration (consensus-specs PR #5941)
+  leaf 1          the validator preregistration (EIP-8205)
+  leaves 2..2+N   pre-signed voluntary exits
+  later leaves    duties, by a counter
+
+Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::verify`) and, if importable, with
+py-lean-pq's `xmss_verify`.
+
+The signing roots follow the `pq` branch where it defines them. Two are PROVISIONAL because the spec does not define
+them yet: the proof-of-possession message (a TODO in pq/fork.md) and the exit message (the exit system contract's EIP
+is still "EIPXXXX"). Both are built the same way as the others, under DEMO domains.
+
+Usage: demo/prereg.py [--bin target/release/threshold-lean-xmss] [--leaves 16] [--exits 4] [--dir DIR]
+"""
+
+import argparse
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# Domains. DOMAIN_PREREGISTRATION is from specs/_features/eip8205/beacon-chain.md; DOMAIN_VOLUNTARY_EXIT from phase0.
+DOMAIN_PREREGISTRATION = bytes.fromhex("11000000")
+DOMAIN_VOLUNTARY_EXIT = bytes.fromhex("04000000")
+DOMAIN_POP_DEMO = bytes.fromhex("f0000000")  # PROVISIONAL: no proof-of-possession domain is specified yet
+GENESIS_FORK_VERSION = bytes.fromhex("00000000")
+GENESIS_VALIDATORS_ROOT = bytes(32)  # a devnet would use its own
+
+
+def sha256(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+
+def merkleize(chunks: list[bytes]) -> bytes:
+    """SSZ merkleization of 32-byte chunks, padded to a power of two."""
+    assert all(len(c) == 32 for c in chunks)
+    n = 1
+    while n < len(chunks):
+        n *= 2
+    layer = chunks + [bytes(32)] * (n - len(chunks))
+    while len(layer) > 1:
+        layer = [sha256(layer[i] + layer[i + 1]) for i in range(0, len(layer), 2)]
+    return layer[0]
+
+
+def compute_domain(domain_type: bytes, fork_version: bytes, genesis_validators_root: bytes) -> bytes:
+    fork_data_root = merkleize([fork_version.ljust(32, b"\0"), genesis_validators_root])
+    return domain_type + fork_data_root[:28]
+
+
+def compute_signing_root(object_root: bytes, domain: bytes) -> bytes:
+    return merkleize([object_root, domain])
+
+
+def preregistration_root(pubkey: bytes, withdrawal_credentials: bytes, vrf_root: bytes) -> bytes:
+    """ValidatorPreregistrationRequest {pubkey, withdrawal_credentials, vrf_root}, signed as in EIP-8205's
+    is_valid_preregistration_signature (genesis domain), with the pq branch's vrf_root added."""
+    obj = merkleize([pubkey, withdrawal_credentials, vrf_root])
+    return compute_signing_root(obj, compute_domain(DOMAIN_PREREGISTRATION, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
+
+
+def exit_root(pubkey: bytes) -> bytes:
+    """PROVISIONAL. VoluntaryExitRequest {pubkey} under a genesis-version domain, so a pre-signed exit never expires
+    (as EIP-7044 did for BLS exits)."""
+    obj = merkleize([pubkey])
+    return compute_signing_root(obj, compute_domain(DOMAIN_VOLUNTARY_EXIT, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
+
+
+def pop_root(pubkey: bytes) -> bytes:
+    """PROVISIONAL. The registration's proof of possession: the key signs itself under a demo domain."""
+    return compute_signing_root(merkleize([pubkey]), compute_domain(DOMAIN_POP_DEMO, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
+
+
+def run(cmd: list[str]) -> str:
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"{' '.join(cmd)} failed:\n{out.stderr[-2000:]}")
+    return out.stdout.strip().splitlines()[-1]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default="target/release/threshold-lean-xmss")
+    ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
+    ap.add_argument("--exits", type=int, default=4, help="pre-signed exits, at leaves 2..")
+    ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
+    ap.add_argument("--port", type=int, default=47560)
+    a = ap.parse_args()
+    assert a.leaves & (a.leaves - 1) == 0 and 2 + a.exits <= a.leaves
+
+    try:
+        import py_lean_pq
+    except ImportError:
+        py_lean_pq = None
+        print("py-lean-pq not importable: checking with the CLI verifier only")
+
+    d = a.dir or tempfile.mkdtemp(prefix="thlx-demo-")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    ports = [a.port + i for i in range(3)]
+    admin = f"127.0.0.1:{a.port + 100}"
+    procs = []
+    try:
+        for i, p in enumerate(ports):
+            cmd = [a.bin, "serve", "--addr", f"127.0.0.1:{p}", "--sk", f"{d}/p{i}"]
+            cmd += [x for j, q in enumerate(ports) if j != i for x in ("--peers", f"127.0.0.1:{q}")]
+            if i == 0:
+                cmd += ["--admin", admin]
+            procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(f"{d}/p{i}.log", "w")))
+        time.sleep(2)
+
+        t0 = time.time()
+        pk = bytes.fromhex(run([a.bin, "dkg", "--admin", admin, "--leaves", str(a.leaves)]))
+        print(f"DKG 2-of-3, {a.leaves} leaves: {time.time() - t0:.1f} s, pubkey {pk.hex()}")
+
+        withdrawal_credentials = bytes.fromhex("02" + "00" * 11) + bytes.fromhex("ab" * 20)  # demo 0x02 address
+        vrf_root = bytes(32)  # PLACEHOLDER: a DV's VRF key is a separate open question
+        plan = [(0, "proof of possession (provisional)", pop_root(pk)),
+                (1, "preregistration", preregistration_root(pk, withdrawal_credentials, vrf_root))]
+        plan += [(2 + k, f"exit {k + 1} (provisional)", exit_root(pk)) for k in range(a.exits)]
+
+        ok = True
+        for leaf, what, msg in plan:
+            t0 = time.time()
+            sig = bytes.fromhex(run([a.bin, "sign", "--admin", admin, "--leaf", str(leaf), "--msg", msg.hex()]))
+            ms = (time.time() - t0) * 1000
+            cli = run([a.bin, "verify", "--pk", pk.hex(), "--msg", msg.hex(), "--sig", sig.hex()]) == "true"
+            py = None
+            if py_lean_pq:
+                try:
+                    py_lean_pq.xmss_verify(pk, msg, sig)
+                    py = True
+                except Exception:
+                    py = False
+            ok &= cli and py is not False and len(sig) == 1556
+            print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
+
+        # A used leaf must refuse another message.
+        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 32], capture_output=True, text=True)
+        refused = clash.returncode != 0 or "another message" in (clash.stdout + clash.stderr)
+        print(f"second message at leaf 1 refused: {refused}")
+        ok &= refused
+        print("PASS" if ok else "FAIL")
+        sys.exit(0 if ok else 1)
+    finally:
+        for p in procs:
+            p.send_signal(signal.SIGTERM)
+        for p in procs:
+            p.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()
