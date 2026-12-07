@@ -2,7 +2,7 @@
 """Pre-registration demo: a dealerless 2-of-3 DKG, then the cluster signs a DV's one-off messages.
 
 Leaf layout (the DV leaf-allocation proposal):
-  leaf 0          proof of possession of the registration (consensus-specs PR #5941)
+  leaf 0          EIP-8483 proof of possession (consensus-specs PR #5941); also emits the registration calldata
   leaf 1          the validator preregistration (EIP-8205)
   leaves 2..2+N   pre-signed voluntary exits
   later leaves    duties, by a counter
@@ -30,7 +30,6 @@ import time
 # Domains. DOMAIN_PREREGISTRATION is from specs/_features/eip8205/beacon-chain.md; DOMAIN_VOLUNTARY_EXIT from phase0.
 DOMAIN_PREREGISTRATION = bytes.fromhex("11000000")
 DOMAIN_VOLUNTARY_EXIT = bytes.fromhex("04000000")
-DOMAIN_POP_DEMO = bytes.fromhex("f0000000")  # PROVISIONAL: no proof-of-possession domain is specified yet
 GENESIS_FORK_VERSION = bytes.fromhex("00000000")
 GENESIS_VALIDATORS_ROOT = bytes(32)  # a devnet would use its own
 
@@ -74,9 +73,20 @@ def exit_root(pubkey: bytes) -> bytes:
     return compute_signing_root(obj, compute_domain(DOMAIN_VOLUNTARY_EXIT, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
 
 
-def pop_root(pubkey: bytes) -> bytes:
-    """PROVISIONAL. The registration's proof of possession: the key signs itself under a demo domain."""
-    return compute_signing_root(merkleize([pubkey]), compute_domain(DOMAIN_POP_DEMO, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
+def keccak256(b: bytes) -> bytes:
+    try:
+        from Crypto.Hash import keccak  # pycryptodome
+    except ImportError:
+        sys.exit("the EIP-8483 proof of possession needs Keccak-256: pip install pycryptodome")
+    return keccak.new(digest_bits=256, data=b).digest()
+
+
+def pop_root(xmss_pubkey: bytes, bls_pubkey: bytes, chain_id: int) -> bytes:
+    """EIP-8483's proof of possession (ethereum/EIPs edba685d; sys-asm#60): leaf 0 signs
+    keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey), with
+    POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). Checked against the contract's vectors."""
+    domain = keccak256(b"leanXMSS registration proof of possession v1")
+    return keccak256(domain + chain_id.to_bytes(32, "big") + bls_pubkey + xmss_pubkey)
 
 
 def run(cmd: list[str]) -> str:
@@ -91,6 +101,8 @@ def main() -> None:
     ap.add_argument("--bin", default="target/release/tlxmss")
     ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
     ap.add_argument("--exits", type=int, default=4, help="pre-signed exits, at leaves 2..")
+    ap.add_argument("--bls-pubkey", default="0x" + "aa" * 48, help="the DV's BLS validator pubkey, for EIP-8483")
+    ap.add_argument("--chain-id", type=int, default=0x7A69, help="the chain the registration is for")
     ap.add_argument("--vrf-slots", type=int, default=1 << 16, help="the VRF tree covers slots 0..N")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
     ap.add_argument("--port", type=int, default=47560)
@@ -141,7 +153,9 @@ def main() -> None:
         print(f"  one VRF seed at all operators, root and slot-7 proof check with py-lean-pq: {vrf_ok}")
 
         withdrawal_credentials = bytes.fromhex("02" + "00" * 11) + bytes.fromhex("ab" * 20)  # demo 0x02 address
-        plan = [(0, "proof of possession (provisional)", pop_root(pk)),
+        bls_pubkey = bytes.fromhex(a.bls_pubkey.removeprefix("0x"))
+        assert len(bls_pubkey) == 48, "--bls-pubkey is 48 bytes"
+        plan = [(0, "EIP-8483 proof of possession", pop_root(pk, bls_pubkey, a.chain_id)),
                 (1, "preregistration", preregistration_root(pk, withdrawal_credentials, vrf_root))]
         plan += [(2 + k, f"exit {k + 1} (provisional)", exit_root(pk)) for k in range(a.exits)]
 
@@ -159,6 +173,10 @@ def main() -> None:
                 except Exception:
                     py = False
             ok &= cli and py is not False and len(sig) == 1556
+            if leaf == 0:
+                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (1,668 B).
+                calldata = bls_pubkey + pk + vrf_root + sig
+                open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
 
         # A used leaf must refuse another message.
@@ -166,6 +184,7 @@ def main() -> None:
         refused = clash.returncode != 0 or "another message" in (clash.stdout + clash.stderr)
         print(f"second message at leaf 1 refused: {refused}")
         ok &= refused
+        print(f"EIP-8483 registration calldata ({len(calldata)} B, chain {a.chain_id}): {d}/eip8483-registration.calldata")
         print("PASS" if ok else "FAIL")
         sys.exit(0 if ok else 1)
     finally:
