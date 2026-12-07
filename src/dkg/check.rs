@@ -418,12 +418,9 @@ async fn de_linearization(
 ) -> Result<(Slices, Shamir, Vec<Vec<u64>>), String> {
     let length = slice_length(tuples.x[0].len());
     let coins = (SLICES * length).next_power_of_two().trailing_zeros() as usize;
-    let inputs = tuples
-        .inputs
-        .iter()
-        .map(|inputs| inputs.len().next_multiple_of(LANES))
-        .max()
-        .unwrap_or(0);
+    // The corrections of the views, a public count, so all operators draw the same count of coins.
+    let inputs = tuples.input_words.next_multiple_of(LANES);
+    assert!(tuples.inputs.iter().all(|own| own.len() <= tuples.input_words));
     let view_bits = 64 * (tuples.x[0].len() + inputs) + 2 * 128 * (halvings(length) + 1);
     let weights = view_bits.next_power_of_two().trailing_zeros() as usize;
     let values = party.coin(channel, coins + weights).await?;
@@ -919,6 +916,7 @@ mod tests {
             z: vec![z],
             views: vec![],
             inputs: vec![],
+            input_words: 0,
         };
         (tuples, slices)
     }

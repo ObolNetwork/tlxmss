@@ -247,19 +247,26 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     use crate::dealer;
     use crate::node::net;
     use crate::node::store::tests::{TempDir, temp_dirs};
+    use crate::prawns::Group;
     use crate::signer::{KeyShare, ThresholdSigner};
     use crate::steps::*;
 
     /// Key shares of 8 dealt keys at `t`-of-`(2t - 1)`, from their directories.
     fn dealt(t: usize) -> Vec<TempDir> {
-        let dirs = temp_dirs(2 * t - 1);
-        dealer::keygen(&dirs, 8, &mut StdRng::from_os_rng());
+        dealt_shape(2 * t - 1, t)
+    }
+
+    /// Key shares of 8 dealt keys at `t`-of-`n`, from their directories.
+    fn dealt_shape(n: usize, t: usize) -> Vec<TempDir> {
+        let (dirs, group, rng) = (temp_dirs(n), Group::shape(n, t).unwrap(), &mut StdRng::from_os_rng());
+        let (all_seeds, k_ij) = dealer::secrets(&group, rng);
+        dealer::deal(&dirs, &group, rng.random(), &all_seeds, &k_ij, 8);
         dirs
     }
 
@@ -293,10 +300,9 @@ mod tests {
     }
 
     #[test]
-    fn the_steps_give_the_signature_of_the_networked_signer_at_2_of_3_and_3_of_5() {
-        for t in [2, 3] {
-            let dirs = dealt(t);
-            let n = 2 * t - 1;
+    fn the_steps_give_the_signature_of_the_networked_signer_at_2_of_3_3_of_5_and_3_of_4() {
+        for (n, t) in [(3, 2), (5, 3), (4, 3)] {
+            let dirs = dealt_shape(n, t);
             let signers = steps(&dirs, "step-records");
             let networked: Vec<ThresholdSigner> = dirs
                 .iter()
@@ -316,7 +322,7 @@ mod tests {
                     .submit_with_quorum(leaf, root, &quorum)
                     .wait()
                     .unwrap();
-                assert_eq!(signature, expected, "t = {t}, leaf {leaf}");
+                assert_eq!(signature, expected, "{t}-of-{n}, leaf {leaf}");
             }
         }
     }

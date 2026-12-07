@@ -1088,8 +1088,9 @@ deviation aborts.
   $\lvert D \rvert \le 2t - n - 1$, which is $1 = m$ at 3-of-4. Two quorums of 3 among 4 share two operators, one of
   them honest, and its record of the leaf stops a second message. So 3-of-4 needs no agreement layer for its
   unforgeability bound; see [`sign.md`, 4](sign.md#4-security).
-- The acknowledgements of the proof of concept use $f = \lfloor (n-1)/2 \rfloor$, which is $n/2$ at odd $n$ as before,
-  and $1$ with $Q = 3$ at 3-of-4.
+- The acknowledgements of the proof of concept keep $f = \lfloor n/2 \rfloor$, so $Q = 4$ at 3-of-4. With $Q = 3$, a
+  coalition of $t - 1 = 2$, the bound after the MPC keys are erased, could certify two messages at one leaf with two
+  different honest operators.
 
 ### 4.6 Traffic and time at 3-of-4
 
