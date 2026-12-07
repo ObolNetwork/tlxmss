@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use std::{io, thread};
 
-use clap::{ArgGroup, Parser};
+use clap::Parser;
 use dkg::mpc::LANES;
 use dkg::mpc::reshare::Reshare;
 use dkg::{BATCH_SIZE, Settings};
@@ -76,19 +76,13 @@ enum Command {
         )]
         time_limit: u64,
     },
-    #[command(about = "Generates the key and its top tree, or one bottom tree, and prints the public key")]
-    #[command(group = ArgGroup::new("tree").required(true).args(["top", "bottom"]))]
+    #[command(about = "Generates the key and its tree of the first keys, and prints the public key")]
     Dkg {
         #[arg(long, help = "The admin host:port of an operator")]
         admin: String,
-        #[arg(long, help = "Generates the key and its top tree")]
-        top: bool,
-        #[arg(long, help = "Generates the bottom tree with this index")]
-        bottom: Option<u32>,
         #[arg(
             long,
-            default_value_t = wots::KEYS as u32,
-            help = "The count of the first keys of the tree that the ceremony generates, a power of two"
+            help = "The count of the first keys of the tree of height 32 that the ceremony generates, a power of two up to 2^31"
         )]
         leaves: u32,
     },
@@ -96,10 +90,7 @@ enum Command {
     Sign {
         #[arg(long, help = "The admin host:port of an operator")]
         admin: String,
-        #[arg(
-            long,
-            help = "The leaf index, bottom tree index times 65536 plus the leaf in that tree"
-        )]
+        #[arg(long, help = "The leaf index, below the count of the keys of the ceremony")]
         leaf: u32,
         #[arg(
             long,
@@ -109,7 +100,7 @@ enum Command {
         #[arg(long, help = "The 32-byte message in hex")]
         msg: Hex,
     },
-    #[command(about = "Verifies a signature with the plain leanXMSS verifier")]
+    #[command(about = "Verifies a signature with the unmodified leanXMSS verifier of leanVM")]
     Verify {
         #[arg(long, help = "The public key in hex")]
         pk: Hex,
@@ -170,14 +161,8 @@ async fn main() {
             };
             serve::serve(&addr, admin.as_deref(), peers, sk, settings).await
         }
-        Command::Dkg {
-            admin, bottom, leaves, ..
-        } => {
-            let session = match bottom {
-                None => Session::KeygenTop { leaves },
-                Some(bottom) => Session::KeygenBottom { bottom, leaves },
-            };
-            println!("{}", hex::encode(request(&admin, session).await))
+        Command::Dkg { admin, leaves } => {
+            println!("{}", hex::encode(request(&admin, Session::Keygen { leaves }).await))
         }
         Command::Sign {
             admin,

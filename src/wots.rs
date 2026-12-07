@@ -1,22 +1,22 @@
-//! This module implements the leanXMSS signature of [EIP-8450], from leanVM [`lean_xmss`].
+//! This module implements the leanXMSS signature of [EIP-8450], from leanVM [`lean_xmss`]: one XMSS tree of height
+//! `LOG_LIFETIME = 32` over WOTS+C keys of `V = 64` chains.
 //!
-//! - `pp` is the public parameter `P`, and `e` is the index of a one-time key in its layer.
-//! - `Layer::Bottom` signs messages and `Layer::Top` signs the roots of the bottom trees. Their discriminants are the
-//!   leanVM layer indices.
-//! - `levels` also builds a tree of the first keys only, with a surrogate node beside each node above them. leanXMSS of
-//!   leanVM has full trees only, and `doc/dkg.md`, Section 3.1, describes this addition.
+//! - `pp` is the public parameter `P`, and `e` is the leaf index of a one-time key.
+//! - `levels` builds a tree of the first `2^k` keys only, with a public surrogate node beside each node above them.
+//!   `doc/dkg.md`, Section 3.1, describes this addition. leanVM has its own pruned keys, whose `P` and surrogates are
+//!   hashes of the secret seed; a threshold key has no such seed, so its surrogates are hashes of `P` alone. Only
+//!   `lean_xmss::verify` under `root || P` has to accept the signatures.
 //! - The randomizer search of `wots_sign` takes a value of the threshold PRF that a quorum opens, in place of the seed.
 //!
 //! [EIP-8450]: https://eips.ethereum.org/EIPS/eip-8450
-//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss
 
 use std::array::from_fn;
 
-pub use ::lean_xmss::internals::{
-    CHAIN_LEN, Digest, LAYER_HEIGHT, TWEAK_CHAIN, V, address, chain, layer_hi, layer_index, tweak,
-};
+pub use ::lean_xmss::internals::{CHAIN_LEN, Digest, TWEAK_CHAIN, V, address, chain, tweak};
 use ::lean_xmss::internals::{RANDOMIZER_LEN, TWEAK_MSG, codeword, hasher, message_digest};
-use ::lean_xmss::{LeafIndex, LeanXmssPublicKey, LeanXmssSignature, SIG_SIZE};
+pub use ::lean_xmss::{LOG_LIFETIME, Message};
+use ::lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
 use tracing::instrument;
 
 pub(crate) use self::lean_xmss::{TWEAK_PRF, TWEAK_RANDOMIZER, wots_leaf_hash};
@@ -24,40 +24,37 @@ use self::lean_xmss::{least_trial, node, th_digests};
 
 mod lean_xmss;
 
-pub const KEYS: usize = 1 << LAYER_HEIGHT;
-/// One layer signature, the half of a leanXMSS signature after the leaf index.
-pub const LAYER_SIG_SIZE: usize = (SIG_SIZE - size_of::<LeafIndex>()) / 2;
-/// The tweak kind of a surrogate node. It is `TWEAK_SURROGATE` of the pruned keys of leanSPHINCS in [`hash.rs`], and
-/// no leanXMSS hash uses it.
-///
-/// [`hash.rs`]: https://github.com/leanEthereum/leanVM/blob/1acdff19dffcaaf1642e88a9e9b522b415425168/crates/signatures/src/lean_sphincs/hash.rs
+/// The most keys of a ceremony, the largest power of two in a `u32`. The tree has `2^32` leaf indices.
+pub const MAX_KEYS: u32 = 1 << 31;
+
+/// The tweak kind of a surrogate node of a threshold key. No leanXMSS hash of leanVM uses it: upstream uses 0, 1, 2, 3,
+/// 5, 6 (its own surrogates, a hash of the secret seed), 7 and 12. A test checks this.
 pub const TWEAK_SURROGATE: u8 = 13;
 
 pub fn xor(a: Digest, b: Digest) -> Digest {
     from_fn(|i| a[i] ^ b[i])
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Layer {
-    Bottom,
-    Top,
+/// The input of the threshold PRF for position `position` of chain `chain` of key `e`. It is an input of `F`, under its
+/// own tag block, and no input of `Th`.
+pub fn prf_address(e: u32, chain: usize, position: usize) -> Digest {
+    address(&tweak(TWEAK_PRF, chain as u32, e).step(position))
 }
 
-pub fn layer_address(kind: u8, layer: Layer, hi: u32, e: u32, step: usize) -> Digest {
-    address(&tweak(kind, layer_hi(layer as usize, hi), e).step(step))
+/// The input `A_rnd(e)` of the threshold PRF for the randomizer of key `e`, at step 0, or the address of its
+/// commitment at step 1.
+pub fn randomizer_address(e: u32, step: usize) -> Digest {
+    address(&tweak(TWEAK_RANDOMIZER, 0, e).step(step))
 }
 
-pub fn prf_address(layer: Layer, e: u32, chain: usize, position: usize) -> Digest {
-    layer_address(TWEAK_PRF, layer, chain as u32, e, position)
-}
-
-/// The commitment `c_e` of key `e` of a layer to the randomizer value `F(A_rnd(e))`. It hashes the
-/// value at `A_rnd(e)` with step 1, which no leanXMSS hash uses.
-pub fn commitment(pp: &Digest, layer: Layer, e: u32, value: Digest) -> Digest {
-    let address = tweak(TWEAK_RANDOMIZER, layer_hi(layer as usize, 0), e).step(1);
+/// The commitment `c_e` of key `e` to the randomizer value `F(A_rnd(e))`. It hashes the value at `A_rnd(e)` with step
+/// 1, which no leanXMSS hash uses: upstream hashes `TWEAK_RANDOMIZER` only at step 0.
+pub fn commitment(pp: &Digest, e: u32, value: Digest) -> Digest {
+    let address = tweak(TWEAK_RANDOMIZER, 0, e).step(1);
     th_digests(pp, &address, &[value, 0u128.to_le_bytes()])
 }
 
+/// Verifies with the unmodified leanVM verifier, from the bytes of the public key and of the signature.
 #[instrument(skip_all)]
 pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     let (Ok(public_key), Ok(message), Ok(signature)) =
@@ -72,79 +69,74 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     ::lean_xmss::verify(&public_key, message, &signature)
 }
 
-/// The surrogate of node `j` at `level`, which takes the place of a subtree with no keys.
+/// The surrogate of node `j` at `level`, which takes the place of a subtree with no keys: `Th(P, (TWEAK_SURROGATE,
+/// level, j), empty)`. It is public, a hash of `P` alone.
 ///
-/// It follows the surrogate nodes of `key_gen_from_seed` of leanSPHINCS in [`scheme.rs`], with these differences.
+/// It follows the surrogate nodes of leanVM in [`tree.rs`], with these differences.
 ///
-/// - leanSPHINCS hashes the master secret, which no operator holds. This function hashes no input.
-/// - leanSPHINCS uses the address `(TWEAK_SURROGATE, level, 0)`. This address also has the layer and the node `j`.
-/// - leanSPHINCS selects the kept subtree by the bits of the public parameter. `levels` keeps the first keys.
+/// - leanVM hashes the scheme seed, which no operator holds. This function hashes no input.
+/// - leanVM uses the tweak kind 6. This function uses `TWEAK_SURROGATE`.
+/// - leanVM keeps any range of leaves. `levels` keeps the first `2^k` keys.
 ///
-/// [`scheme.rs`]: https://github.com/leanEthereum/leanVM/blob/1acdff19dffcaaf1642e88a9e9b522b415425168/crates/signatures/src/lean_sphincs/scheme.rs
-pub fn surrogate(pp: &Digest, layer: Layer, level: usize, j: u32) -> Digest {
-    th_digests(
-        pp,
-        &tweak(TWEAK_SURROGATE, layer_hi(layer as usize, level as u32), j),
-        &[],
-    )
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/tree.rs
+pub fn surrogate(pp: &Digest, level: usize, j: u32) -> Digest {
+    th_digests(pp, &tweak(TWEAK_SURROGATE, level as u32, j), &[])
 }
 
-/// This function follows `LayerTree::build` of [`tree.rs`] for the first keys of a tree, a power of two.
+/// The Merkle levels of the tree of the first keys, a power of two, from the leaves to the root. It follows `levels`
+/// of [`tree.rs`].
 ///
 /// A level above the keys holds its node and then the surrogate beside it, so `path` reads each level in one way.
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/tree.rs
-pub fn levels(pp: &Digest, layer: Layer, index: u32, leaves: Vec<Digest>) -> Vec<Vec<Digest>> {
-    assert!(leaves.len().is_power_of_two() && leaves.len() <= KEYS);
-    let first = index << LAYER_HEIGHT;
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/tree.rs
+pub fn levels(pp: &Digest, leaves: Vec<Digest>) -> Vec<Vec<Digest>> {
+    assert!(leaves.len().is_power_of_two() && leaves.len() <= MAX_KEYS as usize);
     let mut levels: Vec<Vec<Digest>> = vec![leaves];
-    for level in 1..=LAYER_HEIGHT {
+    for level in 1..=LOG_LIFETIME {
         let below = &mut levels[level - 1];
         if below.len() == 1 {
-            below.push(surrogate(pp, layer, level - 1, first >> (level - 1) | 1));
+            below.push(surrogate(pp, level - 1, 1));
         }
-        let up = below.as_chunks().0.iter().zip(first >> level..);
-        let up = up
-            .map(|(children, j)| node(pp, layer as usize, level, j, children))
-            .collect();
+        let up = below.as_chunks().0.iter().zip(0..);
+        let up = up.map(|(children, j)| node(pp, level, j, children)).collect();
         levels.push(up);
     }
     levels
 }
 
-/// This function follows `LayerTree::path` of [`tree.rs`].
+/// The authentication path of key `k`, the sibling at each level from the leaf up. It follows `Tree::path` of
+/// [`tree.rs`].
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/tree.rs
 #[cfg(test)]
 pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
-    (0..LAYER_HEIGHT)
+    (0..LOG_LIFETIME)
         .flat_map(|level| levels[level][(k >> level) ^ 1])
         .collect()
 }
 
-/// This function follows `wots_sign` of [`wots.rs`].
+/// This function follows `wots_sign` of [`wots.rs`]. It gives the randomizer and the chain values, the bytes of a
+/// signature between the leaf index and the path.
 ///
-/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss/src/wots.rs
+/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/wots.rs
 pub async fn wots_sign(
     pp: &Digest,
     secret: &[u8],
-    layer: Layer,
     e: u32,
-    message: &[u8],
+    message: &Message,
     reveal: impl AsyncFnOnce(&[usize; V]) -> Result<Vec<Digest>, String>,
 ) -> Result<Vec<u8>, String> {
-    let layer = layer as usize;
     let base = {
-        let mut hasher = hasher(pp, &tweak(TWEAK_RANDOMIZER, layer_hi(layer, 0), e));
+        let mut hasher = hasher(pp, &tweak(TWEAK_RANDOMIZER, 0, e));
         hasher.update(secret).update(message);
         u128::from_le_bytes(hasher.finalize()[..RANDOMIZER_LEN].try_into().unwrap())
     };
-    let address = address(&tweak(TWEAK_MSG, layer_hi(layer, 0), e));
+    let address = address(&tweak(TWEAK_MSG, 0, e));
     let input = [pp.as_slice(), &address, message, &[0; RANDOMIZER_LEN]].concat();
     let randomizer = base
         .wrapping_add(u128::from(least_trial(&input, base).ok_or_else(no_codeword)?))
         .to_le_bytes();
-    let x = codeword(&message_digest(pp, layer, e, &randomizer, message)).ok_or_else(no_codeword)?;
+    let x = codeword(&message_digest(pp, e, &randomizer, message)).ok_or_else(no_codeword)?;
     let values = reveal(&x.map(usize::from)).await?;
     Ok([randomizer.to_vec(), values.concat()].concat())
 }
@@ -155,24 +147,16 @@ fn no_codeword() -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use ::lean_xmss::internals::{TWEAK_LEAF, TWEAK_NODE, sig_bottom};
-    use keccak256::path_fold;
+    use ::lean_xmss::internals::{TWEAK_LEAF, TWEAK_NODE};
+    use ::lean_xmss::{PUB_KEY_SIZE, SIG_SIZE};
 
+    use super::lean_xmss::{TWEAK_PARAMETER, TWEAK_SURROGATE as UPSTREAM_SURROGATE};
     use crate::wots::*;
 
-    pub fn layer_root(pp: &Digest, layer: Layer, e: u32, message: &[u8], signature: &[u8]) -> Option<Digest> {
-        // leanVM builds a `LayerSignature` only from the bytes of a full signature, so the layer
-        // signature takes the place of the bottom layer in a zero signature.
-        let mut bytes = [0; SIG_SIZE];
-        bytes[size_of::<LeafIndex>()..][..LAYER_SIG_SIZE].copy_from_slice(signature);
-        let signature = LeanXmssSignature::from_bytes(&bytes);
-        ::lean_xmss::internals::layer_root(pp, layer as usize, e, message, sig_bottom(&signature), |_| {})
-            .map(|(_, root)| root)
-    }
-
-    pub fn fold(pp: &Digest, layer: Layer, e: u32, leaf: Digest, path: &[u8]) -> Digest {
-        let node = |level, j, children: &_| node(pp, layer as usize, level, j as u32, children);
-        path_fold(leaf, e as usize, path.as_chunks().0, |_| {}, node)
+    /// The full signature bytes in the layout of leanVM: the leaf index, then the randomizer and the chain values, then
+    /// the path.
+    pub fn signature(e: u32, wots: &[u8], path: &[u8]) -> Vec<u8> {
+        [&e.to_le_bytes()[..], wots, path].concat()
     }
 
     /// The tag blocks of `prawns::tag` rely on this layout of leanVM.
@@ -185,63 +169,88 @@ pub mod tests {
             TWEAK_NODE,
             TWEAK_RANDOMIZER,
             TWEAK_MSG,
+            TWEAK_SURROGATE,
         ];
-        for (kind, layer, step) in kinds
-            .into_iter()
-            .flat_map(|kind| [Layer::Bottom, Layer::Top].map(|layer| (kind, layer)))
-            .flat_map(|(kind, layer)| (0..8).map(move |step| (kind, layer, step)))
-        {
-            let address = layer_address(kind, layer, (1 << 23) - 1, u32::MAX, step);
+        for (kind, step) in kinds.into_iter().flat_map(|kind| (0..8).map(move |step| (kind, step))) {
+            let address = address(&tweak(kind, (1 << 24) - 1, u32::MAX).step(step));
             assert_eq!(address[8..], [0; 8]);
         }
     }
 
+    /// The surrogate tweak kind is none of the kinds of leanVM, and the commitment address `(TWEAK_RANDOMIZER, step 1)`
+    /// is none of the addresses of leanVM, which hashes `TWEAK_RANDOMIZER` only at step 0.
+    #[test]
+    fn the_surrogate_and_commitment_addresses_are_no_upstream_th_address() {
+        let upstream = [
+            TWEAK_PRF,
+            TWEAK_CHAIN,
+            TWEAK_LEAF,
+            TWEAK_NODE,
+            TWEAK_PARAMETER,
+            UPSTREAM_SURROGATE,
+            TWEAK_RANDOMIZER,
+            TWEAK_MSG,
+        ];
+        assert_eq!(upstream, [0, 1, 2, 3, 5, 6, 7, 12]);
+        assert!(!upstream.contains(&TWEAK_SURROGATE) && TWEAK_SURROGATE < 32);
+        // The kind byte holds the step in its top 3 bits, so the commitment's address byte 7 differs from upstream's.
+        let (commitment, upstream) = (randomizer_address(9, 1), address(&tweak(TWEAK_RANDOMIZER, 0, 9)));
+        assert_eq!(
+            (commitment[..7] == upstream[..7], commitment[7] != upstream[7]),
+            (true, true)
+        );
+    }
+
+    /// The path of each key of a small tree, and of 16 keys of a larger one, folds to its root through the surrogates,
+    /// as the copied `node` of leanVM computes it.
     #[test]
     fn the_paths_of_a_tree_of_the_first_keys_fold_to_its_root_through_the_surrogates() {
         let pp = [5; 16];
         let mut all = vec![];
-        for (layer, index) in [(Layer::Bottom, 3), (Layer::Bottom, 4), (Layer::Top, 0)] {
-            let first = index << LAYER_HEIGHT;
-            for height in [0, 1, 4, LAYER_HEIGHT] {
-                let leaves: Vec<Digest> = (0..1u32 << height).map(|k| [k as u8; 16]).collect();
-                let levels = levels(&pp, layer, index, leaves.clone());
-                for (level, nodes) in levels[..LAYER_HEIGHT].iter().enumerate() {
-                    assert_eq!(nodes.len(), (leaves.len() >> level).max(2));
-                    if level >= height {
-                        assert_eq!(nodes[1], surrogate(&pp, layer, level, first >> level | 1));
-                    }
-                }
-                if height == 0 {
-                    all.extend(levels[..LAYER_HEIGHT].iter().map(|nodes| nodes[1]));
-                }
-                // Each leaf of a small tree, and 16 leaves of the full tree.
-                for k in (0..leaves.len()).step_by((leaves.len() / 16).max(1)) {
-                    let root = fold(&pp, layer, first | k as u32, leaves[k], &path(&levels, k));
-                    assert_eq!(vec![root], levels[LAYER_HEIGHT]);
+        for height in [0, 1, 4, 10] {
+            let leaves: Vec<Digest> = (0..1u32 << height).map(|k| [k as u8; 16]).collect();
+            let levels = levels(&pp, leaves.clone());
+            assert_eq!(levels.len(), LOG_LIFETIME + 1);
+            for (level, nodes) in levels[..LOG_LIFETIME].iter().enumerate() {
+                assert_eq!(nodes.len(), (leaves.len() >> level).max(2));
+                if level >= height {
+                    assert_eq!(nodes[1], surrogate(&pp, level, 1));
                 }
             }
+            if height == 0 {
+                all.extend(levels[..LOG_LIFETIME].iter().map(|nodes| nodes[1]));
+            }
+            for k in (0..leaves.len()).step_by((leaves.len() / 16).max(1)) {
+                let path = path(&levels, k);
+                let node = |level, j, children: &_| node(&pp, level, j as u32, children);
+                let root = keccak256::path_fold(leaves[k], k, path.as_chunks().0, |_| {}, node);
+                assert_eq!(vec![root], levels[LOG_LIFETIME]);
+            }
         }
-        // The surrogates of the levels of a tree differ, and they differ from the ones of each other tree and layer.
+        // The surrogates of the levels differ.
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 3 * LAYER_HEIGHT);
+        assert_eq!(all.len(), LOG_LIFETIME);
     }
 
+    /// A one-time signature of a key in the clear, with the path of a tree of 4 keys, passes the leanVM verifier under
+    /// `root || P`, and fails for another message.
     #[tokio::test]
-    async fn signed_layer_leads_to_the_root_of_its_path() {
+    async fn a_signature_of_a_tree_of_the_first_keys_passes_the_upstream_verifier() {
         let pp = [5; 16];
-        let reveal = |i: usize, p: usize| chain(&pp, 0, 9, i, 0, p, [i as u8; 16]);
-        let ends: [Digest; V] = from_fn(|i| reveal(i, CHAIN_LEN - 1));
-        let path: Vec<u8> = (0..LAYER_HEIGHT * 16).map(|b| b as u8).collect();
-        let reveal_all = async |digits: &[usize; V]| Ok((0..V).map(|i| reveal(i, digits[i])).collect());
-        let signature = wots_sign(&pp, &[7; 16], Layer::Bottom, 9, &[3; 32], reveal_all)
-            .await
-            .unwrap();
-        let leaf = wots_leaf_hash(&pp, 0, 9, &ends);
-        let signature = [signature, path.clone()].concat();
-        assert_eq!(
-            layer_root(&pp, Layer::Bottom, 9, &[3; 32], &signature),
-            Some(fold(&pp, Layer::Bottom, 9, leaf, &path))
-        );
+        let start = |e: u32, i: usize| [e as u8 ^ i as u8; 16];
+        let ends = |e: u32| from_fn(|i| chain(&pp, e, i, 0, CHAIN_LEN - 1, start(e, i)));
+        let leaves: Vec<Digest> = (0..4).map(|e| wots_leaf_hash(&pp, e, &ends(e))).collect();
+        let levels = levels(&pp, leaves);
+        let pk = [levels[LOG_LIFETIME][0], pp].concat();
+        for (e, message) in [(0, [3; 32]), (3, [4; 32])] {
+            let reveal =
+                async |digits: &[usize; V]| Ok((0..V).map(|i| chain(&pp, e, i, 0, digits[i], start(e, i))).collect());
+            let wots = wots_sign(&pp, &[7; 16], e, &message, reveal).await.unwrap();
+            let signature = signature(e, &wots, &path(&levels, e as usize));
+            assert_eq!((pk.len(), signature.len()), (PUB_KEY_SIZE, SIG_SIZE));
+            assert!(verify(&pk, &message, &signature));
+            assert!(!verify(&pk, &[9; 32], &signature));
+        }
     }
 }

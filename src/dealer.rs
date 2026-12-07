@@ -5,19 +5,17 @@
 use std::array::from_fn;
 use std::path::Path;
 
-use futures::executor::block_on;
 use rand::{CryptoRng, Rng};
 
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Key, Operator, prf};
-use crate::wots::{self, Digest, KEYS, LAYER_HEIGHT, Layer, TWEAK_RANDOMIZER, V, layer_address, prf_address, xor};
+use crate::wots::{self, Digest, LOG_LIFETIME, MAX_KEYS, V, prf_address, randomizer_address, xor};
 
-/// The WOTS key generation for the one-time keys `keys` of a layer, in the clear from the seeds of all terms. It gives
-/// the leaves, the rows of `cpk` and the commitments that a ceremony opens.
+/// The WOTS key generation for the one-time keys `keys`, in the clear from the seeds of all terms. It gives the
+/// leaves, the rows of `cpk` and the commitments that a ceremony opens.
 pub fn keygen_wots(
     all_seeds: &[Key],
     public_parameter: Digest,
-    layer: Layer,
     keys: &[u32],
 ) -> (Vec<Digest>, Vec<ChainRow>, Vec<Digest>) {
     let f = |x: Digest| prf(all_seeds, x);
@@ -25,8 +23,8 @@ pub fn keygen_wots(
         .iter()
         .flat_map(|&e| (0..V).map(move |chain| (e, chain)))
         .map(|(e, chain)| {
-            let [start, mask_1, mask_2] = from_fn(|position| f(prf_address(layer, e, chain, position)));
-            let step = |from, value| wots::chain(&public_parameter, layer as usize, e, chain, from, 1, value);
+            let [start, mask_1, mask_2] = from_fn(|position| f(prf_address(e, chain, position)));
+            let step = |from, value| wots::chain(&public_parameter, e, chain, from, 1, value);
             let value_1 = step(0, start);
             let value_2 = step(1, value_1);
             [xor(value_1, mask_1), xor(value_2, mask_2), step(2, value_2)]
@@ -35,92 +33,42 @@ pub fn keygen_wots(
     let leaves = cpk
         .chunks(V)
         .zip(keys)
-        .map(|(cpk, &e)| {
-            let ends = from_fn(|chain| cpk[chain][2]);
-            wots::wots_leaf_hash(&public_parameter, layer as usize, e, &ends)
-        })
+        .map(|(cpk, &e)| wots::wots_leaf_hash(&public_parameter, e, &from_fn(|chain| cpk[chain][2])))
         .collect();
     let commitments = keys
         .iter()
-        .map(|&e| {
-            let value = f(layer_address(TWEAK_RANDOMIZER, layer, 0, e, 0));
-            wots::commitment(&public_parameter, layer, e, value)
-        })
+        .map(|&e| wots::commitment(&public_parameter, e, f(randomizer_address(e, 0))))
         .collect();
     (leaves, cpk, commitments)
 }
 
-/// The signature of the root of bottom tree `bottom` with its top key.
-fn top_signature(all_seeds: &[Key], public_parameter: Digest, bottom: u32, root: Digest) -> Vec<u8> {
-    let secret = prf(all_seeds, layer_address(TWEAK_RANDOMIZER, Layer::Top, 0, bottom, 0));
-    let reveal = async |digits: &[usize; V]| {
-        let value = |chain: usize| {
-            let start = prf(all_seeds, prf_address(Layer::Top, bottom, chain, 0));
-            wots::chain(
-                &public_parameter,
-                Layer::Top as usize,
-                bottom,
-                chain,
-                0,
-                digits[chain],
-                start,
-            )
-        };
-        Ok((0..V).map(value).collect())
-    };
-    block_on(wots::wots_sign(
-        &public_parameter,
-        &secret,
-        Layer::Top,
-        bottom,
-        &root,
-        reveal,
-    ))
-    .unwrap()
-}
-
 /// Writes the signing setup of operator `i` to `dirs[i]`, for the first `leaves` keys of the key with these secrets.
-///
-/// - The keys fill the bottom trees in order. The last tree has the next power of two of its count of keys.
-/// - The top tree has one key for each bottom tree, up to the next power of two.
+/// The tree has the next power of two of `leaves` keys.
 pub fn deal(
     dirs: &[impl AsRef<Path>],
     group: &Group,
     public_parameter: Digest,
     all_seeds: &[Key],
     k_ij: &[Vec<Key>],
-    leaves: u64,
+    leaves: u32,
 ) {
-    assert!(dirs.len() == group.n && (1..=(KEYS as u64).pow(2)).contains(&leaves));
-    let trees = leaves.div_ceil(KEYS as u64) as u32;
-    let top_keys: Vec<u32> = (0..trees.next_power_of_two()).collect();
-    let (top_leaves, ..) = keygen_wots(all_seeds, public_parameter, Layer::Top, &top_keys);
-    let top = wots::levels(&public_parameter, Layer::Top, 0, top_leaves);
-    let pk = [top[LAYER_HEIGHT][0], public_parameter].concat();
+    assert!(dirs.len() == group.n && (1..=MAX_KEYS).contains(&leaves));
+    let keys: Vec<u32> = (0..leaves.next_power_of_two()).collect();
+    let (leaves, cpk, commitments) = keygen_wots(all_seeds, public_parameter, &keys);
+    let levels = wots::levels(&public_parameter, leaves);
+    let pk = [levels[LOG_LIFETIME][0], public_parameter].concat();
+    let tree = Tree::bytes(&levels, &cpk, &commitments);
     for (id, dir) in dirs.iter().enumerate() {
         operator(group, id, public_parameter, all_seeds, k_ij).write(dir.as_ref(), group.t);
+        store::write_tree(dir.as_ref(), &tree);
         store::write_pk(dir.as_ref(), &pk);
-    }
-    for bottom in 0..trees {
-        let count = (leaves - bottom as u64 * KEYS as u64)
-            .min(KEYS as u64)
-            .next_power_of_two() as u32;
-        let keys: Vec<u32> = (0..count).map(|k| bottom << LAYER_HEIGHT | k).collect();
-        let (leaves, cpk, commitments) = keygen_wots(all_seeds, public_parameter, Layer::Bottom, &keys);
-        let levels = wots::levels(&public_parameter, Layer::Bottom, bottom, leaves);
-        let root = levels[LAYER_HEIGHT][0];
-        let signature = top_signature(all_seeds, public_parameter, bottom, root);
-        let top_signature = [signature, wots::path(&top, bottom as usize)].concat();
-        let tree = Tree::bytes(&levels, &cpk, &top_signature, &commitments);
-        dirs.iter()
-            .for_each(|dir| store::write_tree(dir.as_ref(), bottom, &tree));
     }
 }
 
 /// `KeyGen` of PRAWNS for a leanXMSS key of `n = dirs.len()` operators with the first `leaves` keys. The threshold is
 /// `t = (n + 1) / 2`, as in the DKG. It samples the secrets, writes the signing setup of each operator with `deal`, and
 /// drops the secrets.
-pub fn keygen(dirs: &[impl AsRef<Path>], leaves: u64, rng: &mut impl CryptoRng) {
+pub fn keygen(dirs: &[impl AsRef<Path>], leaves: u32, rng: &mut impl CryptoRng) {
     let group = Group::new(dirs.len().div_ceil(2));
     let (all_seeds, k_ij) = secrets(&group, rng);
     deal(dirs, &group, rng.random(), &all_seeds, &k_ij, leaves)
@@ -158,10 +106,6 @@ pub fn secrets(group: &Group, rng: &mut impl CryptoRng) -> (Vec<Key>, Vec<Vec<Ke
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-    use std::time::Instant;
-    use std::{iter, thread};
-
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
@@ -171,8 +115,8 @@ mod tests {
     use crate::prawns::tests::local_networks;
 
     /// `keygen` deals the first `leaves` keys to 3 operators. The quorum of operators 1 and 2 signs at `leaf` from the
-    /// files, in two requests that give one signature. It returns the count of the keys of the tree of `leaf`.
-    fn a_quorum_signs(leaves: u64, leaf: u32) -> usize {
+    /// files, in two requests that give one signature. It returns the count of the keys of the tree.
+    fn a_quorum_signs(leaves: u32, leaf: u32) -> usize {
         let (dirs, message, quorum) = (temp_dirs(3), [3; 32], [1, 2]);
         keygen(&dirs, leaves, &mut StdRng::from_os_rng());
         let verifies = local_networks(2, async |network, _| {
@@ -198,41 +142,11 @@ mod tests {
             })
         });
         assert_eq!(verifies, [true; 3]);
-        Tree::open(&dirs[0], leaf >> LAYER_HEIGHT).keys
+        Tree::open(&dirs[0]).keys
     }
 
     #[test]
-    fn a_quorum_signs_at_the_last_key_of_a_partial_tree_with_the_setup_of_the_dealer() {
+    fn a_quorum_signs_at_the_last_key_of_a_tree_of_the_first_keys_with_the_setup_of_the_dealer() {
         assert_eq!(a_quorum_signs(3, 3), 4);
-    }
-
-    #[test]
-    #[ignore]
-    fn a_quorum_signs_in_the_partial_second_tree_with_the_setup_of_the_dealer() {
-        assert_eq!(a_quorum_signs(KEYS as u64 + 3, KEYS as u32 + 2), 4);
-    }
-
-    /// Times the trusted dealer of the bottom trees for one year of 384 s epochs. A t-of-n group has one seed for each
-    /// set of `t - 1` operators.
-    #[test]
-    #[ignore]
-    fn the_trusted_dealer_deals_one_year_of_bottom_trees_at_3_of_4_and_5_of_7() {
-        let rng = &mut StdRng::from_os_rng();
-        let trees = (365 * 86_400_u32).div_ceil(384 * KEYS as u32);
-        let keys: Vec<u32> = (0..trees << LAYER_HEIGHT).collect();
-        for (t, n) in [(3, 4), (5, 7)] {
-            let terms = (0..1u32 << n).filter(|set| set.count_ones() + 1 == t).count();
-            let all_seeds: Vec<Key> = (0..terms).map(|_| rng.random()).collect();
-            let (chunks, start) = (Mutex::new(keys.chunks(1024)), Instant::now());
-            let deal = |chunk| keygen_wots(&all_seeds, [9; 16], Layer::Bottom, chunk).1.len();
-            let rows: usize = thread::scope(|s| {
-                let workers: Vec<_> = (0..thread::available_parallelism().unwrap().get())
-                    .map(|_| s.spawn(|| iter::from_fn(|| chunks.lock().unwrap().next()).map(deal).sum::<usize>()))
-                    .collect();
-                workers.into_iter().map(|worker| worker.join().unwrap()).sum()
-            });
-            assert_eq!(rows, keys.len() * V);
-            println!("{t}-of-{n}, {terms} seeds, {trees} trees: {:.1?}", start.elapsed());
-        }
     }
 }

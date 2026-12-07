@@ -4,18 +4,24 @@
 //! These copies are a deviation from the rule to never duplicate leanVM code. They hold only the items that no public
 //! leanVM item replaces.
 //!
-//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/f95bc21a4875e10a733f4b2e56f1d4adb81536eb/crates/lean_xmss
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss
 
 use keccak256::RATE;
+use lean_xmss::LeafIndex;
 use lean_xmss::internals::*;
 use tracing::instrument;
 
 // Copied from `hash.rs`.
 pub(crate) const TWEAK_PRF: u8 = 0;
+#[cfg(test)]
+pub(crate) const TWEAK_PARAMETER: u8 = 5;
+/// A pruned key's surrogate nodes: the specification's key, over every leaf, has none.
+#[cfg(test)]
+pub(crate) const TWEAK_SURROGATE: u8 = 6;
 pub(crate) const TWEAK_RANDOMIZER: u8 = 7;
 
 // Copied from `lib.rs`.
-/// Randomizers tried per layer signature.
+/// Randomizers tried per signature.
 pub(crate) const MAX_RANDOMIZER_TRIALS: u64 = 1 << 32;
 
 // Copied from `wots.rs`.
@@ -29,20 +35,24 @@ pub(crate) fn th_digests(pp: &PublicParam, tw: &Tweak, values: &[Digest]) -> Dig
 }
 
 // Copied from `wots.rs`.
-/// The Merkle leaf of a one-time key: `Th` over its `v` chain ends.
-#[rustfmt::skip]
-pub(crate) fn wots_leaf_hash(pp: &PublicParam, layer: usize, e: u32, ends: &[Digest; V]) -> Digest {
-    th_digests(pp, &tweak(TWEAK_LEAF, layer_hi(layer, 0), e), ends)
+/// The address of key `e`'s leaf.
+fn leaf_tweak(e: LeafIndex) -> Tweak {
+    tweak(TWEAK_LEAF, 0, e)
 }
 
 // Copied from `wots.rs`.
-/// Whether the digest `d`, little endian, is a codeword: its digits past the `v`th are
-/// zero, and a two-bit digit being its low bit plus twice its high bit, the others sum
-/// to `T`.
+/// The Merkle leaf of a one-time key: `Th` over its `v` chain ends.
+pub(crate) fn wots_leaf_hash(pp: &PublicParam, e: LeafIndex, ends: &[Digest; V]) -> Digest {
+    th_digests(pp, &leaf_tweak(e), ends)
+}
+
+// Copied from `wots.rs`.
+/// Whether the digest `d`, little endian, is a codeword: a two-bit digit being its low
+/// bit plus twice its high bit, its digits sum to `T`.
 fn is_codeword(d: u128) -> bool {
-    const _: () = assert!(W == 2);
+    const _: () = assert!(W == 2 && W * V == u128::BITS as usize);
     const LOW: u128 = u128::MAX / 3;
-    d >> (W * V) == 0 && (d & LOW).count_ones() + 2 * (d & !LOW).count_ones() == TARGET_SUM as u32
+    (d & LOW).count_ones() + 2 * (d & !LOW).count_ones() == TARGET_SUM as u32
 }
 
 // Copied from `wots.rs`.
@@ -50,7 +60,6 @@ fn is_codeword(d: u128) -> bool {
 /// 16 bytes of `input`, makes its digest a codeword: the least, which keeps one key to one
 /// codeword. Those bytes are zero in `input` and lie in its last block, so the blocks before
 /// are absorbed once and a trial costs one permutation.
-#[rustfmt::skip]
 #[instrument(name = "grind", skip_all)]
 pub(crate) fn least_trial(input: &[u8], base: u128) -> Option<u64> {
     let at = input.len() - RANDOMIZER_LEN;
@@ -71,8 +80,13 @@ pub(crate) fn least_trial(input: &[u8], base: u128) -> Option<u64> {
 }
 
 // Copied from `tree.rs`.
-/// The Merkle parent at `level` and index `j` of `layer`.
-#[rustfmt::skip]
-pub fn node(pp: &PublicParam, layer: usize, level: usize, j: u32, children: &[Digest; 2]) -> Digest {
-    th_digests(pp, &tweak(TWEAK_NODE, layer_hi(layer, level as u32), j), children)
+/// The Merkle parent at `level` and index `j`.
+pub fn node(pp: &PublicParam, level: usize, j: u32, children: &[Digest; 2]) -> Digest {
+    th_digests(pp, &node_tweak(level, j), children)
+}
+
+// Copied from `tree.rs`.
+/// The address of node `j` at `level`.
+fn node_tweak(level: usize, j: u32) -> Tweak {
+    tweak(TWEAK_NODE, level as u32, j)
 }
