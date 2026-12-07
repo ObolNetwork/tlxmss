@@ -108,7 +108,6 @@ pub fn levels(pp: &Digest, leaves: Vec<Digest>) -> Vec<Vec<Digest>> {
 /// [`tree.rs`].
 ///
 /// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/tree.rs
-#[cfg(test)]
 pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
     (0..LOG_LIFETIME)
         .flat_map(|level| levels[level][(k >> level) ^ 1])
