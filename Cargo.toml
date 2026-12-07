@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[lib]
+# The static library links the C ABI of `src/ffi.rs` into a Go (cgo) or C client; see `include/tlxmss.h`.
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 aes = "0.9.4"
 clap = { version = "4.6.7", features = ["derive"] }

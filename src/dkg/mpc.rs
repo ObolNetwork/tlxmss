@@ -557,6 +557,7 @@ pub mod tests {
             SHARED_KEYS,
             prawns::PRF,
             prawns::MASK,
+            prawns::MASK_ROUND1,
             dkg::VOTE,
             dkg::SESSION,
         ];
