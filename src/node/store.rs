@@ -56,19 +56,38 @@ impl Operator {
     }
 
     pub fn load(dir: &Path) -> (Group, Operator) {
-        let bytes = fs::read(prawns(dir, "operator")).unwrap();
-        let group = Group::new(bytes[0] as usize);
-        let held = group.held(bytes[1] as usize).len();
-        let end = 18 + 32 * (held + group.n);
-        assert_eq!(bytes.len(), end, "the file of the operator is not complete");
+        Operator::from_bytes(&fs::read(prawns(dir, "operator")).unwrap()).unwrap()
+    }
+
+    /// The group and the operator from the bytes of [`Operator::bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<(Group, Operator), String> {
+        let incomplete = || "the file of the operator is not complete".to_string();
+        let (&t, &id) = (
+            bytes.first().ok_or_else(incomplete)?,
+            bytes.get(1).ok_or_else(incomplete)?,
+        );
+        if !(1..=16).contains(&t) || id as usize >= 2 * t as usize - 1 {
+            return Err(format!("operator {id} of a group with threshold {t}"));
+        }
+        let group = Group::new(t as usize);
+        let held = group.held(id as usize).len();
+        let end = Operator::size(&group, id as usize);
+        if bytes.len() != end {
+            return Err(incomplete());
+        }
         let keys: Vec<Key> = bytes[18..end].chunks(32).map(|k| k.try_into().unwrap()).collect();
         let operator = Operator {
-            id: bytes[1] as usize,
+            id: id as usize,
             public_parameter: bytes[2..18].try_into().unwrap(),
             sk: keys[..held].to_vec(),
             k_ij: keys[held..].to_vec(),
         };
-        (group, operator)
+        Ok((group, operator))
+    }
+
+    /// The length of [`Operator::bytes`] for operator `id` of `group`.
+    pub fn size(group: &Group, id: usize) -> usize {
+        18 + 32 * (group.held(id).len() + group.n)
     }
 }
 
@@ -96,11 +115,23 @@ pub fn read_vrf_seed(dir: &Path) -> [u8; 32] {
     fs::read(prawns(dir, "vrf_seed")).unwrap().try_into().unwrap()
 }
 
+/// The VRF seed, if the key has one: the trusted dealer writes none.
+pub fn try_read_vrf_seed(dir: &Path) -> Option<[u8; 32]> {
+    fs::read(prawns(dir, "vrf_seed")).ok()?.try_into().ok()
+}
+
 /// The slot count and the root of the VRF tree over slots `0..slots`.
 pub fn write_vrf_root(dir: &Path, slots: u32, root: &[u8; 32]) {
     let file = prawns(dir, "vrf_root");
     create_folder(&file);
     fs::write(file, [&slots.to_le_bytes()[..], root].concat()).unwrap();
+}
+
+/// The slot count and the root of the VRF tree, if the ceremony made one.
+pub fn read_vrf_root(dir: &Path) -> Option<(u32, [u8; 32])> {
+    let bytes = fs::read(prawns(dir, "vrf_root")).ok()?;
+    let slots = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    Some((slots, bytes.get(4..)?.try_into().ok()?))
 }
 
 /// Whether the key exists, which is so when its public key is on disk.
@@ -188,7 +219,6 @@ impl Tree {
         bytes
     }
 
-    #[cfg(test)]
     pub fn root(&self) -> Digest {
         self.read(Tree::rows_offset(self.keys) - 16, 16).try_into().unwrap()
     }

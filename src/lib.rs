@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod dealer;
 pub mod dkg;
+pub mod keystore;
 pub mod node;
 pub mod prawns;
 pub mod wots;
