@@ -188,34 +188,37 @@ fn balance(n: usize, eligible: &[Vec<usize>]) -> Vec<usize> {
 /// The conversion of each signing term of `sign` into the MPC sharing `mpc`, as Section 2.4 of the design note.
 ///
 /// - At `n = 2t - 1` each signing term is an MPC term, so `T*_S = S` and nothing moves.
-/// - Else `T*_S` is `S` less the `t - 1 - m` receivers. The receivers and then the sender are the least loaded
-///   eligible operators, in term order, with the lowest index on a tie.
+/// - Else `T*_S` is `S` less one receiver: a supported shape has `t <= n - m`, so `t - 1 - m <= n - 2m - 1 <= 1`.
+///   `balance` gives each term its receiver among the members of `S`, and its sender among the holders of `S`.
 fn conversion(sign: &Group, mpc: &Group) -> Vec<Conversion> {
+    assert!(
+        sign.t >= mpc.t && sign.t - mpc.t <= 1,
+        "an MPC term and at most one receiver in each signing term"
+    );
+    let moves = sign.t > mpc.t;
+    let members = |set: u32| -> Vec<usize> { (0..sign.n).filter(|&i| set >> i & 1 == 1).collect() };
+    let receivers = match moves {
+        true => balance(sign.n, &sign.terms.iter().map(|&set| members(set)).collect::<Vec<_>>()),
+        false => vec![],
+    };
+    let senders = balance(
+        sign.n,
+        &(0..sign.terms.len()).map(|s| sign.holders(s)).collect::<Vec<_>>(),
+    );
     let position = |set: u32| mpc.terms.iter().position(|&term| term == set);
-    let (mut received, mut sent) = (vec![0; sign.n], vec![0; sign.n]);
     sign.terms
         .iter()
         .enumerate()
         .map(|(s, &set)| {
-            let members: Vec<usize> = (0..sign.n).filter(|&i| set >> i & 1 == 1).collect();
-            let mut receivers = vec![];
-            for _ in 0..(sign.t - 1).saturating_sub(mpc.t - 1) {
-                let free = members.iter().filter(|i| !receivers.contains(*i));
-                let &least = free.min_by_key(|&&i| (received[i], i)).unwrap();
-                received[least] += 1;
-                receivers.push(least);
-            }
-            receivers.sort();
+            let receivers = receivers.get(s).map_or(vec![], |&r| vec![r]);
             let star_set = receivers.iter().fold(set, |star, &i| star & !(1 << i));
             let star = position(star_set).expect("an MPC term in each signing term");
-            let sender = *sign.holders(s).iter().min_by_key(|&&i| (sent[i], i)).unwrap();
-            sent[sender] += 1;
             let masked = (0..mpc.terms.len())
                 .filter(|&k| k != star && mpc.terms[k] & !set == 0)
                 .collect();
             Conversion {
                 star,
-                sender,
+                sender: senders[s],
                 receivers,
                 masked,
             }
@@ -454,7 +457,7 @@ pub type Tamper = fn(&Channel, Vec<Vec<u64>>) -> Vec<Vec<u64>>;
 #[cfg(test)]
 pub type Coins = fn(Vec<F128>) -> Vec<F128>;
 #[cfg(test)]
-pub type Corrections = fn(usize, usize, usize, usize, [u8; 16]) -> [u8; 16];
+pub type Corrections = fn(usize, usize, usize, usize, usize, [u8; 16]) -> [u8; 16];
 
 pub struct Party {
     pub group: MpcGroup,
@@ -482,7 +485,8 @@ pub struct Party {
     #[cfg(test)]
     pub tamper: Tamper,
     /// A test changes each correction `c_S` of `dkg::convert` with this function, as a corrupt holder can. It gets the
-    /// signing term, the receiver (the operator itself for its own copy), the position, the instance and the value.
+    /// operator, the signing term, the receiver (the operator itself for its own copy), the position, the instance and
+    /// the value.
     #[cfg(test)]
     pub corrections: Corrections,
     /// A test makes a corrupt operator accept all view values with this flag.
@@ -522,7 +526,7 @@ impl Party {
             #[cfg(test)]
             tamper: |_, outgoing| outgoing,
             #[cfg(test)]
-            corrections: |_, _, _, _, value| value,
+            corrections: |_, _, _, _, _, value| value,
             #[cfg(test)]
             ignores_views: false,
             #[cfg(test)]
@@ -620,8 +624,8 @@ pub fn xor_into(target: &mut [u64], source: &[u64]) {
 
 #[cfg(test)]
 pub mod tests {
-    use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     use crate::dkg::mpc::open::COPY;
     use crate::dkg::mpc::setup::{COMMIT, DERIVE, SHARED_KEYS};
@@ -753,8 +757,9 @@ pub mod tests {
 
     #[test]
     fn each_pair_and_each_term_goes_to_a_holder_and_the_loads_differ_by_at_most_one() {
-        for t in 1..=6 {
-            let group = MpcGroup::new(Group::new(t));
+        let shapes = (1..=6).map(|t| (2 * t - 1, t)).chain(SHAPES);
+        for (n, t) in shapes {
+            let group = MpcGroup::new(Group::shape(n, t).unwrap());
             let terms = group.terms.len();
             let mut assigned = group.product_pairs.concat();
             assigned.sort();
@@ -771,7 +776,110 @@ pub mod tests {
                 .collect();
             for loads in [pair_loads, owner_loads] {
                 let spread = loads.iter().max().unwrap() - loads.iter().min().unwrap();
-                assert!(spread <= 1, "the loads {loads:?} at t = {t}");
+                assert!(spread <= 1, "the loads {loads:?} at {t}-of-{n}");
+            }
+        }
+    }
+
+    /// The shapes with an MPC sharing of their own, and 2-of-4, whose two sharings coincide at another `n`.
+    const SHAPES: [(usize, usize); 4] = [(4, 3), (4, 2), (6, 4), (6, 3)];
+
+    #[test]
+    fn the_mpc_sharing_has_the_terms_of_m_operators_with_n_minus_m_holders_and_distinct_peer_terms() {
+        for (n, t) in [(3, 2), (5, 3), (7, 4)].into_iter().chain(SHAPES) {
+            let group = MpcGroup::new(Group::shape(n, t).unwrap());
+            let m = (n - 1) / 2;
+            assert_eq!(group.m(), m);
+            assert_eq!(group.coincides(), t - 1 == m);
+            let binomial = |n: usize, k: usize| (0..k).fold(1, |c, i| c * (n - i) / (i + 1));
+            assert_eq!(group.terms.len(), binomial(n, m));
+            assert_eq!(group.sign.terms.len(), binomial(n, t - 1));
+            assert!(group.terms.iter().all(|term| term.count_ones() as usize == m));
+            // Each pair of terms has a common holder, and more than `m` operators hold each term.
+            for a in 0..group.terms.len() {
+                assert!(group.holders(a).len() == n - m && n - m > m);
+                assert!((0..group.terms.len()).all(|b| (0..n).any(|i| group.holds(i, a) && group.holds(i, b))));
+            }
+            // `T_i` holds `i + 1` to `i + m`, so the peer terms are distinct and `i` lacks none of its own.
+            let mut peer_terms = group.peer_terms.clone();
+            peer_terms.sort();
+            peer_terms.dedup();
+            assert_eq!(peer_terms.len(), n);
+            assert!((0..n).all(|i| group.holds(i, group.peer_terms[i])));
+            // Each collector holds its term, and the rotation reaches every holder.
+            for k in 0..group.terms.len() {
+                let mut collectors: Vec<usize> = group.collectors.iter().filter(|c| c.0 == k).map(|c| c.1).collect();
+                collectors.sort();
+                assert_eq!(collectors, group.holders(k), "{t}-of-{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_signing_term_converts_into_its_mpc_terms_with_the_correction_on_a_term_whose_holders_add_the_receivers() {
+        for (n, t) in [(3, 2), (5, 3)].into_iter().chain(SHAPES) {
+            let group = MpcGroup::new(Group::shape(n, t).unwrap());
+            let (sign, m) = (&group.sign, group.m());
+            let (mut received, mut sent) = (vec![0; n], vec![0; n]);
+            for (s, conversion) in group.conversion.iter().enumerate() {
+                let set = sign.terms[s];
+                let star = group.terms[conversion.star];
+                // `T*_S` is in `S`, the receivers are `S \ T*_S`, and the sender holds `S`.
+                assert_eq!(star & !set, 0);
+                let receivers: Vec<usize> = (0..n).filter(|&i| set >> i & 1 == 1 && star >> i & 1 == 0).collect();
+                assert_eq!(conversion.receivers, receivers);
+                assert_eq!(receivers.len(), t - 1 - m);
+                assert!(sign.holds(conversion.sender, s));
+                let mut holders = [sign.holders(s), receivers.clone()].concat();
+                holders.sort();
+                assert_eq!(group.holders(conversion.star), holders);
+                // The masked terms are the other MPC terms in `S`. Each holder of `S` holds them, and each receiver
+                // lacks the key of one of them, so `c_S` reaches it masked.
+                let inside = (0..group.terms.len()).filter(|&k| group.terms[k] & !set == 0 && k != conversion.star);
+                assert_eq!(conversion.masked, inside.collect::<Vec<_>>());
+                for &k in &conversion.masked {
+                    assert!(sign.holders(s).iter().all(|&i| group.holds(i, k)));
+                }
+                for &r in &receivers {
+                    assert!(
+                        conversion.masked.iter().any(|&k| !group.holds(r, k)),
+                        "{t}-of-{n}, S {set:b}"
+                    );
+                }
+                receivers.iter().for_each(|&r| received[r] += 1);
+                sent[conversion.sender] += usize::from(!receivers.is_empty());
+            }
+            for loads in [received, sent] {
+                assert!(
+                    loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1,
+                    "{t}-of-{n}: {loads:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shamir_sharing_of_degree_m_opens_from_all_shares_and_any_single_wrong_share_fails_the_opening() {
+        let element = |rng: &mut StdRng| F128::new(rng.random(), rng.random());
+        let rng = &mut StdRng::seed_from_u64(5);
+        for (n, t) in [(3, 2), (5, 3)].into_iter().chain(SHAPES) {
+            let group = MpcGroup::new(Group::shape(n, t).unwrap());
+            // `conv` of random terms gives a sharing of their sum, and `lambda` opens the product of two sharings.
+            let [x, y]: [Vec<F128>; 2] = from_fn(|_| (0..group.terms.len()).map(|_| element(rng)).collect());
+            let share = |terms: &[F128], i: usize| {
+                let held = group.held(i).into_iter().map(|k| terms[k]);
+                held.zip(&group.phi[i])
+                    .fold(F128::ZERO, |sum, (term, &phi)| sum + phi * term)
+            };
+            let [xs, ys]: [Vec<F128>; 2] = [&x, &y].map(|terms| (0..n).map(|i| share(terms, i)).collect());
+            let sum = |terms: &[F128]| terms.iter().fold(F128::ZERO, |sum, &term| sum + term);
+            assert_eq!(group.reconstruct(&xs), Some(sum(&x)));
+            let product = (0..n).fold(F128::ZERO, |p, i| p + group.lambda[i] * xs[i] * ys[i]);
+            assert_eq!(product, sum(&x) * sum(&y), "{t}-of-{n}");
+            for i in 0..n {
+                let mut wrong = xs.clone();
+                wrong[i] += F128::ONE;
+                assert_eq!(group.reconstruct(&wrong), None, "{t}-of-{n}, share {i}");
             }
         }
     }

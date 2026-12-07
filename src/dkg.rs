@@ -423,7 +423,7 @@ type Inputs = Vec<Vec<Vec<Digest>>>;
 ///   the instance. So each mask is fresh for each `(S, x, session)`, and two signing terms with a common masked term do
 ///   not share a mask. The pitfall of Section 2.4 of the note is that a shared mask gives the receiver a sum of PRF
 ///   terms.
-/// - A frame of the wrong length pads with zeros or truncates, and the views decide.
+/// - A receiver aborts on a frame of the wrong length.
 async fn convert(
     party: &Party,
     channel: &mut Channel,
@@ -485,7 +485,7 @@ async fn convert(
             .enumerate()
             .flat_map(|(p, c)| c.iter().enumerate().map(move |(i, &c)| (p, i, c)));
         #[cfg(test)]
-        let values = values.map(|(p, i, c)| (p, i, (party.corrections)(s, to, p, i, c)));
+        let values = values.map(|(p, i, c)| (p, i, (party.corrections)(id, s, to, p, i, c)));
         #[cfg(not(test))]
         let _ = to;
         values.flat_map(|(_, _, c)| digest_lanes(&c)).collect()
@@ -508,9 +508,11 @@ async fn convert(
     let mut copies: Vec<Option<Vec<u64>>> = (0..conversion.len())
         .map(|s| own[s].is_some().then(|| words(s, id)))
         .collect();
-    for (j, mut frame) in received.into_iter().enumerate().filter(|&(j, _)| j != id) {
+    for (j, frame) in received.into_iter().enumerate().filter(|&(j, _)| j != id) {
         let terms = sent(j, id);
-        frame.resize(terms.len() * correction_words, 0);
+        if frame.len() != terms.len() * correction_words {
+            return Err(format!("operator {j} sends corrections of the wrong length"));
+        }
         for (s, words) in terms.into_iter().zip(frame.chunks(correction_words)) {
             copies[s] = Some(words.to_vec());
         }
@@ -715,12 +717,14 @@ pub mod tests {
     use crate::dealer;
     use crate::dkg::circuit::{Keccak, evaluate};
     use crate::dkg::mpc::setup::commitment;
-    use crate::dkg::mpc::tests::{local_keys, local_operators, local_parties};
+    use crate::dkg::mpc::tests::{group_operators, local_keys, local_operators, local_parties};
+    use crate::dkg::mpc::xor_into;
     use crate::dkg::*;
     use crate::node::net::pack;
     use crate::node::store::tests::{temp_dir, temp_dirs};
     use crate::prawns;
-    use crate::prawns::tests::local_networks;
+    use crate::prawns::tests::{local_group, local_networks};
+    use crate::wots::xor;
 
     const TIME_LIMIT: Duration = Duration::from_secs(600);
 
@@ -859,8 +863,13 @@ pub mod tests {
     /// It asserts that every operator opens the values of the trusted dealer, and it returns the
     /// ANDs and rounds of each operator.
     fn local_ceremony(t: usize, reshare: Reshare, batch_size: usize) -> Vec<(u64, [u64; 2])> {
+        group_ceremony(&Group::new(t), reshare, batch_size)
+    }
+
+    /// [`local_ceremony`] for any signing group.
+    fn group_ceremony(group: &Group, reshare: Reshare, batch_size: usize) -> Vec<(u64, [u64; 2])> {
         let (public_parameter, keys) = ([9; 16], [5, 9_000]);
-        let outcomes = local_operators(t, reshare, batch_size, async |party, all_seeds| {
+        let outcomes = group_operators(group, reshare, batch_size, async |party, all_seeds| {
             let party = Arc::new(party);
             let concurrency = 2 << party.id;
             let outcome = ceremony(&party, public_parameter, &keys, concurrency).await;
@@ -945,7 +954,9 @@ pub mod tests {
                 let words = instances.len().div_ceil(LANES);
                 let (mut state, mut channel) = (Replicated::new(&party, words), party.network.channel());
                 let mut tuples = Tuples::new(&party, 0);
-                let inputs = convert(&party, &mut channel, std::slice::from_ref(&xs), &mut tuples).await.unwrap();
+                let inputs = convert(&party, &mut channel, std::slice::from_ref(&xs), &mut tuples)
+                    .await
+                    .unwrap();
                 add_inputs(&inputs[0], &mut state, [0, 1]);
                 let public = |k: usize| {
                     let &(e, chain, step) = instances.get(k)?;
@@ -1298,5 +1309,378 @@ pub mod tests {
         .concat();
         assert_eq!(expected.len(), 33 + 9 * 16);
         assert_eq!(tree_vote(&cpk, &commitments, &root, None), keccak(&expected));
+    }
+
+    /// The 3-of-4 group, whose MPC runs on the four terms `{i}`.
+    fn three_of_four() -> Group {
+        Group::shape(4, 3).unwrap()
+    }
+
+    #[test]
+    fn a_3_of_4_ceremony_matches_the_trusted_dealer_with_one_more_round_per_batch_for_the_corrections() {
+        let expected_rounds = |reshare, batch_size| match (reshare, batch_size) {
+            (Reshare::Collector, 128) => Some([199, 91]),
+            (Reshare::Peer, 128) => Some([127, 67]),
+            (Reshare::Collector, 4) => Some([189, 91]),
+            (Reshare::Peer, 4) => Some([117, 67]),
+            _ => None,
+        };
+        for batch_size in [4, 128] {
+            for reshare in [Reshare::Collector, Reshare::Peer] {
+                for (ands, rounds) in group_ceremony(&three_of_four(), reshare, batch_size) {
+                    assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_288);
+                    assert_eq!(
+                        Some(rounds),
+                        expected_rounds(reshare, batch_size),
+                        "{reshare:?} at {batch_size}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Each operator runs a ceremony of key 5 at 3-of-4 in batches of 4, one batch at a time, with or without the vote.
+    /// Operator `corrupt` runs `setup` on its party first, and it ignores the view values. It returns the outcome of
+    /// each operator.
+    fn corrupt_conversion(corrupt: usize, setup: fn(&mut Party), vote: bool) -> Vec<Result<(), String>> {
+        group_operators(&three_of_four(), Reshare::Collector, 4, async |mut party, _| {
+            if party.id == corrupt {
+                party.ignores_views = true;
+                setup(&mut party);
+            }
+            let party = Arc::new(party);
+            let keys = async || {
+                let (leaves, ..) = ceremony(&party, [9; 16], &[5], 1).await?;
+                Ok((leaves, [7; 32]))
+            };
+            match vote {
+                true => unanimous(&party.network, TIME_LIMIT, keys).await.map(|_| ()),
+                false => keys().await.map(|_| ()),
+            }
+        })
+    }
+
+    /// Asserts that every operator other than `corrupt` aborts the ceremony, and that without the vote one of them
+    /// sees `cause`. With the vote, an operator can stop first because another one votes for the abort.
+    fn all_honest_abort(corrupt: usize, setup: fn(&mut Party), cause: &str) {
+        for vote in [false, true] {
+            let outcomes = corrupt_conversion(corrupt, setup, vote);
+            let honest = outcomes.iter().enumerate().filter(|&(id, _)| id != corrupt);
+            let errors: Vec<&String> = honest.map(|(_, outcome)| outcome.as_ref().unwrap_err()).collect();
+            let seen = errors.iter().any(|error| error.ends_with(cause));
+            assert!(vote || seen, "operator {corrupt}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_prf_value_or_a_wrong_correction_of_one_operator_at_3_of_4_aborts_every_honest_operator() {
+        let group = MpcGroup::new(three_of_four());
+        // Each operator in turn computes `c_S` from a wrong `f_S` at one address of each batch, for its copy and the
+        // copies that it sends. Its co-holder of `S` holds the true value, so the views of `T*_S` differ.
+        let wrong_prf: fn(&mut Party) = |party| {
+            party.corrections = |_, _, _, p, i, c| if (p, i) == (1, 2) { xor(c, [1; 16]) } else { c };
+        };
+        for corrupt in 0..4 {
+            all_honest_abort(corrupt, wrong_prf, "sends other view values");
+        }
+        // Each operator in turn sends a correction off by one byte, or the same change of every correction it sends,
+        // while it keeps the true copy. A sender of two corrections into one term then shifts both receivers alike, so
+        // only views with each correction in its own place catch it.
+        let off_by_one: fn(&mut Party) = |party| {
+            party.corrections = |from, _, to, p, i, c| match to != from && (p, i) == (0, 3) {
+                true => {
+                    let mut c = c;
+                    c[15] ^= 0x80;
+                    c
+                }
+                false => c,
+            };
+        };
+        let same_shift: fn(&mut Party) = |party| {
+            party.corrections = |from, _, to, _, _, c| if to != from { xor(c, [5; 16]) } else { c };
+        };
+        for corrupt in 0..4 {
+            assert!(group.conversion.iter().any(|conversion| conversion.sender == corrupt));
+            for setup in [off_by_one, same_shift] {
+                all_honest_abort(corrupt, setup, "sends other view values");
+            }
+        }
+        // A correction frame one word short or long aborts its receiver.
+        let short: fn(&mut Party) = |party| {
+            party.tamper = |channel, mut outgoing| {
+                if channel.rounds == 0 {
+                    outgoing.iter_mut().filter(|frame| !frame.is_empty()).for_each(|frame| {
+                        frame.pop();
+                    });
+                }
+                outgoing
+            };
+        };
+        let long: fn(&mut Party) = |party| {
+            party.tamper = |channel, mut outgoing| {
+                if channel.rounds == 0 {
+                    outgoing
+                        .iter_mut()
+                        .filter(|frame| !frame.is_empty())
+                        .for_each(|frame| frame.push(0));
+                }
+                outgoing
+            };
+        };
+        for setup in [short, long] {
+            all_honest_abort(1, setup, "sends corrections of the wrong length");
+        }
+        // An honest run passes.
+        assert!(corrupt_conversion(0, |_| (), true).iter().all(Result::is_ok));
+    }
+
+    /// An operator's party, the values of its held MPC terms, the copies of the corrections in its views, and the seeds
+    /// of all signing terms.
+    type Converted = (Arc<Party>, Inputs, Vec<Vec<u64>>, Vec<Key>);
+
+    /// Each operator converts the PRF values of three positions of 8 addresses at 3-of-4 in one batch. It returns its
+    /// party, the values of its held MPC terms and the copies of the corrections in its views.
+    fn converted(session: Key) -> Vec<Converted> {
+        group_operators(
+            &three_of_four(),
+            Reshare::Peer,
+            BATCH_SIZE,
+            async |mut party, all_seeds| {
+                party.session = session;
+                let positions: Vec<Vec<Digest>> =
+                    (0..3).map(|p| (0..8).map(|e| prf_address(e, 7, p)).collect()).collect();
+                let mut channel = party.network.channel();
+                let mut tuples = Tuples::new(&party, 0);
+                let inputs = convert(&party, &mut channel, &positions, &mut tuples).await.unwrap();
+                (Arc::new(party), inputs, tuples.inputs, all_seeds)
+            },
+        )
+    }
+
+    #[test]
+    fn the_converted_sharing_of_3_of_4_opens_to_the_prf_and_each_holder_of_a_term_has_the_same_value() {
+        let outcomes = converted([3; 32]);
+        let group = &outcomes[0].0.group;
+        let all_seeds = &outcomes[0].3;
+        for (p, i) in (0..3).flat_map(|p| (0..8).map(move |i| (p, i))) {
+            let x = prf_address(i as u32, 7, p);
+            let term = |k: usize| {
+                let copies = outcomes
+                    .iter()
+                    .filter_map(|(party, inputs, ..)| Some(inputs[p][party.local(k)?][i]));
+                let copies: Vec<Digest> = copies.collect();
+                assert!(copies.iter().all(|&copy| copy == copies[0]), "term {k} at {p}, {i}");
+                copies[0]
+            };
+            let opened = (0..group.terms.len()).map(term).fold([0; 16], xor);
+            assert_eq!(opened, prawns::prf(all_seeds, x));
+        }
+    }
+
+    #[test]
+    fn each_correction_that_an_operator_receives_at_3_of_4_is_its_prf_value_under_a_fresh_mask_of_a_key_it_lacks() {
+        let outcomes = converted([4; 32]);
+        let group = outcomes[0].0.group.clone();
+        let all_seeds = outcomes[0].3.clone();
+        // The PRSS key of each MPC term, from any holder.
+        let mpc_key = |k: usize| {
+            let (party, ..) = outcomes.iter().find(|(party, ..)| party.local(k).is_some()).unwrap();
+            party.seeds[party.local(k).unwrap()]
+        };
+        let channel = outcomes[0].0.network.channel();
+        // The channel of `converted` was the first of each network.
+        let mut channel = channel;
+        channel.tag = 1;
+        let mut labels = vec![];
+        for (party, _, views, _) in &outcomes {
+            let r = party.id;
+            // The corrections that `r` receives, in the order of its views.
+            let mut received: Vec<(usize, Vec<u64>)> = vec![];
+            for (k, &term) in party.held.iter().enumerate() {
+                let corrections = (0..group.conversion.len()).filter(|&s| group.conversion[s].star == term);
+                for (s, words) in corrections.zip(views[k].chunks(2 * 24)) {
+                    if group.conversion[s].receivers.contains(&r) {
+                        received.push((s, words.to_vec()));
+                    }
+                }
+            }
+            assert!(!received.is_empty(), "operator {r} receives corrections");
+            let mut sum_c = vec![0; 48];
+            let mut sum_f = vec![0; 48];
+            for (s, words) in &received {
+                // `c_S + f_S` is the conversion mask of the one masked term of `S`, which holds `r`.
+                let f: Vec<u64> = (0..3)
+                    .flat_map(|p| (0..8).map(move |i| prf_address(i, 7, p)))
+                    .flat_map(|x| digest_lanes(&truncated_hash(PRF, &[&all_seeds[*s], &x])))
+                    .collect();
+                let [masked] = group.conversion[*s].masked[..] else {
+                    panic!("one masked term at 3-of-4")
+                };
+                assert!(!group.holds(r, masked), "operator {r} holds the key of its mask");
+                let mask: Vec<u64> = (0..3)
+                    .flat_map(|p| party.conversion_mask(&mpc_key(masked), &channel, *s, p, 16))
+                    .collect();
+                let unmasked: Vec<u64> = words.iter().zip(&f).map(|(c, f)| c ^ f).collect();
+                assert_eq!(unmasked, mask, "operator {r}, signing term {s}");
+                labels.push((masked, *s));
+                xor_into(&mut sum_c, words);
+                xor_into(&mut sum_f, &f);
+            }
+            // The masks of two corrections into one receiver never cancel, so their sum hides the sum of PRF values.
+            if received.len() > 1 {
+                assert!(sum_c.iter().zip(&sum_f).all(|(c, f)| c != f), "operator {r}");
+            }
+        }
+        // Each `(masked term, S)` stream is used once: two signing terms that mask the same term draw two streams.
+        let count = labels.len();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), count);
+        let mut by_term: Vec<usize> = labels.iter().map(|&(masked, _)| masked).collect();
+        by_term.sort();
+        assert!(
+            by_term.windows(2).any(|pair| pair[0] == pair[1]),
+            "a masked term of two signing terms"
+        );
+        // Another session draws other masks.
+        let other = converted([5; 32]);
+        for ((_, _, views, _), (_, _, other_views, _)) in outcomes.iter().zip(&other) {
+            for (view, other) in views.iter().zip(other_views) {
+                assert!(view.is_empty() || view != other);
+            }
+        }
+    }
+
+    #[test]
+    fn the_3_of_4_seed_generation_gives_each_signing_seed_and_mpc_key_to_its_holders_and_a_split_part_aborts() {
+        let group = MpcGroup::new(three_of_four());
+        let outcomes = local_group(&three_of_four(), async |network, _| {
+            seed_gen(&group, &network, &mut StdRng::from_os_rng()).await.unwrap()
+        });
+        let check = |access: &Group, keys: &dyn Fn(usize) -> Vec<Key>| {
+            for k in 0..access.terms.len() {
+                let key = |i: usize| keys(i)[access.held(i).iter().position(|&h| h == k).unwrap()];
+                let holders = access.holders(k);
+                assert!(holders.iter().all(|&i| key(i) == key(holders[0])));
+            }
+        };
+        check(&group.sign, &|i| outcomes[i].0.sk.clone());
+        check(&group, &|i| outcomes[i].1.clone());
+        let signing: Vec<Key> = outcomes.iter().flat_map(|o| o.0.sk.clone()).collect();
+        assert!(outcomes.iter().flat_map(|o| &o.1).all(|key| !signing.contains(key)));
+        // The reveal is 32 B of P, one signing part, two MPC parts and the pair part.
+        assert_eq!(
+            setup::Parts::random(&group, &mut StdRng::from_os_rng())
+                .reveal(&group, 0, 1)
+                .len(),
+            128
+        );
+        // Operator 2 reveals its MPC parts with another value to each operator. The holders of an MPC term with
+        // operator 2 derive different keys, and the echo between the two honest holders stops them.
+        let outcomes = local_group(&three_of_four(), async |network, _| match network.id {
+            2 => {
+                let rng = &mut StdRng::from_os_rng();
+                let parts = setup::Parts::random(&group, rng);
+                let reveal = |j: usize| {
+                    let mut reveal = [&[7; 32][..], &parts.reveal(&group, 2, j)].concat();
+                    // The MPC parts sit after P and the one signing part.
+                    reveal[64..128].fill(j as u8);
+                    reveal
+                };
+                let mut channel = network.channel();
+                let revealed = setup::commit_reveal(&mut channel, 2, (0..4).map(reveal).collect())
+                    .await
+                    .unwrap();
+                let contributions: Vec<u8> = (0..4)
+                    .flat_map(|j| {
+                        if j == 2 {
+                            vec![7; 32]
+                        } else {
+                            revealed[j][..32].to_vec()
+                        }
+                    })
+                    .collect();
+                let echo = [&setup::derive(KeyKind::Parameter, &[&contributions])[..], &[0; 32]].concat();
+                channel.exchange_bytes(vec![echo; 4]).await.ok();
+                None
+            }
+            _ => seed_gen(&group, &network, &mut StdRng::from_os_rng()).await.err(),
+        });
+        let honest: Vec<&Option<String>> = outcomes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 2)
+            .map(|(_, o)| o)
+            .collect();
+        assert!(
+            honest
+                .iter()
+                .all(|outcome| outcome.as_ref().is_some_and(|e| e.ends_with("holds other seeds")))
+        );
+        assert!(
+            honest.iter().any(|outcome| outcome
+                .as_deref()
+                .is_some_and(|e| e.ends_with("holds other seeds") && !e.starts_with("operator 2"))),
+            "{honest:?}"
+        );
+    }
+
+    #[test]
+    fn a_3_of_4_keygen_keeps_the_mpc_keys_out_of_the_key_share_retries_with_them_and_erases_them_after_the_vote() {
+        let dirs = temp_dirs(4);
+        let settings = Settings {
+            threshold: Some(3),
+            ..settings(BATCH_SIZE)
+        };
+        // The first tree fails: operator 1 runs another batch size, so the session round fails. Only the seed generation
+        // commits.
+        let first = local_group(&three_of_four(), async |network, _| {
+            let dir = &dirs[network.id];
+            let mut other = settings;
+            if network.id == 1 {
+                other.batch_size = BATCH_SIZE / 2;
+            }
+            keygen(dir, &network, 4, 0, &other, &mut StdRng::from_os_rng())
+                .await
+                .unwrap_err();
+            (
+                store::read_mpc_keys(dir),
+                fs::read(dir.join("prawns/operator")).unwrap(),
+            )
+        });
+        for (id, (mpc_keys, operator)) in first.iter().enumerate() {
+            assert!(!store::key_exists(&dirs[id]) && !store::tree_file(&dirs[id]).exists());
+            assert_eq!(mpc_keys.as_ref().unwrap().len(), 3);
+            let (group, loaded) = Operator::from_bytes(operator).unwrap();
+            assert_eq!((group.n, group.t, operator.len()), (4, 3, 3 + 16 + 32 * (3 + 4)));
+            assert_eq!(operator[..3], [0x80 | 3, id as u8, 4]);
+            assert!(mpc_keys.as_ref().unwrap().iter().all(|key| !loaded.sk.contains(key)));
+        }
+        // The retry keeps the seeds and the MPC keys, and the vote erases the MPC keys.
+        let second = local_group(&three_of_four(), async |network, _| {
+            let dir = &dirs[network.id];
+            let pk = keygen(dir, &network, 4, 0, &settings, &mut StdRng::from_os_rng())
+                .await
+                .unwrap();
+            (
+                pk,
+                store::read_mpc_keys(dir),
+                fs::read(dir.join("prawns/operator")).unwrap(),
+            )
+        });
+        for (id, (pk, mpc_keys, operator)) in second.iter().enumerate() {
+            assert_eq!(*pk, second[0].0);
+            assert!(mpc_keys.is_none() && !dirs[id].join("prawns/mpc_keys").exists());
+            assert_eq!(*operator, first[id].1);
+        }
+        // A retry of a key with erased MPC keys fails at once.
+        fs::remove_file(store::tree_file(&dirs[0])).unwrap();
+        let network = crate::node::net::memory(4).remove(0);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let outcome = runtime.block_on(keygen(&dirs[0], &network, 4, 0, &settings, &mut StdRng::from_os_rng()));
+        assert_eq!(
+            outcome,
+            Err("the MPC keys of the seed generation are erased".to_string())
+        );
     }
 }

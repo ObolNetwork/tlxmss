@@ -214,11 +214,12 @@ impl Party {
 
 #[cfg(test)]
 mod tests {
+    use crate::dkg::BATCH_SIZE;
     use crate::dkg::check;
     use crate::dkg::circuit::{Keccak, evaluate};
     use crate::dkg::mpc::MpcGroup;
     use crate::dkg::mpc::open::*;
-    use crate::dkg::mpc::tests::local_parties;
+    use crate::dkg::mpc::tests::{group_operators, local_parties};
     use crate::prawns::Group;
 
     #[test]
@@ -229,8 +230,9 @@ mod tests {
         let off = "an opened value has shares off one polynomial";
         for (corruption, error) in [(0, off), (1, off), (2, "operator 1 sends a short share")] {
             let short = corruption == 2;
-            for t in [2, 3] {
-                let outcomes = local_parties(t, Reshare::Peer, async |mut party, _| {
+            for group in [Group::new(2), Group::new(3), Group::shape(4, 3).unwrap()] {
+                let t = group.t;
+                let outcomes = group_operators(&group, Reshare::Peer, BATCH_SIZE, async |mut party, _| {
                     let corrupt = party.id == 1;
                     if corrupt {
                         match corruption {
@@ -251,7 +253,12 @@ mod tests {
                     (outcome, channel.rounds)
                 });
                 for (id, outcome) in outcomes.into_iter().enumerate().filter(|&(id, _)| !short || id != 1) {
-                    assert_eq!(outcome, (Err(error.to_string()), 25), "operator {id} at t = {t}");
+                    assert_eq!(
+                        outcome,
+                        (Err(error.to_string()), 25),
+                        "operator {id} at {t}-of-{}",
+                        group.n
+                    );
                 }
             }
         }
