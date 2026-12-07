@@ -8,17 +8,40 @@ publish = false
 [dependencies]
 aes = "0.9.4"
 clap = { version = "4.6.7", features = ["derive"] }
+ctr = "=0.10.1"
 futures = "0.3.34"
 hex = "0.4.3"
+pbkdf2 = "=0.13.0"
 rand = "0.9.5"
+scrypt = { version = "=0.12.0", default-features = false }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+sha2 = "=0.11.1"
 tikv-jemallocator = "0.7.0"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.44"
 tracing-forest = "0.3.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-normalization = "=0.1.26"
 
 keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
 lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
 parallel = { package = "experimental_parallel", git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
 primitives = { package = "experimental_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
+
+# The keystore tests run the ERC-8519 vectors (scrypt N = 2^18, PBKDF2 c = 2^18), too slow unoptimized.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
