@@ -352,7 +352,7 @@ mod tests {
     use crate::dkg::tests::settings;
     use crate::node::serve::*;
     use crate::node::store::tests::{temp_dir, temp_dirs};
-    use crate::prawns::tests::local_networks;
+    use crate::prawns::tests::{local_networks, networks};
 
     fn server(dir: &Path, network: Arc<Network>) -> Server {
         Server {
@@ -470,10 +470,15 @@ mod tests {
     /// and 7. Each signature passes the unmodified verifier of leanVM, and fails for another message. A second message
     /// at a used leaf gets no acknowledgement.
     fn a_dkg_of_8_keys_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier(t: usize) {
+        dkg_of_8_keys_signs(t, false)
+    }
+
+    /// As above, over the in-memory transport (`in_memory`) or TCP.
+    fn dkg_of_8_keys_signs(t: usize, in_memory: bool) {
         let dirs = temp_dirs(2 * t - 1);
         let quorum: Vec<usize> = (0..t).collect();
         let leaves = [0u32, 1, 2, 7];
-        let outcomes = local_networks(t, async |network, _| {
+        let outcomes = networks(in_memory, t, async |network, _| {
             let server = server(&dirs[network.id], network);
             let pk = server.run(1, &Session::Keygen { leaves: 8 }).await.unwrap();
             let (_, operator) = Operator::load(&server.dir);
@@ -531,6 +536,11 @@ mod tests {
     #[test]
     fn a_dkg_of_8_keys_at_2_of_3_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier() {
         a_dkg_of_8_keys_signs_at_its_leaves_and_each_signature_passes_the_upstream_verifier(2);
+    }
+
+    #[test]
+    fn over_the_in_memory_transport_a_dkg_of_8_keys_at_2_of_3_signs_and_passes_the_upstream_verifier() {
+        dkg_of_8_keys_signs(2, true);
     }
 
     #[test]

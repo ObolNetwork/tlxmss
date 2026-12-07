@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::future::{select_all, try_join_all};
@@ -40,7 +40,12 @@ struct Link {
 
 impl Link {
     fn from_env() -> Option<Arc<Link>> {
-        let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+        };
         let (mbps, rtt_ms) = (var("THLX_UPLOAD_MBPS"), var("THLX_RTT_MS"));
         if mbps.is_none() && rtt_ms.is_none() {
             return None;
@@ -68,7 +73,7 @@ pub struct Network {
     pub n: usize,
     session: u64,
     next: AtomicU64,
-    writers: Vec<Option<UnboundedSender<Frame>>>,
+    writers: Vec<Option<Arc<dyn FrameSink>>>,
     routes: Vec<Routes>,
     pub sent: Arc<AtomicU64>,
 }
@@ -98,19 +103,17 @@ pub fn connect(id: usize, listener: TcpListener, addresses: Vec<String>) -> Arc<
         streams[peer[0] as usize] = Some(stream);
         connected(count);
     }
-    let routes: Vec<Routes> = (0..n).map(|_| Arc::new(Mutex::new(Some(HashMap::new())))).collect();
     let link = Link::from_env();
-    let writers = streams
+    let mut readers = Vec::new();
+    let sinks = streams
         .into_iter()
-        .zip(&routes)
         .enumerate()
-        .map(|(j, (stream, routes))| {
+        .map(|(j, stream)| {
             let stream = stream?;
             stream.set_nodelay(true).unwrap();
-            let (reader, routes) = (stream.try_clone().unwrap(), routes.clone());
+            readers.push((j, stream.try_clone().unwrap()));
             let (frames, queue) = unbounded_channel();
             let spawn = |name: &str| thread::Builder::new().name(format!("{name} {j}"));
-            spawn("read").spawn(move || read(reader, routes)).unwrap();
             match link.clone() {
                 None => spawn("write").spawn(move || write(stream, queue)).unwrap(),
                 Some(link) => {
@@ -119,22 +122,87 @@ pub fn connect(id: usize, listener: TcpListener, addresses: Vec<String>) -> Arc<
                     spawn("write").spawn(move || write_timed(stream, timed)).unwrap()
                 }
             };
-            Some(frames)
+            Some(Arc::new(frames) as Arc<dyn FrameSink>)
         })
         .collect();
-    Arc::new(Network {
-        id,
-        n,
-        session: 0,
-        // Tag 0 carries the session announcements, so the channels of session 0 start at 1.
-        next: AtomicU64::new(1),
-        writers,
-        routes,
-        sent: Arc::default(),
-    })
+    let (network, inboxes) = Network::new(id, sinks);
+    for (j, reader) in readers {
+        let inbox = inboxes[j].clone().unwrap();
+        let spawn = thread::Builder::new().name(format!("read {j}"));
+        spawn.spawn(move || read(reader, inbox)).unwrap();
+    }
+    network
 }
 
-fn read(stream: TcpStream, routes: Routes) {
+/// Where a transport puts the frames of one operator. A transport moves frames, a tag and its words, and keeps their
+/// order for each peer; it does not look inside them.
+pub trait FrameSink: Send + Sync {
+    /// Queues one frame for the peer. False once the peer is gone.
+    fn send(&self, tag: u64, words: Vec<u64>) -> bool;
+}
+
+impl FrameSink for UnboundedSender<Frame> {
+    fn send(&self, tag: u64, words: Vec<u64>) -> bool {
+        UnboundedSender::send(self, (tag, words)).is_ok()
+    }
+}
+
+/// The receiving end for one peer. A transport calls [`Inbox::deliver`] for each frame from that peer, in order, and
+/// [`Inbox::disconnect`] when the peer is gone.
+#[derive(Clone)]
+pub struct Inbox {
+    routes: Routes,
+}
+
+impl Inbox {
+    pub fn deliver(&self, tag: u64, words: Vec<u64>) {
+        let mut routes = self.routes.lock().unwrap();
+        let Some(routes) = routes.as_mut() else { return };
+        if tag & ABORT == 0 {
+            route(routes, tag).0.send(words).ok();
+        } else if let Some(route) = routes.get_mut(&(tag & !ABORT)) {
+            // The new sender drops the old one, so the receiver ends after the frames that it
+            // already has. The reader drops later frames of the channel.
+            route.0 = unbounded_channel().0;
+        }
+    }
+
+    pub fn disconnect(&self) {
+        self.routes.lock().unwrap().take();
+    }
+}
+
+/// Operators that exchange frames in memory, one network each: for tests, and for a client that runs several
+/// operators in one process.
+pub fn memory(n: usize) -> Vec<Arc<Network>> {
+    struct Sink(Inbox);
+    impl FrameSink for Sink {
+        fn send(&self, tag: u64, words: Vec<u64>) -> bool {
+            self.0.deliver(tag, words);
+            true
+        }
+    }
+    // inboxes[i][j] receives at operator i the frames from operator j.
+    let routes: Vec<Vec<Routes>> = (0..n)
+        .map(|_| (0..n).map(|_| Arc::new(Mutex::new(Some(HashMap::new())))).collect())
+        .collect();
+    (0..n)
+        .map(|i| {
+            let sinks = (0..n)
+                .map(|j| {
+                    (j != i).then(|| {
+                        Arc::new(Sink(Inbox {
+                            routes: routes[j][i].clone(),
+                        })) as Arc<dyn FrameSink>
+                    })
+                })
+                .collect();
+            Network::with_routes(i, sinks, routes[i].clone())
+        })
+        .collect()
+}
+
+fn read(stream: TcpStream, inbox: Inbox) {
     let mut reader = BufReader::with_capacity(1 << 16, stream);
     let mut header = [0; 2];
     while reader.read_exact(cast_slice_mut(&mut header)).is_ok() {
@@ -142,17 +210,9 @@ fn read(stream: TcpStream, routes: Routes) {
         if reader.read_exact(cast_slice_mut(&mut words)).is_err() {
             break;
         }
-        let mut routes = routes.lock().unwrap();
-        let (routes, tag) = (routes.as_mut().unwrap(), header[0] & !ABORT);
-        if header[0] & ABORT == 0 {
-            route(routes, tag).0.send(words).ok();
-        } else if let Some(route) = routes.get_mut(&tag) {
-            // The new sender drops the old one, so the receiver ends after the frames that it
-            // already has. The reader drops later frames of the channel.
-            route.0 = unbounded_channel().0;
-        }
+        inbox.deliver(header[0], words);
     }
-    routes.lock().unwrap().take();
+    inbox.disconnect();
 }
 
 fn write(stream: TcpStream, mut queue: UnboundedReceiver<Frame>) {
@@ -219,6 +279,35 @@ fn route(routes: &mut HashMap<u64, Route>, tag: u64) -> &mut Route {
 }
 
 impl Network {
+    /// A network over a transport: `sinks[j]` carries frames to operator `j`, none at `j = id`. The transport feeds
+    /// the frames from operator `j` into `inboxes[j]`.
+    pub fn new(id: usize, sinks: Vec<Option<Arc<dyn FrameSink>>>) -> (Arc<Network>, Vec<Option<Inbox>>) {
+        let routes: Vec<Routes> = (0..sinks.len())
+            .map(|_| Arc::new(Mutex::new(Some(HashMap::new()))))
+            .collect();
+        let inboxes = (0..sinks.len())
+            .map(|j| {
+                (j != id).then(|| Inbox {
+                    routes: routes[j].clone(),
+                })
+            })
+            .collect();
+        (Network::with_routes(id, sinks, routes), inboxes)
+    }
+
+    fn with_routes(id: usize, writers: Vec<Option<Arc<dyn FrameSink>>>, routes: Vec<Routes>) -> Arc<Network> {
+        Arc::new(Network {
+            id,
+            n: writers.len(),
+            session: 0,
+            // Tag 0 carries the session announcements, so the channels of session 0 start at 1.
+            next: AtomicU64::new(1),
+            writers,
+            routes,
+            sent: Arc::default(),
+        })
+    }
+
     pub fn channel(self: &Arc<Self>) -> Channel {
         self.channel_among(&(0..self.n).collect::<Vec<_>>())
     }
@@ -250,7 +339,10 @@ impl Network {
 
     pub fn send(&self, peer: usize, tag: u64, words: Vec<u64>) {
         self.sent.fetch_add(8 * words.len() as u64, Ordering::Relaxed);
-        self.writers[peer].as_ref().unwrap().send((tag, words)).unwrap();
+        assert!(
+            self.writers[peer].as_ref().unwrap().send(tag, words),
+            "operator {peer} disconnected"
+        );
     }
 }
 
@@ -317,7 +409,7 @@ impl Drop for Channel {
     fn drop(&mut self) {
         for (j, receiver) in self.receivers.iter().enumerate() {
             if let (Some(_), Some(writer)) = (receiver, &self.network.writers[j]) {
-                writer.send((self.tag | ABORT, vec![])).ok();
+                writer.send(self.tag | ABORT, vec![]);
             }
         }
         for routes in &self.network.routes {
