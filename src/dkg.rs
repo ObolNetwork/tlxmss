@@ -517,7 +517,11 @@ async fn convert(
             copies[s] = Some(words.to_vec());
         }
     }
-    // Each held MPC term `T` takes the copies of `c_S` with `T*_S = T`, which join its view, and its masks.
+    // Each held MPC term `T` takes the copies of `c_S` with `T*_S = T`, which join its view, and its masks. The view
+    // weights cover the most corrections of any term, which all operators know.
+    let corrections = |term: usize| conversion.iter().filter(|conversion| conversion.star == term).count();
+    let most = (0..group.terms.len()).map(corrections).max().unwrap_or(0);
+    tuples.input_words += most * correction_words;
     let mut inputs: Inputs = positions
         .iter()
         .map(|xs| vec![vec![[0; 16]; xs.len()]; party.held.len()])
@@ -1335,6 +1339,27 @@ pub mod tests {
                         "{reshare:?} at {batch_size}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_4_of_6_ceremony_whose_terms_take_unequal_counts_of_corrections_matches_the_trusted_dealer() {
+        // 4-of-6 runs the MPC on the 15 pairs of operators, each held by 4. Its 20 signing terms put 1 or 2 corrections
+        // on each MPC term, so the operators hold terms with different counts and the view weights must be public.
+        let group = MpcGroup::new(Group::shape(6, 4).unwrap());
+        let count = |k: usize| group.conversion.iter().filter(|c| c.star == k).count();
+        let counts: Vec<usize> = (0..group.terms.len()).map(count).collect();
+        assert!(counts.iter().min() != counts.iter().max(), "{counts:?}");
+        for reshare in [Reshare::Collector, Reshare::Peer] {
+            for (ands, rounds) in group_ceremony(&group.sign, reshare, 4) {
+                assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_288);
+                let expected = if reshare == Reshare::Collector {
+                    [189, 91]
+                } else {
+                    [117, 67]
+                };
+                assert_eq!(rounds, expected, "{reshare:?}");
             }
         }
     }

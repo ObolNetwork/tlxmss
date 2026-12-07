@@ -418,6 +418,9 @@ pub struct Tuples {
     /// The corrections `c_S` of `dkg::convert` that each held term `T*_S` takes, one after the other. They are not
     /// tuples, so they join only the view of the term, after its values in `z`.
     pub inputs: Vec<Vec<u64>>,
+    /// The most words of corrections that any MPC term of the group takes, a public count. The check sizes its view
+    /// weights with it, so all operators draw the same coins.
+    pub input_words: usize,
 }
 
 impl Tuples {
@@ -430,6 +433,7 @@ impl Tuples {
             z: copies(),
             views: vec![vec![]; party.held.len()],
             inputs: vec![vec![]; party.held.len()],
+            input_words: 0,
         }
     }
 

@@ -3,7 +3,7 @@
 > [!WARNING]
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
-This repository implements threshold t-of-n leanXMSS (EIP-8450), for n = 2t-1 and the shapes of the table below such as 3-of-4, base on the [leanXMSS note](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex).
+This repository implements threshold t-of-n leanXMSS (EIP-8450), for n = 2t-1 and for 3-of-4 (the DKG refuses 5-of-7 and 5-of-6, see below), base on the [leanXMSS note](https://github.com/TomWambsgans/sphincs.art/blob/9a528527d2d0ea41d2b3b322d2548c0828569a6d/leanXMSS.tex).
 
 - Key generation is an honest-majority MPC over the replicated secret sharing of [Cramer, Damgard and Ishai](https://doi.org/10.1007/978-3-540-30576-7_19).
 - The batch check of [Goyal and Song](https://eprint.iacr.org/2020/134) is the defense of the MPC against malicious operators, with abort.
@@ -91,7 +91,7 @@ Verify the signature with the unmodified verifier of leanVM.
 target/release/tlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
 ```
 
-A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when an operator is silent. The acknowledgements need all $n$ operators, so one silent operator stops every signing until it is back. A signer needs $Q = \lfloor (n + f)/2 \rfloor + 1$ acknowledgements of the same message with $f = \lfloor (n-1)/2 \rfloor$: $3$ at 2-of-3, $4$ at 3-of-5 and $3$ at 3-of-4.
+A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when an operator is silent. The acknowledgements need all $n$ operators, so one silent operator stops every signing until it is back. A signer needs $Q = \lfloor (n + f)/2 \rfloor + 1$ acknowledgements of the same message with $f = \lfloor n/2 \rfloor$: $3$ at 2-of-3, $4$ at 3-of-5 and $4$ at 3-of-4.
 
 ### Keystore and public cache
 

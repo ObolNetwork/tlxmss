@@ -272,10 +272,16 @@ impl Server {
         }
     }
 
-    /// The threshold of a key ceremony with the threshold of the request, if any, and the shape check.
+    /// The threshold of a key ceremony from the threshold of the request and the setting of this operator, and the
+    /// shape check. A request cannot change a threshold that the operator sets.
     fn keygen_threshold(&self, threshold: Option<usize>) -> Result<usize, String> {
         let setting = self.keygen.as_ref().and_then(|(_, settings)| settings.threshold);
         let n = self.network.n;
+        if let (Some(requested), Some(set)) = (threshold, setting)
+            && requested != set
+        {
+            return Err(format!("this operator runs a threshold of {set}, not {requested}"));
+        }
         let t = threshold.or(setting).map_or_else(|| Group::default_threshold(n), Ok)?;
         Group::shape(n, t).map(|group| group.t)
     }
@@ -459,12 +465,11 @@ pub async fn sign(
 /// The exchange of acknowledgements. It certifies `(leaf, message)` when `Q` operators acknowledge
 /// exactly this pair.
 ///
-/// `f = (n - 1) / 2` is the DKG bound `m`, which bounds the unforgeability of every supported shape, and it is `n / 2`
-/// at odd `n`, as upstream. At 3-of-4, `f = 1` and `Q = 3`: two quorums of 3 among 4 share 2 operators, one of them
-/// honest. The exchange still waits for all `n` operators.
+/// `f = n / 2`, as upstream. At 3-of-4 that is `Q = 4`, which stops a coalition of `t - 1 = 2`, the bound against a
+/// coalition that corrupts after the DKG erased its MPC keys.
 #[instrument(skip_all, fields(leaf = leaf))]
 pub async fn acknowledge(dir: &Path, network: &Arc<Network>, leaf: u32, message: &[u8]) -> Outcome {
-    let (n, f) = (network.n, (network.n - 1) / 2);
+    let (n, f) = (network.n, network.n / 2);
     let q = (n + f) / 2 + 1;
     let own = match message.len() {
         32 => record(dir, &format!("acknowledgement{leaf}"), message),
