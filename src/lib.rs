@@ -6,8 +6,10 @@ pub mod cache;
 #[cfg(test)]
 mod dealer;
 pub mod dkg;
+pub mod ffi;
 pub mod keystore;
 pub mod node;
 pub mod prawns;
 pub mod signer;
+pub mod steps;
 pub mod wots;

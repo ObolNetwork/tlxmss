@@ -33,6 +33,10 @@ pub const PRF: &Tag = &tag(b"tlxmss-prf");
 /// The tag of the signing masks.
 pub const MASK: &Tag = &tag(b"tlxmss-mask");
 
+/// The tag of the masks of a round-1 part that is released before the message is final, as in [`crate::steps`]. Its
+/// evaluation context is not the message, so it has a tag of its own, apart from the masks of round 2.
+pub const MASK_ROUND1: &Tag = &tag(b"tlxmss-mask-round1");
+
 pub type Key = [u8; 32];
 
 /// One row of `cpk`, the published values of one chain, `y_1 XOR F(X_1)`, `y_2 XOR F(X_2)` and the
@@ -128,6 +132,18 @@ pub fn prf(seeds: &[Key], x: Digest) -> Digest {
 /// the evaluation context `ec`. The context is the signed message of 32 bytes, so the mask input has one layout. The
 /// pool of leanVM hashes each chunk of seeds at each `x` as one task.
 pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], xs: &[Digest], ec: &[u8]) -> Vec<Digest> {
+    eval_masked(group, operator, quorum, xs, MASK, ec)
+}
+
+/// [`eval`] with the masks under `mask_tag`, [`MASK`] or [`MASK_ROUND1`].
+pub fn eval_masked(
+    group: &Group,
+    operator: &Operator,
+    quorum: &[usize],
+    xs: &[Digest],
+    mask_tag: &Tag,
+    ec: &[u8],
+) -> Vec<Digest> {
     assert_eq!(ec.len(), 32);
     let quorum_bits = quorum.iter().map(|&j| 1u32 << j).sum::<u32>().to_le_bytes();
     let seeds: Vec<Key> = group
@@ -147,7 +163,7 @@ pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], xs: &[Digest],
             quorum
                 .iter()
                 .filter(|&&j| j != operator.id)
-                .map(|&j| truncated_hash(MASK, &[&operator.k_ij[j], x, ec, &quorum_bits]))
+                .map(|&j| truncated_hash(mask_tag, &[&operator.k_ij[j], x, ec, &quorum_bits]))
                 .chain(sums.iter().copied())
                 .fold([0; 16], xor)
         })

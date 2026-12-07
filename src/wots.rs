@@ -114,17 +114,17 @@ pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
         .collect()
 }
 
-/// This function follows `wots_sign` of [`wots.rs`]. It gives the randomizer and the chain values, the bytes of a
-/// signature between the leaf index and the path.
+/// The randomizer search of `wots_sign` of [`wots.rs`], with the secret value `secret` in place of the seed: the
+/// randomizer and the position of each chain. It is a function of `secret`, `e` and `message` alone, so each signer
+/// finds the same randomizer.
 ///
 /// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/wots.rs
-pub async fn wots_sign(
+pub fn grind(
     pp: &Digest,
     secret: &[u8],
     e: u32,
     message: &Message,
-    reveal: impl AsyncFnOnce(&[usize; V]) -> Result<Vec<Digest>, String>,
-) -> Result<Vec<u8>, String> {
+) -> Result<([u8; RANDOMIZER_LEN], [usize; V]), String> {
     let base = {
         let mut hasher = hasher(pp, &tweak(TWEAK_RANDOMIZER, 0, e));
         hasher.update(secret).update(message);
@@ -136,7 +136,22 @@ pub async fn wots_sign(
         .wrapping_add(u128::from(least_trial(&input, base).ok_or_else(no_codeword)?))
         .to_le_bytes();
     let x = codeword(&message_digest(pp, e, &randomizer, message)).ok_or_else(no_codeword)?;
-    let values = reveal(&x.map(usize::from)).await?;
+    Ok((randomizer, x.map(usize::from)))
+}
+
+/// This function follows `wots_sign` of [`wots.rs`]. It gives the randomizer and the chain values, the bytes of a
+/// signature between the leaf index and the path.
+///
+/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/2af6d8f490ec198bed25d87948c89bd896b87832/crates/lean_xmss/src/wots.rs
+pub async fn wots_sign(
+    pp: &Digest,
+    secret: &[u8],
+    e: u32,
+    message: &Message,
+    reveal: impl AsyncFnOnce(&[usize; V]) -> Result<Vec<Digest>, String>,
+) -> Result<Vec<u8>, String> {
+    let (randomizer, digits) = grind(pp, secret, e, message)?;
+    let values = reveal(&digits).await?;
     Ok([randomizer.to_vec(), values.concat()].concat())
 }
 
