@@ -410,7 +410,7 @@ fn lanes_digest(low: u64, high: u64) -> Digest {
 type Inputs = Vec<Vec<Vec<Digest>>>;
 
 /// The conversion of `F(x)` from the signing sharing into the MPC sharing, at each address `x` of each position, as
-/// Section 2.4 of the design note and `doc/dkg.md`, Section 3.4, give it.
+/// `doc/dkg.md`, Section 4.3, gives it.
 ///
 /// - Each holder of a signing term `S` computes `f_S(x) = H16(PRF || k_S || x)` in the clear.
 /// - At `n = 2t - 1` the term `S` is an MPC term and takes `f_S(x)`, as upstream. Nothing moves.
@@ -637,7 +637,7 @@ fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: 
 /// - Nothing signs during the ceremony, so a failed or repeated ceremony needs no lock: only the tree of a unanimous
 ///   vote reaches the disk, with the public key.
 /// - After the vote it erases the MPC keys of a group whose MPC has its own sharing, so a later coalition finds only
-///   the signing seeds and the pair keys (Section 1.2 of the design note).
+///   the signing seeds and the pair keys (`doc/dkg.md`, Section 4.2).
 pub async fn keygen(
     dir: &Path,
     network: &Arc<Network>,
