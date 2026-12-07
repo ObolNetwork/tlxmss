@@ -1,0 +1,10 @@
+//! Threshold leanXMSS: a dealerless DKG (CDI05 replicated sharing, a Keccak circuit and the GS20 check) and PRAWNS
+//! threshold signing, over single-tree leanXMSS. The binary in `main.rs` runs operators over its own TCP mesh; the
+//! modules here are the library a DV client would drive.
+
+#[cfg(test)]
+mod dealer;
+pub mod dkg;
+pub mod node;
+pub mod prawns;
+pub mod wots;
