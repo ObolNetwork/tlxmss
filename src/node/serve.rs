@@ -10,24 +10,28 @@
 //!   exchange is not in PRAWNS or in the leanSPHINCS prototype.
 //! - An operator runs the acknowledgement session of a peer to its end before it takes the next announcement of that
 //!   peer, so the signing session that follows finds the certificate.
+//! - The key share comes from the `prawns` folder, where the DKG of this operator writes it, or from a keystore; the
+//!   records of the agreement stay in a directory of their own, the operator directory for a `prawns` key.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use std::{fs, future};
 
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tokio::task;
+use tokio::{task, time};
 use tracing::{info, instrument};
 
 use crate::dkg::{self, Settings};
 use crate::node::net::{self, Network};
-use crate::node::store::{self, Tree, record};
-use crate::prawns::{self, ChainRow, Group, Operator};
-use crate::wots::{self, Digest, MAX_KEYS, Message};
+use crate::node::store::{self, record};
+use crate::prawns::{self, Operator};
+use crate::signer::KeyShare;
+use crate::wots::{self, MAX_KEYS, Message};
 
 pub type Outcome = Result<Vec<u8>, String>;
 
@@ -65,26 +69,28 @@ impl Session {
         [&[kind][..], &number.to_le_bytes(), &message].concat()
     }
 
-    pub fn parse(bytes: &[u8]) -> Session {
-        let number = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
-        match bytes[0] {
+    pub fn parse(bytes: &[u8]) -> Result<Session, String> {
+        let malformed = || "a malformed session".to_string();
+        let number = u32::from_le_bytes(bytes.get(1..5).ok_or_else(malformed)?.try_into().unwrap());
+        Ok(match bytes[0] {
             0 => Session::Keygen {
                 leaves: number,
                 vrf_slots: bytes.get(5..9).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())),
             },
             2 => {
-                let (quorum, message) = parse_members(&bytes[5..]);
+                let (quorum, message) = parse_members(&bytes[5..]).ok_or_else(malformed)?;
                 Session::Sign {
                     leaf: number,
                     quorum,
                     message: message.to_vec(),
                 }
             }
-            _ => Session::Acknowledge {
+            3 => Session::Acknowledge {
                 leaf: number,
                 message: bytes[5..].to_vec(),
             },
-        }
+            _ => return Err(malformed()),
+        })
     }
 }
 
@@ -92,40 +98,89 @@ fn members(ids: &[usize]) -> Vec<u8> {
     [vec![ids.len() as u8], ids.iter().map(|&j| j as u8).collect()].concat()
 }
 
-fn parse_members(bytes: &[u8]) -> (Vec<usize>, &[u8]) {
-    let count = bytes[0] as usize;
-    let ids = bytes[1..1 + count].iter().map(|&j| j as usize).collect();
-    (ids, &bytes[1 + count..])
+fn parse_members(bytes: &[u8]) -> Option<(Vec<usize>, &[u8])> {
+    let count = *bytes.first()? as usize;
+    let ids = bytes.get(1..1 + count)?.iter().map(|&j| j as usize).collect();
+    Some((ids, &bytes[1 + count..]))
 }
 
-struct Server {
-    id: usize,
-    dir: PathBuf,
-    network: Arc<Network>,
-    settings: Settings,
+/// The state of one operator: its key share once it has one, the directory of its records, and its channels.
+pub(crate) struct Server {
+    pub(crate) id: usize,
+    pub(crate) network: Arc<Network>,
+    key: RwLock<Option<Arc<KeyShare>>>,
+    /// The directory of the acknowledgements and certificates.
+    pub(crate) records: PathBuf,
+    /// The operator directory, where a key ceremony writes the `prawns` folder, with its settings. None for a key from
+    /// a keystore.
+    keygen: Option<(PathBuf, Settings)>,
+    /// The time that a signing, or a session of a peer other than a key ceremony, can take.
+    pub(crate) timeout: Duration,
     sessions: AtomicU32,
     announcing: Mutex<()>,
     /// The lock of the key generation, from the check of the key to the write of its files.
-    keygen: Mutex<()>,
+    keygen_lock: Mutex<()>,
 }
 
 impl Server {
-    async fn start(&self, request: &Session) -> Outcome {
+    pub(crate) fn new(
+        network: Arc<Network>,
+        key: Option<KeyShare>,
+        records: PathBuf,
+        keygen: Option<(PathBuf, Settings)>,
+        timeout: Duration,
+    ) -> Server {
+        Server {
+            id: network.id,
+            network,
+            key: RwLock::new(key.map(Arc::new)),
+            records,
+            keygen,
+            timeout,
+            // A random start, so the sessions of a restarted operator do not reuse the tags of its last run.
+            sessions: AtomicU32::new(rand::random()),
+            announcing: Mutex::new(()),
+            keygen_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn key(&self) -> Result<Arc<KeyShare>, String> {
+        let key = self.key.read().unwrap().clone();
+        key.ok_or_else(|| "no key, run dkg first".into())
+    }
+
+    /// Starts the session of an admin request, and fails a signing after its time limit.
+    pub(crate) async fn start(&self, request: &Session) -> Outcome {
         let session = self.session(request)?;
-        if let Session::Sign { leaf, message, .. } = &session {
+        match session {
+            Session::Keygen { .. } => self.flow(&session).await,
+            _ => time::timeout(self.timeout, self.flow(&session))
+                .await
+                .map_err(|_| self.timed_out())?,
+        }
+    }
+
+    /// Announces and runs a checked session, a sign session after its acknowledgement session.
+    pub(crate) async fn flow(&self, session: &Session) -> Outcome {
+        if let Session::Sign { leaf, message, .. } = session {
             let acknowledge = Session::Acknowledge {
                 leaf: *leaf,
                 message: message.clone(),
             };
             self.announce(&acknowledge).await?;
         }
-        self.announce(&session).await
+        self.announce(session).await
+    }
+
+    pub(crate) fn timed_out(&self) -> String {
+        format!("the signing takes more than {:?}", self.timeout)
     }
 
     async fn announce(&self, session: &Session) -> Outcome {
         // The top byte holds the operator number plus one. So for fewer than `2^24` sessions on
         // each operator, the session numbers of different operators differ and none is 0.
-        let session_id = (self.id as u32 + 1) << 24 | self.sessions.fetch_add(1, Ordering::Relaxed);
+        let count = self.sessions.fetch_add(1, Ordering::Relaxed) & 0xff_ffff;
+        let session_id = (self.id as u32 + 1) << 24 | count;
         let announcement = net::pack(&[&session_id.to_le_bytes()[..], &session.bytes()].concat());
         // The lock gives all peers the announcements of this operator in one order. Else two
         // acknowledgement sessions can wait for each other.
@@ -139,10 +194,12 @@ impl Server {
         self.run(session_id, session).await
     }
 
-    fn session(&self, request: &Session) -> Result<Session, String> {
-        let key = store::key_exists(&self.dir);
+    /// The session of an admin request, with the default quorum, or the reason to refuse it.
+    pub(crate) fn session(&self, request: &Session) -> Result<Session, String> {
+        let key = self.key.read().unwrap().clone();
         match *request {
-            Session::Keygen { .. } if key => Err("the key exists".into()),
+            Session::Keygen { .. } if key.is_some() => Err("the key exists".into()),
+            Session::Keygen { .. } if self.keygen.is_none() => Err("this operator has no key directory".into()),
             Session::Keygen { leaves, .. } if !leaves.is_power_of_two() || leaves > MAX_KEYS => {
                 Err(format!("the leaves must be a power of two up to {MAX_KEYS}"))
             }
@@ -150,21 +207,24 @@ impl Server {
                 Err(format!("the VRF slots must be at most 2^{}", lean_vrf::VRF_TREE_DEPTH))
             }
             Session::Keygen { leaves, vrf_slots } => Ok(Session::Keygen { leaves, vrf_slots }),
-            _ if !key => Err("no key, run dkg first".into()),
-            Session::Sign { ref message, .. } if message.len() != 32 => Err("the message must be 32 bytes".into()),
-            Session::Sign { leaf, .. } if leaf as usize >= Tree::open(&self.dir).keys => {
-                Err(format!("leaf {leaf} has no key"))
-            }
+            Session::Acknowledge { .. } => Err("an admin request is a dkg or a sign request".into()),
             Session::Sign {
                 leaf,
                 ref quorum,
                 ref message,
             } => {
-                let (n, t) = (self.network.n, self.network.n.div_ceil(2));
-                let mut quorum = if quorum.is_empty() {
-                    (0..t).collect()
-                } else {
-                    quorum.clone()
+                let key = key.ok_or("no key, run dkg first")?;
+                if message.len() != 32 {
+                    return Err("the message must be 32 bytes".into());
+                }
+                if leaf as usize >= key.leaves() {
+                    return Err(format!("leaf {leaf} has no key"));
+                }
+                let (n, t) = (self.network.n, key.threshold());
+                // The default quorum is this operator and the next `t - 1` operators.
+                let mut quorum = match quorum.is_empty() {
+                    true => (0..t).map(|k| (self.id + k) % n).collect(),
+                    false => quorum.clone(),
                 };
                 quorum.sort();
                 quorum.dedup();
@@ -183,63 +243,58 @@ impl Server {
                     message: message.clone(),
                 })
             }
-            Session::Acknowledge { .. } => Err("an admin request is a dkg or a sign request".into()),
         }
     }
 
-    async fn run(&self, session_id: u32, session: &Session) -> Outcome {
+    pub(crate) async fn run(&self, session_id: u32, session: &Session) -> Outcome {
         let network = self.network.session(session_id);
         match session {
             Session::Keygen { leaves, vrf_slots } => {
-                let _writing = self.keygen.lock().await;
-                match store::key_exists(&self.dir) {
-                    true => Err("the key exists".into()),
-                    false => {
-                        let rng = &mut StdRng::from_os_rng();
-                        dkg::keygen(&self.dir, &network, *leaves, *vrf_slots, &self.settings, rng).await
-                    }
+                let Some((dir, settings)) = &self.keygen else {
+                    return Err("this operator has no key directory".into());
+                };
+                let _writing = self.keygen_lock.lock().await;
+                if store::key_exists(dir) {
+                    return Err("the key exists".into());
                 }
+                let rng = &mut StdRng::from_os_rng();
+                let reply = dkg::keygen(dir, &network, *leaves, *vrf_slots, settings, rng).await?;
+                *self.key.write().unwrap() = Some(Arc::new(KeyShare::from_prawns(dir)?));
+                Ok(reply)
             }
-            Session::Sign { leaf, quorum, message } => sign(&self.dir, &network, *leaf, quorum, message).await,
-            Session::Acknowledge { leaf, message } => acknowledge(&self.dir, &network, *leaf, message).await,
+            Session::Sign { leaf, quorum, message } => {
+                sign(&*self.key()?, &self.records, &network, *leaf, quorum, message).await
+            }
+            Session::Acknowledge { leaf, message } => acknowledge(&self.records, &network, *leaf, message).await,
         }
     }
 }
 
-pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: PathBuf, settings: Settings) {
-    let mut addresses = [peers, vec![address.to_string()]].concat();
-    // Each operator takes the rank of its address among all addresses, in string order, as its
-    // number.
-    addresses.sort();
-    let (id, n) = (addresses.iter().position(|a| a == address).unwrap(), addresses.len());
-    if Operator::exists(&dir) {
-        assert_eq!(Operator::load(&dir).1.id, id, "the key belongs to another operator");
-    }
-    let listener = std::net::TcpListener::bind(address).unwrap();
-    let network = task::spawn_blocking(move || net::connect(id, listener, addresses))
-        .await
-        .unwrap();
-    let server = Arc::new(Server {
-        id,
-        dir,
-        network,
-        settings,
-        sessions: AtomicU32::new(0),
-        announcing: Mutex::new(()),
-        keygen: Mutex::new(()),
-    });
-    for j in (0..n).filter(|&j| j != id) {
+/// Runs the sessions that the peers announce, in tasks of the current runtime. A session other than a key ceremony
+/// fails after the time limit of a signing.
+pub(crate) fn listen(server: &Arc<Server>) {
+    for j in (0..server.network.n).filter(|&j| j != server.id) {
         let mut announcements = server.network.receiver(j, 0);
         let server = server.clone();
         tokio::spawn(async move {
             while let Some(words) = announcements.recv().await {
                 let announcement = net::unpack(&words);
+                let session = announcement.get(4..).ok_or("a short announcement".to_string());
+                let Ok(session) = session.and_then(Session::parse) else {
+                    info!("operator {j} announces a malformed session");
+                    continue;
+                };
                 let session_id = u32::from_le_bytes(announcement[..4].try_into().unwrap());
-                let session = Session::parse(&announcement[4..]);
                 let acknowledgement = matches!(session, Session::Acknowledge { .. });
                 let server = server.clone();
                 let run = async move {
-                    if let Err(error) = server.run(session_id, &session).await {
+                    let outcome = match session {
+                        Session::Keygen { .. } => server.run(session_id, &session).await,
+                        _ => time::timeout(server.timeout, server.run(session_id, &session))
+                            .await
+                            .unwrap_or_else(|_| Err(server.timed_out())),
+                    };
+                    if let Err(error) = outcome {
                         info!("{error}");
                     }
                 };
@@ -251,6 +306,51 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
             }
         });
     }
+}
+
+/// Where the key share of an operator comes from.
+pub enum KeySource {
+    /// The operator directory: its `prawns` folder holds the key share, or a key ceremony writes it there. The records
+    /// stay in the directory too.
+    Dir(PathBuf),
+    /// A key share from a keystore and its cache, with the directory of its records.
+    Keystore { key: Box<KeyShare>, records: PathBuf },
+}
+
+pub async fn serve(
+    address: &str,
+    admin: Option<&str>,
+    peers: Vec<String>,
+    source: KeySource,
+    settings: Settings,
+    timeout: Duration,
+) {
+    let mut addresses = [peers, vec![address.to_string()]].concat();
+    // Each operator takes the rank of its address among all addresses, in string order, as its
+    // number.
+    addresses.sort();
+    let (id, n) = (addresses.iter().position(|a| a == address).unwrap(), addresses.len());
+    let (key, records, keygen) = match source {
+        KeySource::Dir(dir) => {
+            if Operator::exists(&dir) {
+                assert_eq!(Operator::load(&dir).1.id, id, "the key belongs to another operator");
+            }
+            let key = store::key_exists(&dir).then(|| KeyShare::from_prawns(&dir).unwrap());
+            (key, dir.clone(), Some((dir, settings)))
+        }
+        KeySource::Keystore { key, records } => {
+            assert_eq!(key.id(), id, "the key belongs to another operator");
+            assert_eq!(key.operators(), n, "the key has another count of operators");
+            create_records(&records).unwrap();
+            (Some(*key), records, None)
+        }
+    };
+    let listener = std::net::TcpListener::bind(address).unwrap();
+    let network = task::spawn_blocking(move || net::connect(id, listener, addresses))
+        .await
+        .unwrap();
+    let server = Arc::new(Server::new(network, key, records, keygen, timeout));
+    listen(&server);
     info!("operator {id} of {n} is ready");
     let Some(admin) = admin else {
         return future::pending().await;
@@ -262,7 +362,7 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
         let server = server.clone();
         tokio::spawn(async move {
             let request = Session::parse(&net::read_frame(&mut stream).await);
-            let reply = match server.start(&request).await {
+            let reply = match async { server.start(&request?).await }.await {
                 Ok(bytes) => [vec![0], bytes].concat(),
                 Err(error) => [vec![1], error.into_bytes()].concat(),
             };
@@ -271,35 +371,35 @@ pub async fn serve(address: &str, admin: Option<&str>, peers: Vec<String>, dir: 
     }
 }
 
-/// The key share of the operator, the public key, the rows and the commitment of `leaf`, and its authentication path,
-/// the last part of the signature.
-#[instrument(skip_all)]
-fn load(dir: &Path, leaf: u32) -> (Group, Operator, Vec<u8>, Vec<ChainRow>, Digest, Vec<u8>) {
-    let (group, operator) = Operator::load(dir);
-    let pk = store::read_pk(dir);
-    let tree = Tree::open(dir);
-    let leaf = leaf as usize;
-    assert!(leaf < tree.keys, "leaf {leaf} has no key");
-    (
-        group,
-        operator,
-        pk,
-        tree.cpk(leaf),
-        tree.commitment(leaf),
-        tree.path(leaf),
-    )
+/// Makes the directory of the records, readable only by its owner, if necessary.
+pub fn create_records(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
+/// Signs `(leaf, message)` with the quorum, once `records` holds the certificate of the pair, and checks the signature
+/// with the upstream verifier.
 #[instrument(skip_all, fields(leaf = leaf))]
-pub async fn sign(dir: &Path, network: &Arc<Network>, leaf: u32, quorum: &[usize], message: &[u8]) -> Outcome {
-    certified(dir, leaf, message)?;
+pub async fn sign(
+    key: &KeyShare,
+    records: &Path,
+    network: &Arc<Network>,
+    leaf: u32,
+    quorum: &[usize],
+    message: &[u8],
+) -> Outcome {
+    certified(records, leaf, message)?;
     let message: &Message = message.try_into().map_err(|_| "the message must be 32 bytes")?;
-    let (group, operator, pk, cpk, commitment, path) = load(dir, leaf);
+    let index = leaf as usize;
+    if index >= key.leaves() {
+        return Err(format!("leaf {leaf} has no key"));
+    }
+    let (cpk, commitment, path) = (key.tree.cpk(index), key.tree.commitment(index), key.tree.path(index));
     let mut channel = network.channel_among(quorum);
     let wots = prawns::sign(
         &mut channel,
-        &group,
-        &operator,
+        &key.group,
+        &key.operator,
         quorum,
         leaf,
         message,
@@ -308,7 +408,7 @@ pub async fn sign(dir: &Path, network: &Arc<Network>, leaf: u32, quorum: &[usize
     .await?;
     // The layout of a leanXMSS signature: the leaf index, the randomizer, the chain values and the path.
     let signature = [&leaf.to_le_bytes()[..], &wots, &path].concat();
-    match wots::verify(&pk, message, &signature) {
+    match wots::verify(&key.public_key(), message, &signature) {
         true => Ok(signature),
         false => Err("the signature does not verify".into()),
     }
@@ -352,6 +452,11 @@ pub fn certified(dir: &Path, leaf: u32, message: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Whether the acknowledgement of this operator at `leaf` holds another message, so it refuses `message` there.
+pub fn acknowledged_other(dir: &Path, leaf: u32, message: &[u8]) -> bool {
+    fs::read(dir.join(format!("acknowledgement{leaf}"))).is_ok_and(|bytes| bytes != message)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
@@ -364,15 +469,9 @@ mod tests {
     use crate::prawns::tests::{local_networks, networks};
 
     fn server(dir: &Path, network: Arc<Network>) -> Server {
-        Server {
-            id: network.id,
-            dir: dir.to_path_buf(),
-            network,
-            settings: settings(dkg::BATCH_SIZE),
-            sessions: AtomicU32::new(0),
-            announcing: Mutex::new(()),
-            keygen: Mutex::new(()),
-        }
+        let key = KeyShare::from_prawns(dir).ok();
+        let keygen = Some((dir.to_path_buf(), settings(dkg::BATCH_SIZE)));
+        Server::new(network, key, dir.to_path_buf(), keygen, Duration::from_secs(600))
     }
 
     fn uncertified<T>(leaf: u32) -> Result<T, String> {
@@ -386,12 +485,14 @@ mod tests {
     #[test]
     fn a_second_message_at_a_leaf_gets_no_acknowledgement_no_certificate_and_no_signature() {
         let dirs = temp_dirs(3);
+        dealer::keygen(&dirs, 16, &mut StdRng::from_os_rng());
         let outcomes = local_networks(2, async |network, _| {
             let dir = &dirs[network.id];
             let first = acknowledge(dir, &network, 7, &[1; 32]).await;
             let second = acknowledge(dir, &network, 7, &[2; 32]).await;
-            // Leaf 9 has no record, and no operator has a key. So the signer refuses before it loads a key.
-            let signature = sign(dir, &network, 9, &[0, 1], &[1; 32]).await;
+            // Leaf 9 has no record, so the signer refuses before it opens a channel.
+            let key = KeyShare::from_prawns(dir).unwrap();
+            let signature = sign(&key, dir, &network, 9, &[0, 1], &[1; 32]).await;
             let short = (acknowledge(dir, &network, 8, &[]).await, certified(dir, 8, &[]));
             (first, second, certified(dir, 7, &[2; 32]), signature, short)
         });
@@ -517,8 +618,8 @@ mod tests {
                 .await
                 .unwrap();
             let pk = reply[..32].to_vec();
-            check_vrf(&server.dir, &reply[32..]);
-            let (_, operator) = Operator::load(&server.dir);
+            check_vrf(&server.records, &reply[32..]);
+            let (_, operator) = Operator::load(&server.records);
             assert_eq!(
                 (pk.len(), &pk[16..]),
                 (lean_xmss::PUB_KEY_SIZE, &operator.public_parameter[..])
@@ -656,7 +757,7 @@ mod tests {
         ];
         for (session, bytes) in sessions.iter().zip(bytes) {
             assert_eq!(session.bytes(), bytes);
-            assert_eq!(Session::parse(&bytes).bytes(), bytes);
+            assert_eq!(Session::parse(&bytes).unwrap().bytes(), bytes);
         }
     }
 

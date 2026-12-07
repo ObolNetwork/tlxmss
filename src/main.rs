@@ -9,7 +9,7 @@ use clap::Parser;
 use thlxmss::dkg::mpc::LANES;
 use thlxmss::dkg::mpc::reshare::Reshare;
 use thlxmss::dkg::{BATCH_SIZE, Settings};
-use thlxmss::node::serve::Session;
+use thlxmss::node::serve::{KeySource, Session};
 use thlxmss::node::{net, serve};
 use thlxmss::wots;
 use tikv_jemallocator::Jemalloc;
@@ -69,6 +69,12 @@ enum Command {
             help = "The seconds that a key ceremony can take before this operator votes for its abort"
         )]
         time_limit: u64,
+        #[arg(
+            long,
+            default_value_t = 60,
+            help = "The seconds that a signing, with its acknowledgements, can take before it fails"
+        )]
+        sign_timeout: u64,
     },
     #[command(about = "Generates the key and its tree of the first keys, and prints the public key")]
     Dkg {
@@ -151,6 +157,7 @@ async fn main() {
             batch_size,
             concurrency,
             time_limit,
+            sign_timeout,
         } => {
             parallel::init();
             let settings = Settings {
@@ -159,7 +166,16 @@ async fn main() {
                 concurrency: concurrency.get(),
                 time_limit: Duration::from_secs(time_limit),
             };
-            serve::serve(&addr, admin.as_deref(), peers, sk, settings).await
+            let source = KeySource::Dir(sk);
+            serve::serve(
+                &addr,
+                admin.as_deref(),
+                peers,
+                source,
+                settings,
+                Duration::from_secs(sign_timeout),
+            )
+            .await
         }
         Command::Dkg {
             admin,

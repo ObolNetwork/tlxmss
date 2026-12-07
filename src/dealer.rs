@@ -121,6 +121,7 @@ mod tests {
         keygen(&dirs, leaves, &mut StdRng::from_os_rng());
         let verifies = local_networks(2, async |network, _| {
             let dir = &dirs[network.id];
+            let key = crate::signer::KeyShare::from_prawns(dir).unwrap();
             // Each request runs its two sessions on their own networks, as an operator does.
             let request = async |session: u32| {
                 serve::acknowledge(dir, &network.session(session), leaf, &message)
@@ -128,7 +129,7 @@ mod tests {
                     .unwrap();
                 match quorum.contains(&network.id) {
                     true => Some(
-                        serve::sign(dir, &network.session(session + 1), leaf, &quorum, &message)
+                        serve::sign(&key, dir, &network.session(session + 1), leaf, &quorum, &message)
                             .await
                             .unwrap(),
                     ),
