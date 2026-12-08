@@ -31,6 +31,11 @@ pub const MAX_KEYS: u32 = 1 << 31;
 /// 5, 6 (its own surrogates, a hash of the secret seed), 7 and 12. A test checks this.
 pub const TWEAK_SURROGATE: u8 = 13;
 
+/// The tweak kind of the start of the randomizer search, `R_0 = H(P || (TWEAK_GRIND_BASE, 0, e) || F(A_rnd(e)) || m)`.
+/// No leanXMSS hash of leanVM uses it, so the base is separated from upstream's `first_randomizer` (kind 7) by its
+/// address, not only by the length of its payload. A test checks this.
+pub const TWEAK_GRIND_BASE: u8 = 14;
+
 pub fn xor(a: Digest, b: Digest) -> Digest {
     from_fn(|i| a[i] ^ b[i])
 }
@@ -126,7 +131,7 @@ pub fn grind(
     message: &Message,
 ) -> Result<([u8; RANDOMIZER_LEN], [usize; V]), String> {
     let base = {
-        let mut hasher = hasher(pp, &tweak(TWEAK_RANDOMIZER, 0, e));
+        let mut hasher = hasher(pp, &tweak(TWEAK_GRIND_BASE, 0, e));
         hasher.update(secret).update(message);
         u128::from_le_bytes(hasher.finalize()[..RANDOMIZER_LEN].try_into().unwrap())
     };
@@ -184,6 +189,7 @@ pub mod tests {
             TWEAK_RANDOMIZER,
             TWEAK_MSG,
             TWEAK_SURROGATE,
+            TWEAK_GRIND_BASE,
         ];
         for (kind, step) in kinds.into_iter().flat_map(|kind| (0..8).map(move |step| (kind, step))) {
             let address = address(&tweak(kind, (1 << 24) - 1, u32::MAX).step(step));
@@ -207,6 +213,7 @@ pub mod tests {
         ];
         assert_eq!(upstream, [0, 1, 2, 3, 5, 6, 7, 12]);
         assert!(!upstream.contains(&TWEAK_SURROGATE) && TWEAK_SURROGATE < 32);
+        assert!(!upstream.contains(&TWEAK_GRIND_BASE) && TWEAK_GRIND_BASE < 32 && TWEAK_GRIND_BASE != TWEAK_SURROGATE);
         // The kind byte holds the step in its top 3 bits, so the commitment's address byte 7 differs from upstream's.
         let (commitment, upstream) = (randomizer_address(9, 1), address(&tweak(TWEAK_RANDOMIZER, 0, 9)));
         assert_eq!(

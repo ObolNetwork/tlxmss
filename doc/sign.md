@@ -156,8 +156,10 @@ The exchange ends as soon as $Q$ operators acknowledge $(e, m)$, and $J$ is then
 
 4. $P_i$ computes the start of the search.
 ```math
-R_0 = \mathrm{Th}\big( P,\ A_{\mathrm{rnd}}(e),\ \rho_e \,\Vert\, m \big)
+R_0 = \mathrm{Th}\big( P,\ A_{\mathrm{grind}}(e),\ \rho_e \,\Vert\, m \big)
 ```
+$A_{\mathrm{grind}}(e)$ has its own tweak kind (`TWEAK_GRIND_BASE` = 14), which no leanVM hash uses, so the base is separated from upstream's `first_randomizer` by its address and not only by its payload length.
+
 5. $P_i$ takes the first $R$ of $R_0, R_0 + 1, R_0 + 2, \dots$ (mod $2^{128}$) whose digest is a codeword.
 ```math
 d = \mathrm{Th}\big( P,\ A_{\mathrm{msg}}(e),\ m \,\Vert\, R \big)
