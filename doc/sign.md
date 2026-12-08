@@ -141,7 +141,7 @@ The honest operators must agree on one message for each key before a signer send
 - A deployment needs an agreement layer above the signing, for example the consensus layer that gives the message.
 - The proof of concept has an exchange of acknowledgements in its place (`src/node/serve.rs`). An operator acknowledges one $(e, m)$ for each key, and a signer starts round 1 only with acknowledgements of $(e, m)$ from more than $(n + t - 1)/2$ operators.
 
-The exchange ends as soon as $Q$ operators acknowledge $(e, m)$, and $J$ is then $t$ of them, so up to $n - Q$ silent or refusing operators cost no liveness. $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ by default; an operator can set another $Q$ with $t \le Q \le n$ and $2Q - n - 1 \ge 0$. Two sets of $Q$ acknowledgers share $2Q - n$ operators, so two messages at one key need $2Q - n$ corrupt operators, and the cluster tolerates $\min(t - 1, m, 2Q - n - 1)$; the operator logs a warning when $2Q - n - 1 < t - 1$.
+The exchange ends as soon as $Q$ operators acknowledge $(e, m)$, and $J$ is then $t$ of them, so up to $n - Q$ silent or refusing operators cost no liveness. $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ by default; an operator can set another $Q$ with $t \le Q \le n$ and $2Q - n - 1 \ge 1$ (at $0$, one corrupt operator acknowledging two messages lets two sets of honest operators certify both). Two sets of $Q$ acknowledgers share $2Q - n$ operators, so two messages at one key need $2Q - n$ corrupt operators, and the cluster tolerates $\min(t - 1, m, 2Q - n - 1)$; the operator logs a warning when $2Q - n - 1 < t - 1$.
 
 ### 3.2 Round 1, the randomizer value
 
