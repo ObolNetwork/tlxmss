@@ -34,6 +34,7 @@ signature, which clients verify exactly as they verify a solo validator's.
 | **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "tlxmss"`) holds the ~210 B secret. A byte-identical SSZ cache of public rows, ~3.1 KB per leaf, can be recovered from any operator. |
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
 | **On-chain registration** | [`demo/prereg.py`](demo/prereg.py) signs the EIP-8483 proof of possession at leaf 0. [`demo/eip8483`](demo/eip8483) runs it against the Hegota registration contract (ethereum/sys-asm#60), which accepts it. |
+| **charon spike** | [`examples/charon-spike`](examples/charon-spike): charon's QBFT decides (root, leaf), round-1 shares ride on COMMITs, then one round-2 exchange. 2-of-3 and 3-of-4, with crash and Byzantine tests. |
 | **Measured** | 2-of-3: 883 KB sent per leaf per operator; a ~3-year key in 38.5 min with three operators on one host. 3-of-4: 1.11 MB per leaf. Signing: tens of ms on a LAN, ~0.14 s at 35 ms RTT inside charon's QBFT. |
 
 ## Cluster security
