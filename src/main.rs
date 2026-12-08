@@ -99,6 +99,11 @@ enum Command {
             help = "The seconds that a signing, with its acknowledgements, can take before it fails"
         )]
         sign_timeout: u64,
+        #[arg(
+            long,
+            help = "The acknowledgements of one message that a signing needs, Q: floor((n + t - 1) / 2) + 1 if not given. It must satisfy t <= Q <= n and 2Q - n - 1 >= 0"
+        )]
+        ack_quorum: Option<usize>,
     },
     #[command(about = "Writes the key share of a DKG directory to a keystore and its public cache")]
     Export {
@@ -205,6 +210,7 @@ async fn main() {
             concurrency,
             time_limit,
             sign_timeout,
+            ack_quorum,
         } => {
             parallel::init();
             let settings = Settings {
@@ -234,6 +240,7 @@ async fn main() {
                 source,
                 settings,
                 Duration::from_secs(sign_timeout),
+                ack_quorum,
             )
             .await
         }

@@ -141,6 +141,8 @@ The honest operators must agree on one message for each key before a signer send
 - A deployment needs an agreement layer above the signing, for example the consensus layer that gives the message.
 - The proof of concept has an exchange of acknowledgements in its place (`src/node/serve.rs`). An operator acknowledges one $(e, m)$ for each key, and a signer starts round 1 only with acknowledgements of $(e, m)$ from more than $(n + t - 1)/2$ operators.
 
+The exchange ends as soon as $Q$ operators acknowledge $(e, m)$, and $J$ is then $t$ of them, so up to $n - Q$ silent or refusing operators cost no liveness. $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ by default; an operator can set another $Q$ with $t \le Q \le n$ and $2Q - n - 1 \ge 0$. Two sets of $Q$ acknowledgers share $2Q - n$ operators, so two messages at one key need $2Q - n$ corrupt operators, and the cluster tolerates $\min(t - 1, m, 2Q - n - 1)$; the operator logs a warning when $2Q - n - 1 < t - 1$.
+
 ### 3.2 Round 1, the randomizer value
 
 1. $P_i$ computes $`y_i = \mathsf{Eval}_i(A_{\mathrm{rnd}}(e), m, J)`$ and sends it to each other signer.
@@ -228,7 +230,7 @@ The corruption is adaptive [BBDLN26, Def. 3.2](https://eprint.iacr.org/2026/2142
 
 - Each honest operator signs at most one message at a key, but two quorums can have different honest operators. With $`D = \{0\}`$ in a 2-of-3 committee, the quorums $`\{0, 1\}`$ and $`\{0, 2\}`$ can sign two messages at one key.
 - So the honest operators agree on $(e, m)$ before any of them sends a part, as in 3.1. The formal game has this agreement as the field `bound` of `Tsig.SignerState`.
-- The exchange of the proof of concept gives no liveness, because one silent operator stops it.
+- The exchange of the proof of concept stops at $n - Q + 1$ silent operators, and at one when $Q = n$.
 
 ### 4.2 The formal claim
 

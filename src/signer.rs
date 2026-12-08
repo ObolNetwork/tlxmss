@@ -5,8 +5,9 @@
 //! - [`ThresholdSigner`] owns a small tokio runtime on its own threads. The caller needs no runtime: it submits a job
 //!   and polls its [`Ticket`], or waits on it.
 //! - The signer also answers the sessions that its peers announce, for as long as it lives.
-//! - A signing runs the acknowledgements with all `n` operators and then the 2 PRAWNS rounds with the quorum, and it
-//!   verifies the signature with `lean_xmss::verify` before it returns it.
+//! - A signing runs the acknowledgements with all `n` operators, which end at `Q` matching ones, and then the 2 PRAWNS
+//!   rounds with the quorum, and it verifies the signature with `lean_xmss::verify` before it returns it. One silent
+//!   operator stops it only when `Q = n`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -261,6 +262,18 @@ impl ThresholdSigner {
     /// A network serves one signer at a time; a signer that a client drops and builds again on the same network takes
     /// over the sessions of its peers.
     pub fn new(key: KeyShare, records: &Path, network: Arc<Network>, timeout: Duration) -> Result<Self, String> {
+        ThresholdSigner::with_ack_quorum(key, records, network, timeout, None)
+    }
+
+    /// As [`ThresholdSigner::new`], with the acknowledgement quorum `ack_quorum` in place of the default `⌊(n + t −
+    /// 1)/2⌋ + 1`. [`serve::ack_quorum`] checks it; a quorum below the forgery bound `t − 1` logs a warning.
+    pub fn with_ack_quorum(
+        key: KeyShare,
+        records: &Path,
+        network: Arc<Network>,
+        timeout: Duration,
+        ack_quorum: Option<usize>,
+    ) -> Result<Self, String> {
         if (key.id(), key.operators()) != (network.id, network.n) {
             return Err(format!(
                 "the key is of operator {} of {}, the network of operator {} of {}",
@@ -270,6 +283,7 @@ impl ThresholdSigner {
                 network.n
             ));
         }
+        serve::check_ack_quorum(key.operators(), key.threshold(), ack_quorum)?;
         serve::create_records(records).map_err(|error| format!("{}: {error}", records.display()))?;
         let runtime = runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -277,7 +291,14 @@ impl ThresholdSigner {
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        let server = Arc::new(Server::new(network, Some(key), PathBuf::from(records), None, timeout));
+        let server = Arc::new(Server::new(
+            network,
+            Some(key),
+            PathBuf::from(records),
+            None,
+            timeout,
+            ack_quorum,
+        ));
         let _entered = runtime.enter();
         serve::listen(&server);
         Ok(ThresholdSigner {
@@ -294,7 +315,8 @@ impl ThresholdSigner {
         self.server.id
     }
 
-    /// Signs the 32-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators.
+    /// Signs the 32-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
+    /// acknowledge the root, so a silent operator outside the first `Q` costs no time.
     pub fn submit(&self, leaf: u32, root: [u8; 32]) -> Ticket {
         self.submit_with_quorum(leaf, root, &[])
     }
@@ -393,7 +415,7 @@ mod tests {
                     s.spawn(move || {
                         let dir = &dirs[network.id];
                         let keygen = (dir.to_path_buf(), settings(dkg::BATCH_SIZE));
-                        let server = Server::new(network, None, dir.to_path_buf(), Some(keygen), TIMEOUT);
+                        let server = Server::new(network, None, dir.to_path_buf(), Some(keygen), TIMEOUT, None);
                         let keygen = Session::Keygen {
                             leaves,
                             vrf_slots: 64,
@@ -583,6 +605,87 @@ mod tests {
             let elapsed = started.elapsed();
             assert!((timeout..timeout * 5).contains(&elapsed), "{elapsed:?}");
         }
+    }
+
+    /// Dealt key shares of 8 keys at `t`-of-`n`, from their directories.
+    fn dealt_shape(n: usize, t: usize, dirs: &[TempDir]) -> Vec<KeyShare> {
+        let (group, rng) = (crate::prawns::Group::shape(n, t).unwrap(), &mut StdRng::from_os_rng());
+        let (all_seeds, k_ij) = dealer::secrets(&group, rng);
+        dealer::deal(dirs, &group, rand::Rng::random(rng), &all_seeds, &k_ij, 8);
+        dirs.iter().map(|dir| KeyShare::from_prawns(dir).unwrap()).collect()
+    }
+
+    /// Signers of dealt `t`-of-`n` keys whose last `silent` operators have no signer and no network: they never send.
+    fn with_silent(
+        n: usize,
+        t: usize,
+        silent: usize,
+        timeout: Duration,
+        ack: Option<usize>,
+    ) -> (Vec<ThresholdSigner>, Vec<TempDir>) {
+        let dirs = temp_dirs(n);
+        let keys = dealt_shape(n, t, &dirs);
+        let mut networks = net::memory(n);
+        networks.truncate(n - silent);
+        let signers = keys
+            .into_iter()
+            .zip(networks)
+            .map(|(key, network)| {
+                let records = dirs[network.id].join("records");
+                ThresholdSigner::with_ack_quorum(key, &records, network, timeout, ack).unwrap()
+            })
+            .collect();
+        (signers, dirs)
+    }
+
+    #[test]
+    fn at_3_of_5_one_silent_operator_leaves_signing_live_and_two_time_out() {
+        let (signers, _dirs) = with_silent(5, 3, 1, TIMEOUT, None);
+        let public_key = signers[0].public_key();
+        // Operator 3 takes the request: its default quorum skips the silent operator 4 for operators 0 and 1.
+        for (signer, leaf) in [(0, 0), (3, 1)] {
+            let started = Instant::now();
+            let signature = signers[signer].sign(leaf, [leaf as u8 + 7; 32]).unwrap();
+            assert!(verifies(&public_key, &[leaf as u8 + 7; 32], &signature));
+            assert!(started.elapsed() < TIMEOUT);
+        }
+        // A quorum that names the silent operator still waits for it.
+        let (short, _short_dirs) = with_silent(5, 3, 1, Duration::from_secs(1), None);
+        assert_eq!(
+            short[0].submit_with_quorum(2, [1; 32], &[0, 1, 4]).wait(),
+            Err(SignError::Timeout)
+        );
+        // With two silent operators, Q = 4 acknowledgements cannot come.
+        let timeout = Duration::from_secs(1);
+        let (signers, _two_dirs) = with_silent(5, 3, 2, timeout, None);
+        let started = Instant::now();
+        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        assert!((timeout..timeout * 5).contains(&started.elapsed()));
+    }
+
+    #[test]
+    fn at_3_of_4_one_silent_operator_times_out_with_the_default_quorum_and_signs_with_an_ack_quorum_of_3() {
+        let timeout = Duration::from_secs(1);
+        let (signers, _dirs) = with_silent(4, 3, 1, timeout, None);
+        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        let checked = serve::ack_quorum(4, 3, Some(3)).unwrap();
+        assert_eq!(checked.tolerance, 1);
+        assert!(checked.warning.unwrap().contains("stops only 1 equivocating operators"));
+        let (signers, _live_dirs) = with_silent(4, 3, 1, TIMEOUT, Some(3));
+        let public_key = signers[1].public_key();
+        let signature = signers[1].sign(5, [2; 32]).unwrap();
+        assert!(verifies(&public_key, &[2; 32], &signature));
+    }
+
+    #[test]
+    fn a_signer_refuses_an_ack_quorum_outside_the_bounds() {
+        let dirs = temp_dirs(5);
+        let keys = dealt_shape(5, 3, &dirs);
+        let network = net::memory(5).swap_remove(0);
+        let key = keys.into_iter().next().unwrap();
+        let refused = ThresholdSigner::with_ack_quorum(key, &dirs[0].join("records"), network, TIMEOUT, Some(6));
+        let expected = "the acknowledgement quorum must be between t = 3 and n = 5, not 6";
+        assert_eq!(refused.err().as_deref(), Some(expected));
     }
 
     #[test]
