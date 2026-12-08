@@ -31,6 +31,7 @@ use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Block};
 use primitives::field::F128;
 use primitives::load_at;
+use zeroize::Zeroizing;
 
 use crate::dkg::mpc::reshare::Reshare;
 use crate::node::net::{Channel, Network};
@@ -474,13 +475,13 @@ pub struct Party {
     pub batch_size: usize,
     /// The PRSS keys of the held MPC terms, which key the streams of `rand`, the reshares, the coins and the masks of
     /// `dkg::convert`. At `n = 2t - 1` they are the signing seeds, else the MPC keys of `dkg::seed_gen`.
-    pub seeds: Vec<Key>,
+    pub seeds: Zeroizing<Vec<Key>>,
     /// The signing terms that this operator holds, in term order.
     pub sign_held: Vec<usize>,
     /// The seeds `k_S` of the held signing terms, which key only the PRF of `dkg::convert`.
-    pub prf_seeds: Vec<Key>,
+    pub prf_seeds: Zeroizing<Vec<Key>>,
     /// The pair key `K_ij` with each operator `j`, which keys the streams of the pairwise zero sharing.
-    pairs: Vec<Key>,
+    pairs: Zeroizing<Vec<Key>>,
     /// The session id of the ceremony, `dkg::session`, which each stream key hashes.
     pub session: Key,
     /// A test changes the messages of a reshare with this function, as a corrupt operator can. The
@@ -518,14 +519,14 @@ impl Party {
         Party {
             held,
             sign_held: group.sign.held(network.id),
-            prf_seeds: operator.sk.clone(),
+            prf_seeds: Zeroizing::new(operator.sk.clone()),
             group,
             id: network.id,
             network,
             mode,
             batch_size,
-            seeds: mpc_keys.to_vec(),
-            pairs: operator.k_ij.clone(),
+            seeds: Zeroizing::new(mpc_keys.to_vec()),
+            pairs: Zeroizing::new(operator.k_ij.clone()),
             session,
             #[cfg(test)]
             tamper: |_, outgoing| outgoing,

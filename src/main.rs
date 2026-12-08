@@ -24,6 +24,7 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, Registry, fmt};
+use zeroize::Zeroizing;
 
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
@@ -312,14 +313,18 @@ enum KdfName {
     Pbkdf2,
 }
 
-/// The password of a keystore, from the file without a final newline, or else from `TLXMSS_PASSWORD`.
-fn password(file: Option<&Path>) -> String {
+/// The password of a keystore, from the file without a final newline, or else from `TLXMSS_PASSWORD`, zeroed on drop.
+fn password(file: Option<&Path>) -> Zeroizing<String> {
     match file {
         Some(file) => {
-            let text = fs::read_to_string(file).unwrap_or_else(|error| fail(format!("{}: {error}", file.display())));
-            text.strip_suffix('\n').unwrap_or(&text).to_string()
+            let text = Zeroizing::new(
+                fs::read_to_string(file).unwrap_or_else(|error| fail(format!("{}: {error}", file.display()))),
+            );
+            Zeroizing::new(text.strip_suffix('\n').unwrap_or(&text).to_string())
         }
-        None => env::var("TLXMSS_PASSWORD").unwrap_or_else(|_| fail("give --password-file or TLXMSS_PASSWORD")),
+        None => Zeroizing::new(
+            env::var("TLXMSS_PASSWORD").unwrap_or_else(|_| fail("give --password-file or TLXMSS_PASSWORD")),
+        ),
     }
 }
 

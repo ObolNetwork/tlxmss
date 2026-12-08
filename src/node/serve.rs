@@ -878,7 +878,7 @@ mod tests {
     /// that tree verifies against it.
     fn check_vrf(dir: &std::path::Path, root: &[u8]) {
         let seed = store::read_vrf_seed(dir);
-        let key = lean_vrf::VrfKey::pruned(seed, 0..64).unwrap();
+        let key = lean_vrf::VrfKey::pruned(*seed, 0..64).unwrap();
         assert_eq!(key.root().as_slice(), root);
         assert!(lean_vrf::verify_vrf_proof(&key.root(), 5, &key.proof(5).unwrap()));
     }

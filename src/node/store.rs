@@ -11,6 +11,8 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use zeroize::Zeroizing;
+
 use crate::prawns::{ChainRow, Group, Key, Operator};
 use crate::wots::{Digest, LOG_LIFETIME, V};
 
@@ -41,7 +43,7 @@ impl Operator {
     ///
     /// - At `n = 2t - 1` the header is `[t, id]`, as upstream.
     /// - Else it is `[0x80 | t, id, n]`. No upstream file has a first byte above 16.
-    pub fn bytes(&self, group: &Group) -> Vec<u8> {
+    pub fn bytes(&self, group: &Group) -> Zeroizing<Vec<u8>> {
         let header = match group.native() {
             true => vec![group.t as u8, self.id as u8],
             false => vec![0x80 | group.t as u8, self.id as u8, group.n as u8],
@@ -49,14 +51,15 @@ impl Operator {
         [
             &header[..],
             &self.public_parameter,
-            &self.sk.concat(),
-            &self.k_ij.concat(),
+            &Zeroizing::new(self.sk.concat()),
+            &Zeroizing::new(self.k_ij.concat()),
         ]
         .concat()
+        .into()
     }
 
     pub fn load(dir: &Path) -> (Group, Operator) {
-        Operator::from_bytes(&fs::read(prawns(dir, "operator")).unwrap()).unwrap()
+        Operator::from_bytes(&Zeroizing::new(fs::read(prawns(dir, "operator")).unwrap())).unwrap()
     }
 
     /// The signing group, the operator number and the length of the header of the bytes of [`Operator::bytes`]. The
@@ -90,10 +93,11 @@ impl Operator {
         if bytes.len() != end {
             return Err("the file of the operator is not complete".to_string());
         }
-        let keys: Vec<Key> = bytes[header + 16..end]
+        let keys: Zeroizing<Vec<Key>> = bytes[header + 16..end]
             .chunks(32)
             .map(|k| k.try_into().unwrap())
-            .collect();
+            .collect::<Vec<Key>>()
+            .into();
         let operator = Operator {
             id,
             public_parameter: bytes[header..header + 16].try_into().unwrap(),
@@ -131,13 +135,14 @@ fn mpc_keys_file(dir: &Path) -> PathBuf {
 }
 
 pub fn write_mpc_keys(dir: &Path, keys: &[Key]) {
-    write_secret(&mpc_keys_file(dir), &keys.concat());
+    write_secret(&mpc_keys_file(dir), &Zeroizing::new(keys.concat()));
 }
 
 /// The PRSS keys of the held MPC terms, if the file is there.
-pub fn read_mpc_keys(dir: &Path) -> Option<Vec<Key>> {
-    let bytes = fs::read(mpc_keys_file(dir)).ok()?;
-    Some(bytes.chunks(32).map(|key| key.try_into().unwrap()).collect())
+pub fn read_mpc_keys(dir: &Path) -> Option<Zeroizing<Vec<Key>>> {
+    let bytes = Zeroizing::new(fs::read(mpc_keys_file(dir)).ok()?);
+    let keys: Vec<Key> = bytes.chunks(32).map(|key| key.try_into().unwrap()).collect();
+    Some(keys.into())
 }
 
 /// Erases the PRSS keys of the MPC terms: it overwrites the file with zeros, syncs it, and removes it.
@@ -164,13 +169,14 @@ pub fn write_vrf_seed(dir: &Path, seed: &[u8; 32]) {
     write_secret(&prawns(dir, "vrf_seed"), seed);
 }
 
-pub fn read_vrf_seed(dir: &Path) -> [u8; 32] {
-    fs::read(prawns(dir, "vrf_seed")).unwrap().try_into().unwrap()
+pub fn read_vrf_seed(dir: &Path) -> Zeroizing<[u8; 32]> {
+    try_read_vrf_seed(dir).unwrap()
 }
 
 /// The VRF seed, if the key has one: the trusted dealer writes none.
-pub fn try_read_vrf_seed(dir: &Path) -> Option<[u8; 32]> {
-    fs::read(prawns(dir, "vrf_seed")).ok()?.try_into().ok()
+pub fn try_read_vrf_seed(dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(fs::read(prawns(dir, "vrf_seed")).ok()?);
+    Some(Zeroizing::new(bytes[..].try_into().ok()?))
 }
 
 /// The slot count and the root of the VRF tree over slots `0..slots`.

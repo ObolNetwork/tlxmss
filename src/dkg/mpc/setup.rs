@@ -23,6 +23,7 @@
 use std::iter;
 
 use rand::{CryptoRng, Rng};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::dkg::mpc::MpcGroup;
 use crate::node::net::Channel;
@@ -88,13 +89,15 @@ async fn reveal(
 
 /// The fresh parts that one operator deals in a setup, one for each signing term, one for each MPC term if the MPC
 /// has its own sharing, and one for each other operator.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Parts {
     terms: Vec<Key>,
     mpc: Vec<Key>,
     pairs: Vec<Key>,
 }
 
-/// The keys of one operator from a setup.
+/// The keys of one operator from a setup, zeroed on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Keys {
     /// The seeds of the held signing terms, in term order.
     pub sk: Vec<Key>,
@@ -151,11 +154,12 @@ impl Parts {
         };
         let derived = |access: &Group, kind: KeyKind, own: &[Key], mpc: bool| -> Vec<Key> {
             let keys = access.held(id).into_iter().map(|k| {
-                let parts: Vec<Vec<u8>> = access
+                let parts: Zeroizing<Vec<Vec<u8>>> = access
                     .holders(k)
                     .into_iter()
                     .map(|j| part(access, own, mpc, j, k))
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
                 derive(kind, &parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
             });
             keys.collect()

@@ -995,8 +995,10 @@ The commit-reveal and echo of 3.1 run as before, with more parts.
 - The operator file and the keystore hold only $k_S$ and $K_{ij}$, with the header $[\mathtt{0x80} \mid t, i, n]$. The
   MPC keys are ceremony state: a retry of the tree needs them, so they stay in `prawns/mpc_keys` until the unanimous
   vote on the tree, and then the operator overwrites and deletes the file. A coalition that corrupts an operator later
-  finds only the signing seeds and the pair keys, and faces the bound $t - 1$ (design note, Section 1.2). The memory of
-  the process is not zeroized.
+  finds only the signing seeds and the pair keys, and faces the bound $t - 1$ (design note, Section 1.2). An overwrite
+  is not guaranteed to destroy the data on an SSD or a journaled or copy-on-write filesystem, which can keep the old
+  blocks. The process zeroes the MPC keys, the seeds, the pair keys and the VRF seed in memory on drop (`zeroize`), but
+  not copies outside its control: the stack, swap, the upstream VRF key and the KDF working memory.
 
 ### 4.3 The conversion
 

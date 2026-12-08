@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use tokio::runtime::{self, Runtime};
 use tokio::time;
+use zeroize::Zeroizing;
 
 use crate::cache::{self, Cache};
 use crate::keystore::{Kdf, Keystore, Public, Secret};
@@ -67,7 +68,7 @@ pub struct KeyShare {
     pub(crate) group: Group,
     pub(crate) operator: Operator,
     public_key: [u8; 32],
-    vrf_seed: Option<[u8; 32]>,
+    vrf_seed: Option<Zeroizing<[u8; 32]>>,
     pub(crate) tree: PublicTree,
 }
 
@@ -134,7 +135,7 @@ impl KeyShare {
             group,
             operator,
             public_key: public.pubkey,
-            vrf_seed: secret.vrf_seed,
+            vrf_seed: secret.vrf_seed.map(Zeroizing::new),
             tree: PublicTree::Cache(cache),
         })
     }
@@ -163,8 +164,8 @@ impl KeyShare {
     }
 
     /// The VRF seed that all operators know, if the key has one.
-    pub fn vrf_seed(&self) -> Option<[u8; 32]> {
-        self.vrf_seed
+    pub fn vrf_seed(&self) -> Option<&[u8; 32]> {
+        self.vrf_seed.as_deref()
     }
 }
 
@@ -186,8 +187,8 @@ pub fn export(dir: &Path, password: &str, kdf: Kdf, keystore: &Path, cache: &Pat
         cache_checksum,
     };
     let secret = Secret {
-        operator: key.operator.bytes(&key.group),
-        vrf_seed: key.vrf_seed,
+        operator: key.operator.bytes(&key.group).to_vec(),
+        vrf_seed: key.vrf_seed.as_deref().copied(),
     };
     let written = Keystore::new(&secret, &public, password, kdf);
     written.write(keystore)?;
@@ -702,6 +703,78 @@ mod tests {
             assert!(signatures.iter().all(|signature| *signature == signatures[0]));
             assert!(verifies(&public_key, &root, &signatures[0]));
         }
+    }
+
+    /// With `T: Copy` both impls apply, so `<T as NotCopy<_>>::check` is ambiguous and does not compile: a call that
+    /// compiles shows that `T` is not `Copy`.
+    trait NotCopy<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotCopy<()> for T {}
+    struct IsCopy;
+    impl<T: Copy> NotCopy<IsCopy> for T {}
+
+    /// As [`NotCopy`], for `Clone`.
+    trait NotClone<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotClone<()> for T {}
+    struct IsClone;
+    impl<T: Clone> NotClone<IsClone> for T {}
+
+    fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    #[test]
+    fn the_secret_types_are_neither_copy_nor_clone_and_are_zeroed_on_drop() {
+        use crate::dkg::mpc::setup::{Keys, Parts};
+        use crate::keystore::Secret;
+        use crate::prawns::Operator;
+        <Operator as NotCopy<_>>::check();
+        <Operator as NotClone<_>>::check();
+        <Secret as NotCopy<_>>::check();
+        <Secret as NotClone<_>>::check();
+        <KeyShare as NotCopy<_>>::check();
+        <KeyShare as NotClone<_>>::check();
+        <Keys as NotClone<_>>::check();
+        <Parts as NotClone<_>>::check();
+        zeroized_on_drop::<Operator>();
+        zeroized_on_drop::<Secret>();
+        zeroized_on_drop::<Keys>();
+        zeroized_on_drop::<Parts>();
+        // The buffers of the keystore, the files and the ceremony.
+        zeroized_on_drop::<Zeroizing<[u8; 32]>>();
+        let _: fn(&str) -> Zeroizing<Vec<u8>> = crate::keystore::encode_password;
+        type Decrypt = fn(&crate::keystore::Crypto, &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
+        let _: Decrypt = crate::keystore::decrypt;
+        let _: fn(&Path) -> Option<Zeroizing<[u8; 32]>> = store::try_read_vrf_seed;
+        let _: fn(&Path) -> Option<Zeroizing<Vec<crate::prawns::Key>>> = store::read_mpc_keys;
+        let _: fn(&Operator, &Group) -> Zeroizing<Vec<u8>> = Operator::bytes;
+        let _: fn(&KeyShare) -> Option<&[u8; 32]> = KeyShare::vrf_seed;
+    }
+
+    #[test]
+    fn the_debug_of_an_operator_and_of_a_secret_shows_no_key_byte() {
+        let operator = Operator {
+            id: 1,
+            public_parameter: [7; 16],
+            sk: vec![[0xab; 32]; 2],
+            k_ij: vec![[0xcd; 32]; 3],
+        };
+        let debug = format!("{operator:?}");
+        assert_eq!(
+            debug,
+            "Operator { id: 1, public_parameter: \"07070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
+             redacted keys] }"
+        );
+        let secret = crate::keystore::Secret {
+            operator: operator.bytes(&Group::new(2)).to_vec(),
+            vrf_seed: Some([0xef; 32]),
+        };
+        let debug = format!("{secret:?}");
+        assert_eq!(
+            debug,
+            "Secret { operator: [178 redacted bytes], vrf_seed: Some(\"[redacted]\") }"
+        );
     }
 
     #[test]
