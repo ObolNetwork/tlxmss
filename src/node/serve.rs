@@ -3,9 +3,14 @@
 //!
 //! - An admin sign request first runs the agreement on `(leaf, message)` with all operators, and then the 2 signing
 //!   rounds with the quorum. The note assumes this agreement by consensus.
-//! - The PoC does the agreement with one exchange of acknowledgements. A signer signs only a message that `Q = ⌊(n +
-//!   f)/2⌋ + 1` operators acknowledged, and each operator acknowledges one message for each leaf.
-//! - Without the agreement, two quorums that share only corrupt operators can sign two messages at one key.
+//! - The PoC does the agreement with one exchange of acknowledgements. A signer signs only a message that `Q`
+//!   operators acknowledged, and each operator acknowledges one message for each leaf. `Q = ⌊(n + t − 1)/2⌋ + 1` by
+//!   default; [`ack_quorum`] checks another.
+//! - The round ends as soon as `Q` acknowledgements of the pair are in. A silent or refusing operator costs liveness
+//!   only: the round fails once all have answered without `Q`, or at the time limit.
+//! - The default quorum of a request is this operator and the next `t − 1` operators that acknowledged.
+//! - Without the agreement, two quorums that share only corrupt operators can sign two messages at one key. Two sets
+//!   of `Q` acknowledgers share `2Q − n` operators, so the round stops a coalition of `2Q − n − 1`.
 //! - The count follows the condition `t > (n + f)/2` of PRAWNS (ePrint 2026/2142), applied to the acknowledgements. The
 //!   exchange is not in PRAWNS or in the leanSPHINCS prototype.
 //! - An operator runs the acknowledgement session of a peer to its end before it takes the next announcement of that
@@ -24,7 +29,7 @@ use rand::rngs::StdRng;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::{task, time};
-use tracing::{info, instrument};
+use tracing::{info, instrument, warn};
 
 use crate::dkg::{self, Settings};
 use crate::node::net::{self, Network};
@@ -34,6 +39,61 @@ use crate::signer::KeyShare;
 use crate::wots::{self, MAX_KEYS, Message};
 
 pub type Outcome = Result<Vec<u8>, String>;
+
+/// How long a finished acknowledgement round keeps taking the late acknowledgements, before it drops its channel.
+const LINGER: Duration = Duration::from_secs(30);
+
+/// The default acknowledgement quorum `Q = ⌊(n + t − 1)/2⌋ + 1`: all `n` at 2-of-3 and 3-of-4, 4 of 5 at 3-of-5.
+pub fn default_ack_quorum(n: usize, t: usize) -> usize {
+    (n + t - 1) / 2 + 1
+}
+
+/// An acknowledgement quorum that [`ack_quorum`] accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AckQuorum {
+    pub q: usize,
+    /// The compromised operators that the cluster tolerates before a forgery: `min(t − 1, m, 2Q − n − 1)` with `m =
+    /// ⌊(n − 1)/2⌋`, the bound of the MPC.
+    pub tolerance: usize,
+    /// The warning to log when the equivocation bound `2Q − n − 1` is below `t − 1`.
+    pub warning: Option<String>,
+}
+
+/// The acknowledgement quorum of a `t`-of-`n` cluster, `q` or else the default, with the forgery tolerance that it
+/// gives. It refuses a `q` outside `t..=n` or with `2q − n − 1 < 0`, where two disjoint sets of acknowledgers could
+/// certify two messages at one leaf with no corrupt operator.
+pub fn ack_quorum(n: usize, t: usize, q: Option<usize>) -> Result<AckQuorum, String> {
+    let q = q.unwrap_or_else(|| default_ack_quorum(n, t));
+    if q < t || q > n {
+        return Err(format!(
+            "the acknowledgement quorum must be between t = {t} and n = {n}, not {q}"
+        ));
+    }
+    if 2 * q < n + 1 {
+        return Err(format!(
+            "an acknowledgement quorum of {q} of {n} lets two messages be certified at one leaf: 2Q - n - 1 must be at least 0"
+        ));
+    }
+    let equivocation = 2 * q - n - 1;
+    let tolerance = (t - 1).min((n - 1) / 2).min(equivocation);
+    let warning = (equivocation < t - 1).then(|| {
+        format!(
+            "the acknowledgement quorum {q} of {n} stops only {equivocation} equivocating operators, below t - 1 = {}: \
+             the cluster tolerates {tolerance} compromised operators before a forgery",
+            t - 1
+        )
+    });
+    Ok(AckQuorum { q, tolerance, warning })
+}
+
+/// Checks the acknowledgement quorum and logs its warning, if any.
+pub fn check_ack_quorum(n: usize, t: usize, q: Option<usize>) -> Result<usize, String> {
+    let checked = ack_quorum(n, t, q)?;
+    if let Some(warning) = &checked.warning {
+        warn!("{warning}");
+    }
+    Ok(checked.q)
+}
 
 pub enum Session {
     Keygen {
@@ -131,6 +191,8 @@ pub(crate) struct Server {
     keygen: Option<(PathBuf, Settings)>,
     /// The time that a signing, or a session of a peer other than a key ceremony, can take.
     pub(crate) timeout: Duration,
+    /// The acknowledgement quorum that the operator sets, else the default of the key.
+    ack_quorum: Option<usize>,
     sessions: AtomicU32,
     announcing: Mutex<()>,
     /// The lock of the key generation, from the check of the key to the write of its files.
@@ -144,6 +206,7 @@ impl Server {
         records: PathBuf,
         keygen: Option<(PathBuf, Settings)>,
         timeout: Duration,
+        ack_quorum: Option<usize>,
     ) -> Server {
         Server {
             id: network.id,
@@ -152,6 +215,7 @@ impl Server {
             records,
             keygen,
             timeout,
+            ack_quorum,
             // A random start, so the sessions of a restarted operator do not reuse the tags of its last run.
             sessions: AtomicU32::new(rand::random()),
             announcing: Mutex::new(()),
@@ -162,6 +226,14 @@ impl Server {
     pub(crate) fn key(&self) -> Result<Arc<KeyShare>, String> {
         let key = self.key.read().unwrap().clone();
         key.ok_or_else(|| "no key, run dkg first".into())
+    }
+
+    /// The acknowledgement quorum of the key. An operator with no key yet needs all `n`.
+    fn quorum_of_acks(&self) -> Result<usize, String> {
+        match self.key.read().unwrap().clone() {
+            Some(key) => ack_quorum(self.network.n, key.threshold(), self.ack_quorum).map(|checked| checked.q),
+            None => Ok(self.network.n),
+        }
     }
 
     /// Starts the session of an admin request, and fails a signing after its time limit.
@@ -175,16 +247,45 @@ impl Server {
         }
     }
 
-    /// Announces and runs a checked session, a sign session after its acknowledgement session.
+    /// Announces and runs a checked session, a sign session after its acknowledgement session. A sign session with no
+    /// quorum takes this operator and the next `t − 1` operators that acknowledged.
     pub(crate) async fn flow(&self, session: &Session) -> Outcome {
-        if let Session::Sign { leaf, message, .. } = session {
-            let acknowledge = Session::Acknowledge {
-                leaf: *leaf,
-                message: message.clone(),
-            };
-            self.announce(&acknowledge).await?;
+        let Session::Sign { leaf, quorum, message } = session else {
+            return self.announce(session).await;
+        };
+        let acknowledge = Session::Acknowledge {
+            leaf: *leaf,
+            message: message.clone(),
+        };
+        let acknowledgers: Vec<usize> = self.announce(&acknowledge).await?.iter().map(|&j| j as usize).collect();
+        let quorum = match quorum.is_empty() {
+            true => self.live_quorum(&acknowledgers)?,
+            false => quorum.clone(),
+        };
+        let sign = Session::Sign {
+            leaf: *leaf,
+            quorum,
+            message: message.clone(),
+        };
+        self.announce(&sign).await
+    }
+
+    /// This operator and the next `t − 1` operators, in the cyclic order of their numbers, among the acknowledgers.
+    fn live_quorum(&self, acknowledgers: &[usize]) -> Result<Vec<usize>, String> {
+        let (n, t) = (self.network.n, self.key()?.threshold());
+        let mut quorum: Vec<usize> = (0..n)
+            .map(|k| (self.id + k) % n)
+            .filter(|j| acknowledgers.contains(j))
+            .take(t)
+            .collect();
+        if quorum.len() < t || !quorum.contains(&self.id) {
+            return Err(format!(
+                "{} operators acknowledge, a quorum needs {t}",
+                acknowledgers.len()
+            ));
         }
-        self.announce(session).await
+        quorum.sort();
+        Ok(quorum)
     }
 
     pub(crate) fn timed_out(&self) -> String {
@@ -202,14 +303,15 @@ impl Server {
         let sending = self.announcing.lock().await;
         for j in session.participants(self.network.n) {
             if j != self.id {
-                self.network.send(j, 0, announcement.clone());
+                self.network.try_send(j, 0, announcement.clone());
             }
         }
         drop(sending);
         self.run(session_id, session).await
     }
 
-    /// The session of an admin request, with the default quorum, or the reason to refuse it.
+    /// The checked session of an admin request, or the reason to refuse it. A sign request with no quorum keeps none,
+    /// and [`Server::flow`] chooses it among the operators that acknowledge.
     pub(crate) fn session(&self, request: &Session) -> Result<Session, String> {
         let key = self.key.read().unwrap().clone();
         match *request {
@@ -228,11 +330,14 @@ impl Server {
                 leaves,
                 vrf_slots,
                 threshold,
-            } => Ok(Session::Keygen {
-                leaves,
-                vrf_slots,
-                threshold,
-            }),
+            } => {
+                ack_quorum(self.network.n, self.keygen_threshold(threshold)?, self.ack_quorum)?;
+                Ok(Session::Keygen {
+                    leaves,
+                    vrf_slots,
+                    threshold,
+                })
+            }
             Session::Acknowledge { .. } => Err("an admin request is a dkg or a sign request".into()),
             Session::Sign {
                 leaf,
@@ -247,11 +352,15 @@ impl Server {
                     return Err(format!("leaf {leaf} has no key"));
                 }
                 let (n, t) = (self.network.n, key.threshold());
-                // The default quorum is this operator and the next `t - 1` operators.
-                let mut quorum = match quorum.is_empty() {
-                    true => (0..t).map(|k| (self.id + k) % n).collect(),
-                    false => quorum.clone(),
-                };
+                ack_quorum(n, t, self.ack_quorum)?;
+                if quorum.is_empty() {
+                    return Ok(Session::Sign {
+                        leaf,
+                        quorum: vec![],
+                        message: message.clone(),
+                    });
+                }
+                let mut quorum = quorum.clone();
                 quorum.sort();
                 quorum.dedup();
                 if quorum.len() != t || quorum.iter().any(|&j| j >= n) {
@@ -307,13 +416,23 @@ impl Server {
                 }
                 let rng = &mut StdRng::from_os_rng();
                 let reply = dkg::keygen(dir, &network, *leaves, *vrf_slots, settings, rng).await?;
-                *self.key.write().unwrap() = Some(Arc::new(KeyShare::from_prawns(dir)?));
+                let key = KeyShare::from_prawns(dir)?;
+                check_ack_quorum(self.network.n, key.threshold(), self.ack_quorum)?;
+                *self.key.write().unwrap() = Some(Arc::new(key));
                 Ok(reply)
             }
             Session::Sign { leaf, quorum, message } => {
-                sign(&*self.key()?, &self.records, &network, *leaf, quorum, message).await
+                let key = self.key()?;
+                if quorum.len() != key.threshold() {
+                    return Err(format!("the quorum must be {} operators", key.threshold()));
+                }
+                sign(&key, &self.records, &network, *leaf, quorum, message).await
             }
-            Session::Acknowledge { leaf, message } => acknowledge(&self.records, &network, *leaf, message).await,
+            Session::Acknowledge { leaf, message } => {
+                let q = self.quorum_of_acks()?;
+                let acknowledgers = acknowledgers(&self.records, &network, *leaf, message, q).await?;
+                Ok(acknowledgers.iter().map(|&j| j as u8).collect())
+            }
         }
     }
 }
@@ -372,6 +491,7 @@ pub async fn serve(
     source: KeySource,
     settings: Settings,
     timeout: Duration,
+    ack_quorum: Option<usize>,
 ) {
     let mut addresses = [peers, vec![address.to_string()]].concat();
     // Each operator takes the rank of its address among all addresses, in string order, as its
@@ -397,7 +517,10 @@ pub async fn serve(
     let network = task::spawn_blocking(move || net::connect(id, listener, addresses))
         .await
         .unwrap();
-    let server = Arc::new(Server::new(network, key, records, keygen, timeout));
+    if let Some(key) = &key {
+        check_ack_quorum(n, key.threshold(), ack_quorum).unwrap_or_else(|error| panic!("{error}"));
+    }
+    let server = Arc::new(Server::new(network, key, records, keygen, timeout, ack_quorum));
     listen(&server);
     info!("operator {id} of {n} is ready");
     let Some(admin) = admin else {
@@ -462,34 +585,61 @@ pub async fn sign(
     }
 }
 
-/// The exchange of acknowledgements. It certifies `(leaf, message)` when `Q` operators acknowledge
-/// exactly this pair.
+/// The exchange of acknowledgements, as [`acknowledgers`], with an empty reply.
+pub async fn acknowledge(dir: &Path, network: &Arc<Network>, leaf: u32, message: &[u8], q: usize) -> Outcome {
+    acknowledgers(dir, network, leaf, message, q).await.map(|_| vec![])
+}
+
+/// The exchange of acknowledgements. It certifies `(leaf, message)` when `q` operators, this one included, acknowledge
+/// exactly this pair, and gives those operators.
 ///
-/// `f = n / 2`, as upstream. At 3-of-4 that is `Q = 4`, which stops a coalition of `t - 1 = 2`, the bound against a
-/// coalition that corrupts after the DKG erased its MPC keys.
+/// - The round ends at the `q`-th matching acknowledgement. It fails once all operators have answered without `q`; a
+///   silent operator leaves it to the time limit of the caller.
+/// - Two sets of `q` acknowledgers share `2q − n` operators, and an honest operator acknowledges one message at a leaf.
+///   So two messages at one leaf need `2q − n` corrupt operators, as [`ack_quorum`] states.
 #[instrument(skip_all, fields(leaf = leaf))]
-pub async fn acknowledge(dir: &Path, network: &Arc<Network>, leaf: u32, message: &[u8]) -> Outcome {
-    let (n, f) = (network.n, network.n / 2);
-    let q = (n + f) / 2 + 1;
+pub async fn acknowledgers(
+    dir: &Path,
+    network: &Arc<Network>,
+    leaf: u32,
+    message: &[u8],
+    q: usize,
+) -> Result<Vec<usize>, String> {
+    let (n, id) = (network.n, network.id);
     let own = match message.len() {
         32 => record(dir, &format!("acknowledgement{leaf}"), message),
         _ => Err("the message must be 32 bytes".into()),
     };
-    // An operator that refuses still takes part with an empty acknowledgement, so the others can
-    // count the rest.
+    // An operator that refuses still sends an empty acknowledgement, so the others can count the rest, and then stops.
     let pair = [&leaf.to_le_bytes()[..], message].concat();
     let acknowledgement = match own {
         Ok(()) => pair.clone(),
         Err(_) => vec![],
     };
-    let received = network.channel().exchange_bytes(vec![acknowledgement; n]).await?;
+    let matching = |received: &[Option<Vec<u8>>]| {
+        (0..n)
+            .filter(|&j| j == id || received[j].as_deref() == Some(&pair[..]))
+            .collect::<Vec<usize>>()
+    };
+    let mut channel = network.channel();
+    let (received, _, waiting) = channel
+        .gather_bytes(vec![acknowledgement; n], |received| {
+            own.is_err() || matching(received).len() >= q
+        })
+        .await;
+    if waiting.contains(&true) {
+        tokio::spawn(channel.drain(waiting, LINGER));
+    }
     own?;
-    let count = (0..n).filter(|&j| j == network.id || received[j] == pair).count();
-    if count < q {
-        return Err(format!("{count} of the {q} needed operators acknowledge"));
+    let acknowledgers = matching(&received);
+    if acknowledgers.len() < q {
+        return Err(format!(
+            "{} of the {q} needed operators acknowledge",
+            acknowledgers.len()
+        ));
     }
     record(dir, &format!("certificate{leaf}"), message)?;
-    Ok(vec![])
+    Ok(acknowledgers)
 }
 
 /// The operator signs `(leaf, message)` only when its acknowledgement and its certificate both hold
@@ -522,7 +672,7 @@ mod tests {
     fn server(dir: &Path, network: Arc<Network>) -> Server {
         let key = KeyShare::from_prawns(dir).ok();
         let keygen = Some((dir.to_path_buf(), settings(dkg::BATCH_SIZE)));
-        Server::new(network, key, dir.to_path_buf(), keygen, Duration::from_secs(600))
+        Server::new(network, key, dir.to_path_buf(), keygen, Duration::from_secs(600), None)
     }
 
     fn uncertified<T>(leaf: u32) -> Result<T, String> {
@@ -539,12 +689,12 @@ mod tests {
         dealer::keygen(&dirs, 16, &mut StdRng::from_os_rng());
         let outcomes = local_networks(2, async |network, _| {
             let dir = &dirs[network.id];
-            let first = acknowledge(dir, &network, 7, &[1; 32]).await;
-            let second = acknowledge(dir, &network, 7, &[2; 32]).await;
+            let first = acknowledge(dir, &network, 7, &[1; 32], 3).await;
+            let second = acknowledge(dir, &network, 7, &[2; 32], 3).await;
             // Leaf 9 has no record, so the signer refuses before it opens a channel.
             let key = KeyShare::from_prawns(dir).unwrap();
             let signature = sign(&key, dir, &network, 9, &[0, 1], &[1; 32]).await;
-            let short = (acknowledge(dir, &network, 8, &[]).await, certified(dir, 8, &[]));
+            let short = (acknowledge(dir, &network, 8, &[], 3).await, certified(dir, 8, &[]));
             (first, second, certified(dir, 7, &[2; 32]), signature, short)
         });
         let short = (Err("the message must be 32 bytes".to_string()), uncertified(8));
@@ -574,7 +724,7 @@ mod tests {
                     record(dir, "acknowledgement7", &[2; 32]).unwrap();
                 }
                 (
-                    acknowledge(dir, &network, 7, &[1; 32]).await,
+                    acknowledge(dir, &network, 7, &[1; 32], 4).await,
                     certified(dir, 7, &[1; 32]),
                 )
             });
@@ -588,12 +738,82 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_quorum_must_stop_two_disjoint_sets_and_warns_below_the_threshold_bound() {
+        let checked = |n, t, q| ack_quorum(n, t, q).map(|c| (c.q, c.tolerance, c.warning.is_some()));
+        assert_eq!(checked(3, 2, None), Ok((3, 1, false)));
+        assert_eq!(checked(5, 3, None), Ok((4, 2, false)));
+        assert_eq!(checked(4, 3, None), Ok((4, 1, false)));
+        assert_eq!(checked(4, 2, None), Ok((3, 1, false)));
+        assert_eq!(checked(4, 3, Some(3)), Ok((3, 1, true)));
+        assert_eq!(checked(5, 3, Some(3)), Ok((3, 0, true)));
+        let bounds = |q| {
+            Err(format!(
+                "the acknowledgement quorum must be between t = 3 and n = 5, not {q}"
+            ))
+        };
+        assert_eq!(checked(5, 3, Some(2)), bounds(2));
+        assert_eq!(checked(5, 3, Some(6)), bounds(6));
+        assert_eq!(
+            checked(6, 3, Some(3)),
+            Err("an acknowledgement quorum of 3 of 6 lets two messages be certified at one leaf: 2Q - n - 1 must be at least 0".into())
+        );
+        let warning = ack_quorum(5, 3, Some(3)).unwrap().warning.unwrap();
+        assert!(
+            warning.contains("stops only 0 equivocating operators, below t - 1 = 2"),
+            "{warning}"
+        );
+        assert!(warning.contains("tolerates 0 compromised operators"), "{warning}");
+    }
+
+    /// The messages that the honest operators certify at leaf 7, with `q` acknowledgements at `n` operators, when the
+    /// honest operator `j` acknowledges message `split >> j & 1` and the last operator is corrupt: it acknowledges to
+    /// each honest operator the message of that operator.
+    fn certified_under_equivocation(n: usize, t: usize, q: usize, split: usize) -> Vec<u8> {
+        let dirs = temp_dirs(n);
+        let message = |j: usize| [(split >> j & 1) as u8 + 1; 32];
+        let outcomes = memory_group(&Group::with_shape(n, t), async |network, _| {
+            let id = network.id;
+            if id == n - 1 {
+                let channel = network.channel();
+                let pairs = (0..n).map(|j| net::pack(&[&7u32.to_le_bytes()[..], &message(j)].concat()));
+                channel.send(pairs.collect());
+                return None;
+            }
+            let dir = &dirs[id];
+            acknowledgers(dir, &network, 7, &message(id), q).await.ok()?;
+            certified(dir, 7, &message(id)).ok().map(|()| message(id)[0])
+        });
+        let mut messages: Vec<u8> = outcomes.into_iter().flatten().collect();
+        messages.sort();
+        messages.dedup();
+        messages
+    }
+
+    #[test]
+    fn with_2q_minus_n_minus_1_at_1_one_equivocating_operator_cannot_certify_two_messages_at_a_leaf() {
+        // 3-of-4 with Q = 3: two sets of 3 acknowledgers share 2 operators, so one of them is honest.
+        for split in 0..1 << 3 {
+            let messages = certified_under_equivocation(4, 3, 3, split);
+            assert!(messages.len() <= 1, "split {split:03b}: {messages:?}");
+        }
+    }
+
+    #[test]
+    fn with_2q_minus_n_minus_1_at_0_one_equivocating_operator_certifies_two_messages_so_the_bound_is_tight() {
+        // 3-of-5 with Q = 3: the sets {0, 1, 4} and {2, 3, 4} share only the corrupt operator 4. `ack_quorum` accepts
+        // this Q with a warning that the cluster tolerates no compromised operator.
+        assert_eq!(certified_under_equivocation(5, 3, 3, 0b1100), vec![1, 2]);
+        // At the default Q = 4 the same split certifies nothing.
+        assert_eq!(certified_under_equivocation(5, 3, 4, 0b1100), Vec::<u8>::new());
+    }
+
+    #[test]
     fn one_message_at_two_leaves_gets_no_certificate() {
         let dirs = temp_dirs(3);
         let outcomes = local_networks(2, async |network, _| {
             let (dir, leaf) = (&dirs[network.id], if network.id == 0 { 8 } else { 7 });
             (
-                acknowledge(dir, &network, leaf, &[1; 32]).await,
+                acknowledge(dir, &network, leaf, &[1; 32], 3).await,
                 certified(dir, leaf, &[1; 32]),
             )
         });
