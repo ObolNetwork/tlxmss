@@ -102,7 +102,7 @@ enum Command {
         sign_timeout: u64,
         #[arg(
             long,
-            help = "The acknowledgements of one message that a signing needs, Q: floor((n + t - 1) / 2) + 1 if not given. It must satisfy t <= Q <= n and 2Q - n - 1 >= 0"
+            help = "The acknowledgements of one message that a signing needs, Q: floor((n + t - 1) / 2) + 1 if not given. It must satisfy t <= Q <= n and 2Q - n - 1 >= 1"
         )]
         ack_quorum: Option<usize>,
     },

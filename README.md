@@ -61,10 +61,10 @@ Three limits are at work:
 The round ends as soon as `Q` operators acknowledge the same leaf and message; the signers are then `t` of those
 acknowledgers. A silent or refusing operator costs liveness only, so 3-of-5 keeps signing with one operator down, while
 2-of-3 and 3-of-4 (`Q = n`) stop. `serve --ack-quorum` (or `ThresholdSigner::with_ack_quorum`) sets another `Q`. It must
-satisfy `t ≤ Q ≤ n` and `2Q − n − 1 ≥ 0`, and the operator logs a warning when `2Q − n − 1 < t − 1`, since the cluster
+satisfy `t ≤ Q ≤ n` and `2Q − n − 1 ≥ 1` (at 0, one corrupt operator could get two messages certified at one leaf), and the operator logs a warning when `2Q − n − 1 < t − 1`, since the cluster
 then tolerates only `min(t − 1, m, 2Q − n − 1)`. `--ack-quorum 3` keeps a 3-of-4 cluster live with one operator down, but
 drops the bound against a coalition that corrupts after the DKG erased its MPC keys from 2 to 1; `Q = 3` at 3-of-5
-tolerates none.
+would tolerate none, so it is refused.
 
 A trusted dealer would lift the MPC bound but not the equivocation bound.
 

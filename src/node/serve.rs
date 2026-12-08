@@ -69,9 +69,13 @@ pub fn ack_quorum(n: usize, t: usize, q: Option<usize>) -> Result<AckQuorum, Str
             "the acknowledgement quorum must be between t = {t} and n = {n}, not {q}"
         ));
     }
-    if 2 * q < n + 1 {
+    // 2Q - n - 1 is the number of equivocating operators the quorum stops. At 0, one corrupt operator that
+    // acknowledges two messages lets two quorums of honest operators certify both at one leaf, and two signatures at a
+    // leaf make a forgery cheap, so a usable quorum stops at least one.
+    if 2 * q < n + 2 {
         return Err(format!(
-            "an acknowledgement quorum of {q} of {n} lets two messages be certified at one leaf: 2Q - n - 1 must be at least 0"
+            "an acknowledgement quorum of {q} of {n} lets one corrupt operator get two messages certified at one leaf: \
+             2Q - n - 1 must be at least 1"
         ));
     }
     let equivocation = 2 * q - n - 1;
@@ -752,14 +756,20 @@ mod tests {
     }
 
     #[test]
-    fn an_ack_quorum_must_stop_two_disjoint_sets_and_warns_below_the_threshold_bound() {
+    fn an_ack_quorum_must_stop_one_equivocating_operator_and_warns_below_the_threshold_bound() {
         let checked = |n, t, q| ack_quorum(n, t, q).map(|c| (c.q, c.tolerance, c.warning.is_some()));
         assert_eq!(checked(3, 2, None), Ok((3, 1, false)));
         assert_eq!(checked(5, 3, None), Ok((4, 2, false)));
         assert_eq!(checked(4, 3, None), Ok((4, 1, false)));
         assert_eq!(checked(4, 2, None), Ok((3, 1, false)));
         assert_eq!(checked(4, 3, Some(3)), Ok((3, 1, true)));
-        assert_eq!(checked(5, 3, Some(3)), Ok((3, 0, true)));
+        let zero = |q, n| {
+            Err(format!(
+                "an acknowledgement quorum of {q} of {n} lets one corrupt operator get two messages certified at one leaf: \
+                 2Q - n - 1 must be at least 1"
+            ))
+        };
+        assert_eq!(checked(5, 3, Some(3)), zero(3, 5));
         let bounds = |q| {
             Err(format!(
                 "the acknowledgement quorum must be between t = 3 and n = 5, not {q}"
@@ -767,16 +777,13 @@ mod tests {
         };
         assert_eq!(checked(5, 3, Some(2)), bounds(2));
         assert_eq!(checked(5, 3, Some(6)), bounds(6));
-        assert_eq!(
-            checked(6, 3, Some(3)),
-            Err("an acknowledgement quorum of 3 of 6 lets two messages be certified at one leaf: 2Q - n - 1 must be at least 0".into())
-        );
-        let warning = ack_quorum(5, 3, Some(3)).unwrap().warning.unwrap();
+        assert_eq!(checked(6, 3, Some(3)), zero(3, 6));
+        let warning = ack_quorum(4, 3, Some(3)).unwrap().warning.unwrap();
         assert!(
-            warning.contains("stops only 0 equivocating operators, below t - 1 = 2"),
+            warning.contains("stops only 1 equivocating operators, below t - 1 = 2"),
             "{warning}"
         );
-        assert!(warning.contains("tolerates 0 compromised operators"), "{warning}");
+        assert!(warning.contains("tolerates 1 compromised operators"), "{warning}");
     }
 
     /// The messages that the honest operators certify at leaf 7, with `q` acknowledgements at `n` operators, when the
