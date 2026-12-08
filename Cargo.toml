@@ -10,9 +10,9 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-aes = "0.9.4"
+aes = { version = "0.9.4", features = ["zeroize"] }
 clap = { version = "4.6.7", features = ["derive"] }
-ctr = "=0.10.1"
+ctr = { version = "=0.10.1", features = ["zeroize"] }
 futures = "0.3.34"
 hex = "0.4.3"
 pbkdf2 = "=0.13.0"
@@ -27,6 +27,7 @@ tracing = "0.1.44"
 tracing-forest = "0.3.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-normalization = "=0.1.26"
+zeroize = { version = "=1.9.2", features = ["derive"] }
 
 keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
