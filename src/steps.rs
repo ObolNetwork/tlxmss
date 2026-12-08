@@ -10,7 +10,9 @@
 //!   `m`, as the networked signer does. So both give the same signature for the same `(e, m)`.
 //! - [`Signer::round2_shares`] first records `(e, m)` durably under `acknowledgement{e}`, the record of
 //!   [`crate::node::serve`], and refuses another message at a leaf that holds one. A records directory that the
-//!   networked signer shares keeps one root for each leaf across both.
+//!   networked signer shares keeps one root for each leaf across both. The record of a `(leaf, root)` is written and
+//!   synced once: round 2 for another quorum of the same `(leaf, root)`, as a client that tries several quorums runs
+//!   it, finds it durable and does no I/O.
 //! - The steps hold no state of a signing, except a cache of the randomizer searches.
 //!
 //! Release a round-1 part only once the message at the key is fixed, as `doc/sign.md`, 4.1, asks: with a value of
@@ -170,7 +172,7 @@ impl Signer {
 
     /// The round-2 part of this operator for `root` at `leaf` in `quorum`, 16 bytes for each chain below position 3.
     /// It checks `rho` against `c_e`, and records `root` at `leaf` before it computes a part: it refuses a leaf that
-    /// holds another root.
+    /// holds another root. The record is written once for each `(leaf, root)`, whatever the quorum.
     pub fn round2_shares(
         &self,
         leaf: u32,
@@ -431,6 +433,34 @@ mod tests {
             again[0].round1_share(1, &[0, 0], &[0; 32]),
             Err(StepError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn round_2_for_several_quorums_of_one_leaf_and_root_writes_and_syncs_the_record_once() {
+        use crate::node::store::io_counts;
+        let dirs = dealt(3);
+        let signers = steps(&dirs, "records");
+        let (leaf, root) = (6, [0x66; 32]);
+        let rho = |quorum: &[usize]| {
+            let parts: Vec<Digest> = quorum
+                .iter()
+                .map(|&j| signers[j].round1_share(leaf, quorum, &[3; 32]).unwrap())
+                .collect();
+            signers[0].combine_round1(leaf, quorum, &parts).unwrap()
+        };
+        let record = dirs[0].join("records/acknowledgement6");
+        let before = io_counts::get();
+        for quorum in [[0, 1, 2], [0, 2, 4], [0, 3, 4]] {
+            assert!(signers[0].round2_shares(leaf, &root, &quorum, &rho(&quorum)).is_ok());
+            // The record is durable before the part leaves.
+            assert_eq!(std::fs::read(&record).unwrap(), root);
+        }
+        let after = io_counts::get();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+        // Another root at the leaf is still refused, with no write.
+        let refused = signers[0].round2_shares(leaf, &[0x67; 32], &[0, 1, 2], &rho(&[0, 1, 2]));
+        assert!(matches!(refused, Err(StepError::Refused(_))));
+        assert_eq!(io_counts::get(), after);
     }
 
     #[test]

@@ -4,10 +4,12 @@
 //!   trusted dealer write the same bytes there for the same secrets and the same count of keys.
 //! - The records of the agreement on the messages stay in the directory of the operator.
 
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use crate::prawns::{ChainRow, Group, Key, Operator};
 use crate::wots::{Digest, LOG_LIFETIME, V};
@@ -204,14 +206,82 @@ pub fn tree_file(dir: &Path) -> PathBuf {
     prawns(dir, "tree")
 }
 
-/// Writes `message` to the new file `name` and syncs it to disk. If the file exists, it must hold
-/// the same message.
+/// The records that this process made or found durable, with their messages, so that a record of the same message
+/// again costs no I/O. Bounded: it forgets all of them when full, and a forgotten record costs one read and one
+/// directory sync again.
+static DURABLE: LazyLock<Mutex<HashMap<PathBuf, Vec<u8>>>> = LazyLock::new(Mutex::default);
+
+/// The records that [`DURABLE`] keeps at most.
+const DURABLE_RECORDS: usize = 1 << 14;
+
+/// Counts of the writes and the directory syncs of [`record`] on this thread, for the tests.
+#[cfg(test)]
+pub(crate) mod io_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static WRITES: Cell<usize> = const { Cell::new(0) };
+        pub static DIR_SYNCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn get() -> (usize, usize) {
+        (WRITES.get(), DIR_SYNCS.get())
+    }
+}
+
+fn remember(path: PathBuf, message: &[u8]) {
+    let mut durable = DURABLE.lock().unwrap();
+    if durable.len() >= DURABLE_RECORDS {
+        durable.clear();
+    }
+    durable.insert(path, message.to_vec());
+}
+
+/// Syncs the directory `dir`, which makes the names that it holds durable.
+fn sync_dir(dir: &Path) {
+    #[cfg(test)]
+    io_counts::DIR_SYNCS.set(io_counts::DIR_SYNCS.get() + 1);
+    File::open(dir).unwrap().sync_all().unwrap();
+}
+
+/// Writes `message` to the new file `name` and syncs it to disk. If the file exists, it must hold the same message, and
+/// then nothing is written.
 ///
-/// The record appears with its whole message: a task writes and syncs a temporary file and then links it to `name`,
-/// which fails if `name` exists. So a concurrent task that finds the record reads the whole message, never an empty
-/// file that is still being written.
+/// - The record appears with its whole message: a task writes and syncs a temporary file and then links it to `name`,
+///   which fails if `name` exists. So a concurrent task that finds the record reads the whole message, never an empty
+///   file that is still being written.
+/// - On Linux, `fsync` of a file does not make its name durable (fsync(2)): a new name, here the hard link, is durable
+///   once its directory is synced. So the first record of a name syncs the file data before the link, and then the
+///   directory once after the link and the unlink of the temporary file. A crash before that sync loses the name,
+///   never its content, and leaves at most a temporary file that nothing reads.
+/// - A record of the same message again returns at once if this process made or saw it durable. Else, when the file
+///   exists with the message, another task or process may have linked it and not yet synced the directory, so this
+///   call syncs the directory, with no write, before it returns.
 pub fn record(dir: &Path, name: &str, message: &[u8]) -> Result<(), String> {
     let path = dir.join(name);
+    let other = || Err(format!("{name} holds another message or an incomplete record"));
+    if let Some(known) = DURABLE.lock().unwrap().get(&path) {
+        return if known[..] == *message { Ok(()) } else { other() };
+    }
+    match fs::read(&path) {
+        Ok(bytes) if bytes == message => {}
+        Ok(_) => return other(),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !link_new(dir, name, &path, message) && fs::read(&path).unwrap() != message {
+                return other();
+            }
+        }
+        Err(error) => panic!("{}: {error}", path.display()),
+    }
+    sync_dir(dir);
+    remember(path, message);
+    Ok(())
+}
+
+/// Writes and syncs a temporary file with `message` and links it to `path`. False if `path` exists.
+fn link_new(dir: &Path, name: &str, path: &Path, message: &[u8]) -> bool {
+    #[cfg(test)]
+    io_counts::WRITES.set(io_counts::WRITES.get() + 1);
     let temporary = dir.join(format!(".{name}.{:016x}", rand::random::<u64>()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -220,20 +290,13 @@ pub fn record(dir: &Path, name: &str, message: &[u8]) -> Result<(), String> {
         .unwrap();
     file.write_all(message).unwrap();
     file.sync_all().unwrap();
-    let linked = fs::hard_link(&temporary, &path);
+    let linked = fs::hard_link(&temporary, path);
     fs::remove_file(&temporary).unwrap();
     match linked {
-        Ok(()) => {}
-        // Another task can read the record before the task that linked it syncs the directory, so this task syncs
-        // it too.
-        Err(error) if error.kind() == ErrorKind::AlreadyExists && fs::read(&path).unwrap() == message => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return Err(format!("{name} holds another message or an incomplete record"));
-        }
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
         Err(error) => panic!("{}: {error}", path.display()),
     }
-    File::open(dir).unwrap().sync_all().unwrap();
-    Ok(())
 }
 
 /// The file of a tree holds its Merkle levels from the leaves to the root, as `wots::levels` gives them. The rows of
@@ -349,6 +412,35 @@ pub mod tests {
 
     pub fn temp_dirs(count: usize) -> Vec<TempDir> {
         (0..count).map(|_| temp_dir()).collect()
+    }
+
+    #[test]
+    fn a_record_of_the_same_message_again_writes_nothing_and_another_message_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir();
+        let stamp = |path: &Path| {
+            fs::metadata(path)
+                .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
+                .unwrap()
+        };
+        let before = io_counts::get();
+        record(&dir, "acknowledgement3", &[1; 32]).unwrap();
+        assert_eq!(io_counts::get(), (before.0 + 1, before.1 + 1));
+        let (file, folder) = (stamp(&dir.join("acknowledgement3")), stamp(&dir));
+        record(&dir, "acknowledgement3", &[1; 32]).unwrap();
+        assert_eq!(io_counts::get(), (before.0 + 1, before.1 + 1));
+        assert_eq!((stamp(&dir.join("acknowledgement3")), stamp(&dir)), (file, folder));
+        let refused = Err("acknowledgement3 holds another message or an incomplete record".to_string());
+        assert_eq!(record(&dir, "acknowledgement3", &[2; 32]), refused);
+        // After a restart, which forgets what is durable, the same message costs one directory sync and no write, and
+        // another message is still refused.
+        DURABLE.lock().unwrap().remove(&dir.join("acknowledgement3"));
+        record(&dir, "acknowledgement3", &[1; 32]).unwrap();
+        assert_eq!(io_counts::get(), (before.0 + 1, before.1 + 2));
+        assert_eq!(stamp(&dir), folder);
+        DURABLE.lock().unwrap().remove(&dir.join("acknowledgement3"));
+        assert_eq!(record(&dir, "acknowledgement3", &[2; 32]), refused);
+        assert_eq!(fs::read(dir.join("acknowledgement3")).unwrap(), [1; 32]);
     }
 
     #[test]
