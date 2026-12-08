@@ -60,8 +60,8 @@ pub struct AckQuorum {
 }
 
 /// The acknowledgement quorum of a `t`-of-`n` cluster, `q` or else the default, with the forgery tolerance that it
-/// gives. It refuses a `q` outside `t..=n` or with `2q − n − 1 < 0`, where two disjoint sets of acknowledgers could
-/// certify two messages at one leaf with no corrupt operator.
+/// gives. It refuses a `q` outside `t..=n` or with `2q − n − 1 < 1`: at `0`, one corrupt operator that acknowledges
+/// two messages lets two sets of honest acknowledgers certify both at one leaf.
 pub fn ack_quorum(n: usize, t: usize, q: Option<usize>) -> Result<AckQuorum, String> {
     let q = q.unwrap_or_else(|| default_ack_quorum(n, t));
     if q < t || q > n {
@@ -88,6 +88,18 @@ pub fn ack_quorum(n: usize, t: usize, q: Option<usize>) -> Result<AckQuorum, Str
         )
     });
     Ok(AckQuorum { q, tolerance, warning })
+}
+
+/// The startup check of `serve`. With a key, the quorum, given or default, is checked against the key's `t`. With no
+/// key yet, only a given `q` is checked, against the bounds that do not depend on `t` (`q <= n`, `2q − n − 1 >= 1`):
+/// the default depends on `t`, so a placeholder `t` would refuse a default that the key ceremony accepts. The ceremony
+/// checks the quorum, the default included, against the real `t`.
+pub fn check_startup_ack_quorum(n: usize, t: Option<usize>, q: Option<usize>) -> Result<(), String> {
+    match (t, q) {
+        (Some(t), q) => check_ack_quorum(n, t, q).map(|_| ()),
+        (None, Some(q)) => check_ack_quorum(n, 1, Some(q)).map(|_| ()),
+        (None, None) => Ok(()),
+    }
 }
 
 /// Checks the acknowledgement quorum and logs its warning, if any.
@@ -522,9 +534,8 @@ pub async fn serve(
     let network = task::spawn_blocking(move || net::connect(id, listener, addresses))
         .await
         .unwrap();
-    // With no key yet, the bounds that do not depend on `t`; the ceremony checks the rest.
-    let t = key.as_ref().map_or(1, |key| key.threshold());
-    check_ack_quorum(n, t, ack_quorum).unwrap_or_else(|error| panic!("{error}"));
+    check_startup_ack_quorum(n, key.as_ref().map(|key| key.threshold()), ack_quorum)
+        .unwrap_or_else(|error| panic!("{error}"));
     let server = Arc::new(Server::new(network, key, records, keygen, timeout, ack_quorum));
     listen(&server);
     info!("operator {id} of {n} is ready");
@@ -820,9 +831,24 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_with_no_key_starts_with_the_default_quorum_at_any_n() {
+        for n in 2..=9 {
+            assert_eq!(check_startup_ack_quorum(n, None, None), Ok(()), "n = {n}");
+        }
+        // Before a key, a given quorum is checked against the bounds that do not depend on t.
+        assert!(check_startup_ack_quorum(5, None, Some(3)).is_err());
+        assert!(check_startup_ack_quorum(5, None, Some(6)).is_err());
+        assert_eq!(check_startup_ack_quorum(5, None, Some(4)), Ok(()));
+        // With a key, the default is checked against its t.
+        assert_eq!(check_startup_ack_quorum(3, Some(2), None), Ok(()));
+        assert_eq!(check_startup_ack_quorum(5, Some(3), None), Ok(()));
+        assert_eq!(check_startup_ack_quorum(4, Some(3), None), Ok(()));
+    }
+
+    #[test]
     fn with_2q_minus_n_minus_1_at_0_one_equivocating_operator_certifies_two_messages_so_the_bound_is_tight() {
-        // 3-of-5 with Q = 3: the sets {0, 1, 4} and {2, 3, 4} share only the corrupt operator 4. `ack_quorum` accepts
-        // this Q with a warning that the cluster tolerates no compromised operator.
+        // 3-of-5 with Q = 3: the sets {0, 1, 4} and {2, 3, 4} share only the corrupt operator 4. This is why
+        // `ack_quorum` refuses this Q.
         assert_eq!(certified_under_equivocation(5, 3, 3, 0b1100), vec![1, 2]);
         // At the default Q = 4 the same split certifies nothing.
         assert_eq!(certified_under_equivocation(5, 3, 4, 0b1100), Vec::<u8>::new());
