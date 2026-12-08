@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::prawns::Operator;
 
@@ -76,17 +77,28 @@ pub struct Keystore {
     pub cache_checksum: String,
 }
 
-/// The secret of a keystore.
-#[derive(Clone, Debug, PartialEq)]
+/// The secret of a keystore, zeroed on drop. Its `Debug` shows only its lengths.
+#[derive(PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct Secret {
     /// The bytes of the operator file, as `Operator::bytes` gives them.
     pub operator: Vec<u8>,
     pub vrf_seed: Option<[u8; 32]>,
 }
 
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Secret")
+            .field("operator", &format_args!("[{} redacted bytes]", self.operator.len()))
+            .field("vrf_seed", &self.vrf_seed.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
 impl Secret {
-    pub fn bytes(&self) -> Vec<u8> {
-        [&self.operator[..], self.vrf_seed.as_ref().map_or(&[], |seed| &seed[..])].concat()
+    pub fn bytes(&self) -> Zeroizing<Vec<u8>> {
+        [&self.operator[..], self.vrf_seed.as_ref().map_or(&[], |seed| &seed[..])]
+            .concat()
+            .into()
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Secret, String> {
@@ -133,12 +145,13 @@ impl Default for Kdf {
 }
 
 /// The password as bytes, as ERC-2335 encodes it: NFKD, without the C0, Delete and C1 control codes.
-pub fn encode_password(password: &str) -> Vec<u8> {
+pub fn encode_password(password: &str) -> Zeroizing<Vec<u8>> {
     let kept = password.nfkd().filter(|&c| !matches!(c as u32, 0..=0x1f | 0x7f..=0x9f));
-    kept.collect::<String>().into_bytes()
+    Zeroizing::new(kept.collect::<String>().into_bytes())
 }
 
-fn decryption_key(password: &[u8], kdf: &Module) -> Result<[u8; DKLEN], String> {
+/// The decryption key, zeroed on drop. The scrypt and PBKDF2 crates do not zero their own working memory.
+fn decryption_key(password: &[u8], kdf: &Module) -> Result<Zeroizing<[u8; DKLEN]>, String> {
     let params = &kdf.params;
     let number = |name: &str| {
         let value = params[name].as_u64().ok_or(format!("the kdf has no number {name}"))?;
@@ -149,7 +162,7 @@ fn decryption_key(password: &[u8], kdf: &Module) -> Result<[u8; DKLEN], String> 
     }
     let salt = params["salt"].as_str().ok_or("the kdf has no salt")?;
     let salt = hex::decode(salt).map_err(|_| "the kdf salt is not hex")?;
-    let mut key = [0; DKLEN];
+    let mut key = Zeroizing::new([0; DKLEN]);
     match kdf.function.as_str() {
         "scrypt" => {
             let n = number("n")?;
@@ -158,10 +171,10 @@ fn decryption_key(password: &[u8], kdf: &Module) -> Result<[u8; DKLEN], String> 
             }
             let params = scrypt::Params::new(n.trailing_zeros() as u8, number("r")?, number("p")?)
                 .map_err(|error| format!("the scrypt parameters: {error}"))?;
-            scrypt::scrypt(password, &salt, &params, &mut key).map_err(|error| error.to_string())?;
+            scrypt::scrypt(password, &salt, &params, &mut key[..]).map_err(|error| error.to_string())?;
         }
         "pbkdf2" if params["prf"] == "hmac-sha256" => {
-            pbkdf2::pbkdf2_hmac::<Sha256>(password, &salt, number("c")?, &mut key);
+            pbkdf2::pbkdf2_hmac::<Sha256>(password, &salt, number("c")?, &mut key[..]);
         }
         "pbkdf2" => return Err("the pbkdf2 prf must be hmac-sha256".into()),
         function => return Err(format!("unknown kdf {function}")),
@@ -216,9 +229,9 @@ pub fn encrypt(secret: &[u8], password: &[u8], kdf: Kdf) -> Crypto {
     }
 }
 
-/// The secret of an ERC-8519 `crypto` section. A wrong password and a changed ciphertext or checksum fail the
-/// checksum.
-pub fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Vec<u8>, String> {
+/// The secret of an ERC-8519 `crypto` section, zeroed on drop. A wrong password and a changed ciphertext or checksum
+/// fail the checksum.
+pub fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if crypto.cipher.function != "aes-256-ctr" {
         return Err(format!("unknown cipher {}", crypto.cipher.function));
     }
@@ -229,7 +242,7 @@ pub fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Vec<u8>, String> {
     let iv: [u8; 16] = iv
         .and_then(|iv| iv.try_into().ok())
         .ok_or("the iv is not 16 bytes of hex")?;
-    let mut bytes = hex::decode(&crypto.cipher.message).map_err(|_| "the ciphertext is not hex")?;
+    let mut bytes = Zeroizing::new(hex::decode(&crypto.cipher.message).map_err(|_| "the ciphertext is not hex")?);
     let key = decryption_key(password, &crypto.kdf)?;
     if hex::encode(checksum(&key, &bytes)) != crypto.checksum.message.to_lowercase() {
         return Err("the password is wrong or the keystore is damaged".into());
@@ -375,6 +388,15 @@ mod tests {
                 Err("the password is wrong or the keystore is damaged".into())
             );
         }
+    }
+
+    #[test]
+    fn the_key_of_the_kdf_and_the_decrypted_secret_are_zeroed_on_drop() {
+        // The types are the check: a test cannot read freed memory without undefined behaviour.
+        type Derive = fn(&[u8], &Module) -> Result<Zeroizing<[u8; DKLEN]>, String>;
+        let _: Derive = decryption_key;
+        let _: fn(&str) -> Zeroizing<Vec<u8>> = encode_password;
+        let _: fn(&Secret) -> Zeroizing<Vec<u8>> = Secret::bytes;
     }
 
     fn secret(vrf_seed: Option<[u8; 32]>) -> Secret {

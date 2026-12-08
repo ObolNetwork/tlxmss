@@ -5,8 +5,9 @@
 //! - [`ThresholdSigner`] owns a small tokio runtime on its own threads. The caller needs no runtime: it submits a job
 //!   and polls its [`Ticket`], or waits on it.
 //! - The signer also answers the sessions that its peers announce, for as long as it lives.
-//! - A signing runs the acknowledgements with all `n` operators and then the 2 PRAWNS rounds with the quorum, and it
-//!   verifies the signature with `lean_xmss::verify` before it returns it.
+//! - A signing runs the acknowledgements with all `n` operators, which end at `Q` matching ones, and then the 2 PRAWNS
+//!   rounds with the quorum, and it verifies the signature with `lean_xmss::verify` before it returns it. One silent
+//!   operator stops it only when `Q = n`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use tokio::runtime::{self, Runtime};
 use tokio::time;
+use zeroize::Zeroizing;
 
 use crate::cache::{self, Cache};
 use crate::keystore::{Kdf, Keystore, Public, Secret};
@@ -66,7 +68,7 @@ pub struct KeyShare {
     pub(crate) group: Group,
     pub(crate) operator: Operator,
     public_key: [u8; 32],
-    vrf_seed: Option<[u8; 32]>,
+    vrf_seed: Option<Zeroizing<[u8; 32]>>,
     pub(crate) tree: PublicTree,
 }
 
@@ -133,7 +135,7 @@ impl KeyShare {
             group,
             operator,
             public_key: public.pubkey,
-            vrf_seed: secret.vrf_seed,
+            vrf_seed: secret.vrf_seed.map(Zeroizing::new),
             tree: PublicTree::Cache(cache),
         })
     }
@@ -162,8 +164,8 @@ impl KeyShare {
     }
 
     /// The VRF seed that all operators know, if the key has one.
-    pub fn vrf_seed(&self) -> Option<[u8; 32]> {
-        self.vrf_seed
+    pub fn vrf_seed(&self) -> Option<&[u8; 32]> {
+        self.vrf_seed.as_deref()
     }
 }
 
@@ -185,8 +187,8 @@ pub fn export(dir: &Path, password: &str, kdf: Kdf, keystore: &Path, cache: &Pat
         cache_checksum,
     };
     let secret = Secret {
-        operator: key.operator.bytes(&key.group),
-        vrf_seed: key.vrf_seed,
+        operator: key.operator.bytes(&key.group).to_vec(),
+        vrf_seed: key.vrf_seed.as_deref().copied(),
     };
     let written = Keystore::new(&secret, &public, password, kdf);
     written.write(keystore)?;
@@ -261,6 +263,18 @@ impl ThresholdSigner {
     /// A network serves one signer at a time; a signer that a client drops and builds again on the same network takes
     /// over the sessions of its peers.
     pub fn new(key: KeyShare, records: &Path, network: Arc<Network>, timeout: Duration) -> Result<Self, String> {
+        ThresholdSigner::with_ack_quorum(key, records, network, timeout, None)
+    }
+
+    /// As [`ThresholdSigner::new`], with the acknowledgement quorum `ack_quorum` in place of the default `⌊(n + t −
+    /// 1)/2⌋ + 1`. [`serve::ack_quorum`] checks it; a quorum below the forgery bound `t − 1` logs a warning.
+    pub fn with_ack_quorum(
+        key: KeyShare,
+        records: &Path,
+        network: Arc<Network>,
+        timeout: Duration,
+        ack_quorum: Option<usize>,
+    ) -> Result<Self, String> {
         if (key.id(), key.operators()) != (network.id, network.n) {
             return Err(format!(
                 "the key is of operator {} of {}, the network of operator {} of {}",
@@ -270,6 +284,7 @@ impl ThresholdSigner {
                 network.n
             ));
         }
+        serve::check_ack_quorum(key.operators(), key.threshold(), ack_quorum)?;
         serve::create_records(records).map_err(|error| format!("{}: {error}", records.display()))?;
         let runtime = runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -277,7 +292,14 @@ impl ThresholdSigner {
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        let server = Arc::new(Server::new(network, Some(key), PathBuf::from(records), None, timeout));
+        let server = Arc::new(Server::new(
+            network,
+            Some(key),
+            PathBuf::from(records),
+            None,
+            timeout,
+            ack_quorum,
+        ));
         let _entered = runtime.enter();
         serve::listen(&server);
         Ok(ThresholdSigner {
@@ -294,7 +316,8 @@ impl ThresholdSigner {
         self.server.id
     }
 
-    /// Signs the 32-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators.
+    /// Signs the 32-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
+    /// acknowledge the root, so a silent operator outside the first `Q` costs no time.
     pub fn submit(&self, leaf: u32, root: [u8; 32]) -> Ticket {
         self.submit_with_quorum(leaf, root, &[])
     }
@@ -393,7 +416,7 @@ mod tests {
                     s.spawn(move || {
                         let dir = &dirs[network.id];
                         let keygen = (dir.to_path_buf(), settings(dkg::BATCH_SIZE));
-                        let server = Server::new(network, None, dir.to_path_buf(), Some(keygen), TIMEOUT);
+                        let server = Server::new(network, None, dir.to_path_buf(), Some(keygen), TIMEOUT, None);
                         let keygen = Session::Keygen {
                             leaves,
                             vrf_slots: 64,
@@ -585,6 +608,87 @@ mod tests {
         }
     }
 
+    /// Dealt key shares of 8 keys at `t`-of-`n`, from their directories.
+    fn dealt_shape(n: usize, t: usize, dirs: &[TempDir]) -> Vec<KeyShare> {
+        let (group, rng) = (crate::prawns::Group::shape(n, t).unwrap(), &mut StdRng::from_os_rng());
+        let (all_seeds, k_ij) = dealer::secrets(&group, rng);
+        dealer::deal(dirs, &group, rand::Rng::random(rng), &all_seeds, &k_ij, 8);
+        dirs.iter().map(|dir| KeyShare::from_prawns(dir).unwrap()).collect()
+    }
+
+    /// Signers of dealt `t`-of-`n` keys whose last `silent` operators have no signer and no network: they never send.
+    fn with_silent(
+        n: usize,
+        t: usize,
+        silent: usize,
+        timeout: Duration,
+        ack: Option<usize>,
+    ) -> (Vec<ThresholdSigner>, Vec<TempDir>) {
+        let dirs = temp_dirs(n);
+        let keys = dealt_shape(n, t, &dirs);
+        let mut networks = net::memory(n);
+        networks.truncate(n - silent);
+        let signers = keys
+            .into_iter()
+            .zip(networks)
+            .map(|(key, network)| {
+                let records = dirs[network.id].join("records");
+                ThresholdSigner::with_ack_quorum(key, &records, network, timeout, ack).unwrap()
+            })
+            .collect();
+        (signers, dirs)
+    }
+
+    #[test]
+    fn at_3_of_5_one_silent_operator_leaves_signing_live_and_two_time_out() {
+        let (signers, _dirs) = with_silent(5, 3, 1, TIMEOUT, None);
+        let public_key = signers[0].public_key();
+        // Operator 3 takes the request: its default quorum skips the silent operator 4 for operators 0 and 1.
+        for (signer, leaf) in [(0, 0), (3, 1)] {
+            let started = Instant::now();
+            let signature = signers[signer].sign(leaf, [leaf as u8 + 7; 32]).unwrap();
+            assert!(verifies(&public_key, &[leaf as u8 + 7; 32], &signature));
+            assert!(started.elapsed() < TIMEOUT);
+        }
+        // A quorum that names the silent operator still waits for it.
+        let (short, _short_dirs) = with_silent(5, 3, 1, Duration::from_secs(1), None);
+        assert_eq!(
+            short[0].submit_with_quorum(2, [1; 32], &[0, 1, 4]).wait(),
+            Err(SignError::Timeout)
+        );
+        // With two silent operators, Q = 4 acknowledgements cannot come.
+        let timeout = Duration::from_secs(1);
+        let (signers, _two_dirs) = with_silent(5, 3, 2, timeout, None);
+        let started = Instant::now();
+        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        assert!((timeout..timeout * 5).contains(&started.elapsed()));
+    }
+
+    #[test]
+    fn at_3_of_4_one_silent_operator_times_out_with_the_default_quorum_and_signs_with_an_ack_quorum_of_3() {
+        let timeout = Duration::from_secs(1);
+        let (signers, _dirs) = with_silent(4, 3, 1, timeout, None);
+        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        let checked = serve::ack_quorum(4, 3, Some(3)).unwrap();
+        assert_eq!(checked.tolerance, 1);
+        assert!(checked.warning.unwrap().contains("stops only 1 equivocating operators"));
+        let (signers, _live_dirs) = with_silent(4, 3, 1, TIMEOUT, Some(3));
+        let public_key = signers[1].public_key();
+        let signature = signers[1].sign(5, [2; 32]).unwrap();
+        assert!(verifies(&public_key, &[2; 32], &signature));
+    }
+
+    #[test]
+    fn a_signer_refuses_an_ack_quorum_outside_the_bounds() {
+        let dirs = temp_dirs(5);
+        let keys = dealt_shape(5, 3, &dirs);
+        let network = net::memory(5).swap_remove(0);
+        let key = keys.into_iter().next().unwrap();
+        let refused = ThresholdSigner::with_ack_quorum(key, &dirs[0].join("records"), network, TIMEOUT, Some(6));
+        let expected = "the acknowledgement quorum must be between t = 3 and n = 5, not 6";
+        assert_eq!(refused.err().as_deref(), Some(expected));
+    }
+
     #[test]
     fn all_operators_that_submit_one_duty_at_once_get_one_signature() {
         let dirs = temp_dirs(3);
@@ -599,6 +703,78 @@ mod tests {
             assert!(signatures.iter().all(|signature| *signature == signatures[0]));
             assert!(verifies(&public_key, &root, &signatures[0]));
         }
+    }
+
+    /// With `T: Copy` both impls apply, so `<T as NotCopy<_>>::check` is ambiguous and does not compile: a call that
+    /// compiles shows that `T` is not `Copy`.
+    trait NotCopy<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotCopy<()> for T {}
+    struct IsCopy;
+    impl<T: Copy> NotCopy<IsCopy> for T {}
+
+    /// As [`NotCopy`], for `Clone`.
+    trait NotClone<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotClone<()> for T {}
+    struct IsClone;
+    impl<T: Clone> NotClone<IsClone> for T {}
+
+    fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    #[test]
+    fn the_secret_types_are_neither_copy_nor_clone_and_are_zeroed_on_drop() {
+        use crate::dkg::mpc::setup::{Keys, Parts};
+        use crate::keystore::Secret;
+        use crate::prawns::Operator;
+        <Operator as NotCopy<_>>::check();
+        <Operator as NotClone<_>>::check();
+        <Secret as NotCopy<_>>::check();
+        <Secret as NotClone<_>>::check();
+        <KeyShare as NotCopy<_>>::check();
+        <KeyShare as NotClone<_>>::check();
+        <Keys as NotClone<_>>::check();
+        <Parts as NotClone<_>>::check();
+        zeroized_on_drop::<Operator>();
+        zeroized_on_drop::<Secret>();
+        zeroized_on_drop::<Keys>();
+        zeroized_on_drop::<Parts>();
+        // The buffers of the keystore, the files and the ceremony.
+        zeroized_on_drop::<Zeroizing<[u8; 32]>>();
+        let _: fn(&str) -> Zeroizing<Vec<u8>> = crate::keystore::encode_password;
+        type Decrypt = fn(&crate::keystore::Crypto, &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
+        let _: Decrypt = crate::keystore::decrypt;
+        let _: fn(&Path) -> Option<Zeroizing<[u8; 32]>> = store::try_read_vrf_seed;
+        let _: fn(&Path) -> Option<Zeroizing<Vec<crate::prawns::Key>>> = store::read_mpc_keys;
+        let _: fn(&Operator, &Group) -> Zeroizing<Vec<u8>> = Operator::bytes;
+        let _: fn(&KeyShare) -> Option<&[u8; 32]> = KeyShare::vrf_seed;
+    }
+
+    #[test]
+    fn the_debug_of_an_operator_and_of_a_secret_shows_no_key_byte() {
+        let operator = Operator {
+            id: 1,
+            public_parameter: [7; 16],
+            sk: vec![[0xab; 32]; 2],
+            k_ij: vec![[0xcd; 32]; 3],
+        };
+        let debug = format!("{operator:?}");
+        assert_eq!(
+            debug,
+            "Operator { id: 1, public_parameter: \"07070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
+             redacted keys] }"
+        );
+        let secret = crate::keystore::Secret {
+            operator: operator.bytes(&Group::new(2)).to_vec(),
+            vrf_seed: Some([0xef; 32]),
+        };
+        let debug = format!("{secret:?}");
+        assert_eq!(
+            debug,
+            "Secret { operator: [178 redacted bytes], vrf_seed: Some(\"[redacted]\") }"
+        );
     }
 
     #[test]

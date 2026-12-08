@@ -23,6 +23,7 @@
 
 use primitives::hash::Hasher;
 use tracing::instrument;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::node::net::Channel;
 use crate::wots::{self, CHAIN_LEN, Digest, Message, V, prf_address, randomizer_address, xor};
@@ -43,6 +44,9 @@ pub type Key = [u8; 32];
 /// chain end `y_3`.
 pub type ChainRow = [Digest; 3];
 
+/// The key share of one operator. Its seeds and pair keys are zeroed on drop, it is neither `Clone` nor `Copy`, and its
+/// `Debug` shows no key.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Operator {
     pub id: usize,
     pub public_parameter: Digest,
@@ -51,6 +55,17 @@ pub struct Operator {
     pub sk: Vec<Key>,
     /// The pair key `k_ij` with each operator `j`, which is zero at `j = i`.
     pub k_ij: Vec<Key>,
+}
+
+impl std::fmt::Debug for Operator {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Operator")
+            .field("id", &self.id)
+            .field("public_parameter", &hex::encode(self.public_parameter))
+            .field("sk", &format_args!("[{} redacted keys]", self.sk.len()))
+            .field("k_ij", &format_args!("[{} redacted keys]", self.k_ij.len()))
+            .finish()
+    }
 }
 
 /// The signing group of PRAWNS, `SignGroup`: `t`-of-`n` with the replicated sharing whose terms are
@@ -172,7 +187,7 @@ pub fn truncated_hash(tag: &Tag, parts: &[&[u8]]) -> Digest {
 
 /// The XOR of `H16(PRF || k_T || x)` over the seeds `k_T`. With the seeds of all terms, it is the threshold PRF `F(x)`.
 pub fn prf(seeds: &[Key], x: Digest) -> Digest {
-    let mut inputs = [&PRF[..], &[0; 32], &x].concat().repeat(seeds.len());
+    let mut inputs = Zeroizing::new([&PRF[..], &[0; 32], &x].concat().repeat(seeds.len()));
     inputs
         .chunks_mut(80)
         .zip(seeds)
@@ -203,13 +218,13 @@ pub fn eval_masked(
 ) -> Vec<Digest> {
     assert_eq!(ec.len(), 32);
     let quorum_bits = quorum.iter().map(|&j| 1u32 << j).sum::<u32>().to_le_bytes();
-    let seeds: Vec<Key> = group
-        .held(operator.id)
-        .into_iter()
-        .zip(&operator.sk)
-        .filter(|&(k, _)| quorum.iter().find(|&&j| group.holds(j, k)) == Some(&operator.id))
-        .map(|(_, seed)| *seed)
-        .collect();
+    // The capacity is set first, so the copies of the seeds never move to a larger buffer and leave the old one behind.
+    let mut seeds = Zeroizing::new(Vec::with_capacity(operator.sk.len()));
+    let held = group.held(operator.id).into_iter().zip(&operator.sk);
+    seeds.extend(
+        held.filter(|&(k, _)| quorum.iter().find(|&&j| group.holds(j, k)) == Some(&operator.id))
+            .map(|(_, seed)| *seed),
+    );
     let chunks: Vec<&[Key]> = seeds.chunks(parallel::recommended_chunk_size(seeds.len())).collect();
     let sums = parallel::map_collect(xs.len() * chunks.len(), |task| {
         prf(chunks[task % chunks.len()], xs[task / chunks.len()])
