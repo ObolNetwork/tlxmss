@@ -542,10 +542,21 @@ pub async fn serve(
     }
 }
 
-/// Makes the directory of the records, readable only by its owner, if necessary.
+/// Makes the directory of the records, readable only by its owner, if necessary. Each directory that it makes is
+/// durable before it returns: on Linux a new name is durable once its parent directory is synced, and a record in a
+/// directory whose own name a crash loses would be lost with it.
 pub fn create_records(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
+        .collect();
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    for created in missing {
+        let parent = created.parent().filter(|parent| !parent.as_os_str().is_empty());
+        fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Signs `(leaf, message)` with the quorum, once `records` holds the certificate of the pair, and checks the signature
