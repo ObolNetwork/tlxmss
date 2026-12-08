@@ -331,11 +331,13 @@ impl Network {
 
     /// The frames of `tag` from `peer`. A tag has one receiver at a time: once its last receiver is gone, as for the
     /// announcements of a signer that a client drops and builds again, the tag gets a new queue.
+    ///
+    /// The receiver of a disconnected peer is closed at once, so a channel counts the peer as aborted.
     pub fn receiver(&self, peer: usize, tag: u64) -> UnboundedReceiver<Vec<u64>> {
         let mut routes = self.routes[peer].lock().unwrap();
-        let routes = routes
-            .as_mut()
-            .unwrap_or_else(|| panic!("operator {peer} disconnected"));
+        let Some(routes) = routes.as_mut() else {
+            return unbounded_channel().1;
+        };
         let route = route(routes, tag);
         if route.1.is_none() && route.0.is_closed() {
             let (sender, receiver) = unbounded_channel();
@@ -345,11 +347,14 @@ impl Network {
     }
 
     pub fn send(&self, peer: usize, tag: u64, words: Vec<u64>) {
+        assert!(self.try_send(peer, tag, words), "operator {peer} disconnected");
+    }
+
+    /// Sends a frame to `peer`, and returns false if the peer is gone. A channel and the announcements use it, so a
+    /// peer that crashed counts as silent, and its absence shows on the receive.
+    pub fn try_send(&self, peer: usize, tag: u64, words: Vec<u64>) -> bool {
         self.sent.fetch_add(8 * words.len() as u64, Ordering::Relaxed);
-        assert!(
-            self.writers[peer].as_ref().unwrap().send(tag, words),
-            "operator {peer} disconnected"
-        );
+        self.writers[peer].as_ref().unwrap().send(tag, words)
     }
 }
 
@@ -376,7 +381,7 @@ impl Channel {
     pub fn send(&self, outgoing: Vec<Vec<u64>>) {
         for (j, words) in outgoing.into_iter().enumerate() {
             if self.receivers[j].is_some() {
-                self.network.send(j, self.tag, words);
+                self.network.try_send(j, self.tag, words);
             }
         }
     }
@@ -409,6 +414,45 @@ impl Channel {
         let outgoing = outgoing.iter().map(|bytes| pack(bytes)).collect();
         let received = self.exchange(outgoing).await?;
         Ok(received.iter().map(|words| unpack(words)).collect())
+    }
+}
+
+impl Channel {
+    /// Sends one message to each member, then takes the first message of each member until `enough` holds for the
+    /// messages so far, in the order they arrive. It gives the messages, none for a member that aborts or has not
+    /// sent yet, whether `enough` held (false once every member has sent or aborted without it), and the members it
+    /// still waits for.
+    pub async fn gather_bytes(
+        &mut self,
+        outgoing: Vec<Vec<u8>>,
+        mut enough: impl FnMut(&[Option<Vec<u8>>]) -> bool,
+    ) -> (Vec<Option<Vec<u8>>>, bool, Vec<bool>) {
+        self.send(outgoing.iter().map(|bytes| pack(bytes)).collect());
+        let mut waiting: Vec<bool> = self.receivers.iter().map(Option::is_some).collect();
+        let mut received = vec![None; self.network.n];
+        while !enough(&received) {
+            if !waiting.contains(&true) {
+                return (received, false, waiting);
+            }
+            let (j, words) = self.receive(&waiting).await;
+            waiting[j] = false;
+            received[j] = words.map(|words| unpack(&words));
+        }
+        self.rounds += 1;
+        (received, true, waiting)
+    }
+
+    /// Takes the first message of each member still `waiting`, for at most `linger`, and then drops the channel. A
+    /// round that ends before all members sent moves its channel here, so the late messages land in its queues rather
+    /// than in new routes that nothing removes.
+    pub async fn drain(mut self, mut waiting: Vec<bool>, linger: Duration) {
+        let _ = tokio::time::timeout(linger, async {
+            while waiting.contains(&true) {
+                let (j, _) = self.receive(&waiting).await;
+                waiting[j] = false;
+            }
+        })
+        .await;
     }
 }
 
@@ -449,4 +493,37 @@ pub async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut bytes = vec![0; stream.read_u64_le().await.unwrap() as usize];
     stream.read_exact(&mut bytes).await.unwrap();
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::Runtime;
+
+    use crate::node::net::*;
+
+    /// A transport whose peer is gone: it takes no frame.
+    struct Gone;
+
+    impl FrameSink for Gone {
+        fn send(&self, _: u64, _: Vec<u64>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_disconnected_peer_counts_as_aborted_and_sending_to_it_does_not_panic() {
+        let (network, inboxes) = Network::new(0, vec![None, Some(Arc::new(Gone))]);
+        inboxes[1].as_ref().unwrap().disconnect();
+        assert!(!network.try_send(1, 0, vec![1]));
+        let (received, enough, waiting) = Runtime::new().unwrap().block_on(async {
+            let mut channel = network.channel();
+            channel
+                .gather_bytes(vec![vec![1]; 2], |received| received[1].is_some())
+                .await
+        });
+        assert_eq!(
+            (received, enough, waiting),
+            (vec![None, None], false, vec![false, false])
+        );
+    }
 }

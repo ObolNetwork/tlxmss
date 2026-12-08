@@ -58,6 +58,14 @@ Three limits are at work:
   - QBFT agreement uses QBFT's quorum, which trades this bound for liveness.
 - **The threshold.** `t − 1`, as for BLS.
 
+The round ends as soon as `Q` operators acknowledge the same leaf and message; the signers are then `t` of those
+acknowledgers. A silent or refusing operator costs liveness only, so 3-of-5 keeps signing with one operator down, while
+2-of-3 and 3-of-4 (`Q = n`) stop. `serve --ack-quorum` (or `ThresholdSigner::with_ack_quorum`) sets another `Q`. It must
+satisfy `t ≤ Q ≤ n` and `2Q − n − 1 ≥ 1` (at 0, one corrupt operator could get two messages certified at one leaf), and the operator logs a warning when `2Q − n − 1 < t − 1`, since the cluster
+then tolerates only `min(t − 1, m, 2Q − n − 1)`. `--ack-quorum 3` keeps a 3-of-4 cluster live with one operator down, but
+drops the bound against a coalition that corrupts after the DKG erased its MPC keys from 2 to 1; `Q = 3` at 3-of-5
+would tolerate none, so it is refused.
+
 A trusted dealer would lift the MPC bound but not the equivocation bound.
 
 ## Usage
@@ -68,7 +76,7 @@ Build the binary.
 cargo build --release
 ```
 
-Start each operator in its own terminal. `--threshold` sets $t$ of a new key; it defaults to $(n+1)/2$ for an odd count $n$ of operators and is required for an even $n$, such as `--threshold 3` with 4 operators. The `dkg` command also takes `--threshold`, which overrides the setting of each operator. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number. The default quorum of a sign request is the operator that takes it and the next $t - 1$ operators.
+Start each operator in its own terminal. `--threshold` sets $t$ of a new key; it defaults to $(n+1)/2$ for an odd count $n$ of operators and is required for an even $n$, such as `--threshold 3` with 4 operators. The `dkg` command also takes `--threshold`, which overrides the setting of each operator. An operator with `--admin` accepts admin commands after it connects to all peers. Each operator takes the rank of its address among all addresses as its number. The default quorum of a sign request is the operator that takes it and the next $t - 1$ operators that acknowledge the message.
 
 ```sh
 target/release/tlxmss serve --addr 127.0.0.1:47360 --peers 127.0.0.1:47361 --peers 127.0.0.1:47362 --sk keys/p0 --admin 127.0.0.1:48360
@@ -100,7 +108,7 @@ Verify the signature with the unmodified verifier of leanVM.
 target/release/tlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
 ```
 
-A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when an operator is silent. The acknowledgements need all $n$ operators, so one silent operator stops every signing until it is back. A signer needs $Q = \lfloor (n + f)/2 \rfloor + 1$ acknowledgements of the same message with $f = \lfloor n/2 \rfloor$: $3$ at 2-of-3, $4$ at 3-of-5 and $4$ at 3-of-4.
+A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when too many operators are silent. A signer needs $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ acknowledgements of the same message, or `--ack-quorum`: $3$ at 2-of-3, $4$ at 3-of-5 and $4$ at 3-of-4. So up to $n - Q$ silent operators leave signing live, none at 2-of-3 and 3-of-4 by default. The default quorum of a sign request skips the operators that did not acknowledge; an explicit `--quorum` waits for its members.
 
 ### Keystore and public cache
 
@@ -185,7 +193,7 @@ The following table gives the wall time of one bottom tree and its bottleneck (C
 
 A quorum of $t$ operators signs in $2$ rounds with no MPC, as [`doc/sign.md`](doc/sign.md) specifies. Before the two rounds, all operators agree on the leaf and the message. The note assumes this agreement by consensus. The proof of concept does it with one exchange of acknowledgements, which is step 0.
 
-0. Each operator acknowledges the leaf and the message and sends its acknowledgement to all $n$ operators. A signer continues only when $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ operators acknowledge the same leaf and message. A refusing operator sends an empty acknowledgement, so the round tolerates $n - Q$ refusals. One silent operator stops it.
+0. Each operator acknowledges the leaf and the message and sends its acknowledgement to all $n$ operators. A signer continues as soon as $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ operators (or `--ack-quorum`) acknowledge the same leaf and message. A refusing operator sends an empty acknowledgement, and a silent one sends nothing, so the round tolerates $n - Q$ of them together.
 1. Each signer sends its part of $F(A_{\mathrm{rnd}}(e))$ to the other signers. Then each signer grinds the randomizer and finds the codeword.
 2. Each signer sends its part of $F(x_p)$ for each chain with a codeword digit below $3$. Then each signer unmasks the chain values.
 

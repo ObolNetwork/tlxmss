@@ -35,6 +35,7 @@ use primitives::load_at;
 use rand::{CryptoRng, Rng};
 use tokio::time::sleep;
 use tracing::info;
+use zeroize::Zeroizing;
 
 use crate::dkg::circuit::HashPublic;
 use crate::dkg::mpc::reshare::Reshare;
@@ -352,24 +353,27 @@ pub async fn seed_gen(
     group: &MpcGroup,
     network: &Arc<Network>,
     rng: &mut impl CryptoRng,
-) -> Result<(Operator, Vec<Key>, Key), String> {
+) -> Result<(Operator, Zeroizing<Vec<Key>>, Zeroizing<Key>), String> {
     let id = network.id;
-    let contribution: Key = rng.random();
+    // The contributions are the preimage of the VRF seed, and the reveals carry parts of the keys of the others.
+    let contribution: Zeroizing<Key> = Zeroizing::new(rng.random());
     let parts = setup::Parts::random(group, rng);
     let outgoing = (0..group.n)
-        .map(|j| [&contribution[..], &parts.reveal(group, id, j)].concat())
+        .map(|j| [&contribution[..], &Zeroizing::new(parts.reveal(group, id, j))].concat())
         .collect();
     let mut channel = network.channel();
-    let received = setup::commit_reveal(&mut channel, id, outgoing).await?;
-    let contributions: Vec<u8> = (0..group.n)
-        .flat_map(|j| match j == id {
-            true => contribution.to_vec(),
-            false => received[j][..32].to_vec(),
-        })
-        .collect();
+    // The reveals of the others hold their parts of this operator's keys.
+    let received = Zeroizing::new(setup::commit_reveal(&mut channel, id, outgoing).await?);
+    let mut contributions = Zeroizing::new(Vec::with_capacity(32 * group.n));
+    for j in 0..group.n {
+        contributions.extend_from_slice(match j == id {
+            true => &contribution[..],
+            false => &received[j][..32],
+        });
+    }
     let contributions_hash = setup::derive(KeyKind::Parameter, &[&contributions]);
     let revealed: Vec<&[u8]> = received.iter().map(|bytes| &bytes[32.min(bytes.len())..]).collect();
-    let keys = parts.keys(group, id, &revealed);
+    let mut keys = parts.keys(group, id, &revealed);
     let seed_digest = |j: usize| setup::shared_keys_hash(group, id, j, &keys);
     let echo = |j: usize| [&contributions_hash[..], &seed_digest(j)].concat();
     let echoes = channel.exchange_bytes((0..group.n).map(echo).collect()).await?;
@@ -380,14 +384,14 @@ pub async fn seed_gen(
     if let Some(j) = others().find(|&j| echoes[j][32..] != seed_digest(j)) {
         return Err(format!("operator {j} holds other seeds"));
     }
-    let vrf_seed = tagged_hash(VRF_SEED, &[&contributions]);
+    let vrf_seed = Zeroizing::new(tagged_hash(VRF_SEED, &[&contributions]));
     let operator = Operator {
         id,
         public_parameter: contributions_hash[..16].try_into().unwrap(),
-        sk: keys.sk,
-        k_ij: keys.pairs,
+        sk: std::mem::take(&mut keys.sk),
+        k_ij: std::mem::take(&mut keys.pairs),
     };
-    Ok((operator, keys.mpc, vrf_seed))
+    Ok((operator, Zeroizing::new(std::mem::take(&mut keys.mpc)), vrf_seed))
 }
 
 /// The vote of the seed generation, on `P`, and on `n` and `t` if the group is not `t`-of-`(2t - 1)`.
@@ -658,7 +662,7 @@ pub async fn keygen(
             }
             let group = MpcGroup::new(sign);
             let mpc_keys = match group.coincides() {
-                true => operator.sk.clone(),
+                true => Zeroizing::new(operator.sk.clone()),
                 false => store::read_mpc_keys(dir).ok_or("the MPC keys of the seed generation are erased")?,
             };
             (group, operator, mpc_keys, store::read_vrf_seed(dir))
@@ -685,7 +689,8 @@ pub async fn keygen(
     };
     // The VRF tree over slots `0..vrf_slots`, in the clear: every operator builds the same one.
     let vrf_root = (vrf_slots > 0).then(|| {
-        let key = lean_vrf::VrfKey::pruned(vrf_seed, 0..vrf_slots).expect("a nonempty slot range");
+        // Upstream takes the seed by value and keeps it in the key, which does not zero it on drop.
+        let key = lean_vrf::VrfKey::pruned(*vrf_seed, 0..vrf_slots).expect("a nonempty slot range");
         key.root()
     });
     let public_parameter = operator.public_parameter;
@@ -785,7 +790,7 @@ pub mod tests {
         assert!(
             operators
                 .iter()
-                .all(|(operator, mpc_keys, vrf_seed)| *vrf_seed == operators[0].2 && *mpc_keys == operator.sk),
+                .all(|(operator, mpc_keys, vrf_seed)| *vrf_seed == operators[0].2 && mpc_keys[..] == operator.sk[..]),
             "one VRF seed for all, and the seeds are the MPC keys"
         );
         let operators: Vec<Operator> = operators.into_iter().map(|(operator, ..)| operator).collect();
@@ -1590,9 +1595,14 @@ pub mod tests {
             }
         };
         check(&group.sign, &|i| outcomes[i].0.sk.clone());
-        check(&group, &|i| outcomes[i].1.clone());
+        check(&group, &|i| outcomes[i].1.to_vec());
         let signing: Vec<Key> = outcomes.iter().flat_map(|o| o.0.sk.clone()).collect();
-        assert!(outcomes.iter().flat_map(|o| &o.1).all(|key| !signing.contains(key)));
+        assert!(
+            outcomes
+                .iter()
+                .flat_map(|o| o.1.iter())
+                .all(|key| !signing.contains(key))
+        );
         // The reveal is 32 B of P, one signing part, two MPC parts and the pair part.
         assert_eq!(
             setup::Parts::random(&group, &mut StdRng::from_os_rng())

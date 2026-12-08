@@ -134,7 +134,7 @@ mod tests {
             let key = crate::signer::KeyShare::from_prawns(dir).unwrap();
             // Each request runs its two sessions on their own networks, as an operator does.
             let request = async |session: u32| {
-                serve::acknowledge(dir, &network.session(session), leaf, &message)
+                serve::acknowledge(dir, &network.session(session), leaf, &message, 3)
                     .await
                     .unwrap();
                 match quorum.contains(&network.id) {
