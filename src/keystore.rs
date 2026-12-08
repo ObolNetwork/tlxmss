@@ -390,6 +390,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_key_of_the_kdf_and_the_decrypted_secret_are_zeroed_on_drop() {
+        // The types are the check: a test cannot read freed memory without undefined behaviour.
+        type Derive = fn(&[u8], &Module) -> Result<Zeroizing<[u8; DKLEN]>, String>;
+        let _: Derive = decryption_key;
+        let _: fn(&str) -> Zeroizing<Vec<u8>> = encode_password;
+        let _: fn(&Secret) -> Zeroizing<Vec<u8>> = Secret::bytes;
+    }
+
     fn secret(vrf_seed: Option<[u8; 32]>) -> Secret {
         // Operator 1 of 2-of-3: 2 term seeds and 3 pair keys.
         let operator = [&[2, 1][..], &[7; 16], &[8; 32 * 5]].concat();

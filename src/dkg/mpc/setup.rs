@@ -60,6 +60,8 @@ pub fn derive(kind: KeyKind, parts: &[&[u8]]) -> Key {
 
 /// Commits to `outgoing[j]` for each operator `j` in one round and reveals in the next round.
 pub async fn commit_reveal(channel: &mut Channel, id: usize, outgoing: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
+    // The reveals carry parts of the keys of the others, so they are zeroed when the round ends.
+    let outgoing = Zeroizing::new(outgoing);
     let commitments: Vec<Vec<u8>> = (0..outgoing.len())
         .map(|j| match j == id {
             true => vec![],
@@ -67,7 +69,7 @@ pub async fn commit_reveal(channel: &mut Channel, id: usize, outgoing: Vec<Vec<u
         })
         .collect();
     let commitments = channel.exchange_bytes(commitments).await?;
-    reveal(channel, id, &commitments, outgoing).await
+    reveal(channel, id, &commitments, &outgoing).await
 }
 
 /// Reveals `outgoing[j]` to each operator `j` in one round. It accepts the reveal `r` of `j` only
@@ -76,9 +78,10 @@ async fn reveal(
     channel: &mut Channel,
     id: usize,
     commitments: &[Vec<u8>],
-    outgoing: Vec<Vec<u8>>,
+    outgoing: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, String> {
-    let revealed = channel.exchange_bytes(outgoing.clone()).await?;
+    // The copy that the channel takes is not zeroed: the frames and their buffers are outside this function.
+    let revealed = channel.exchange_bytes(outgoing.to_vec()).await?;
     let honest =
         |j: usize| revealed[j].len() == outgoing[j].len() && commitment(j, id, &revealed[j])[..] == commitments[j];
     match (0..outgoing.len()).find(|&j| j != id && !honest(j)) {

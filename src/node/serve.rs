@@ -406,8 +406,11 @@ impl Server {
                 let Some((dir, settings)) = &self.keygen else {
                     return Err("this operator has no key directory".into());
                 };
+                let t = self.keygen_threshold(*threshold)?;
+                // Before the ceremony: a peer with a quorum that does not fit the new key takes no part in it.
+                check_ack_quorum(self.network.n, t, self.ack_quorum)?;
                 let settings = &Settings {
-                    threshold: Some(self.keygen_threshold(*threshold)?),
+                    threshold: Some(t),
                     ..*settings
                 };
                 let _writing = self.keygen_lock.lock().await;
@@ -416,9 +419,7 @@ impl Server {
                 }
                 let rng = &mut StdRng::from_os_rng();
                 let reply = dkg::keygen(dir, &network, *leaves, *vrf_slots, settings, rng).await?;
-                let key = KeyShare::from_prawns(dir)?;
-                check_ack_quorum(self.network.n, key.threshold(), self.ack_quorum)?;
-                *self.key.write().unwrap() = Some(Arc::new(key));
+                *self.key.write().unwrap() = Some(Arc::new(KeyShare::from_prawns(dir)?));
                 Ok(reply)
             }
             Session::Sign { leaf, quorum, message } => {
@@ -517,9 +518,9 @@ pub async fn serve(
     let network = task::spawn_blocking(move || net::connect(id, listener, addresses))
         .await
         .unwrap();
-    if let Some(key) = &key {
-        check_ack_quorum(n, key.threshold(), ack_quorum).unwrap_or_else(|error| panic!("{error}"));
-    }
+    // With no key yet, the bounds that do not depend on `t`; the ceremony checks the rest.
+    let t = key.as_ref().map_or(1, |key| key.threshold());
+    check_ack_quorum(n, t, ack_quorum).unwrap_or_else(|error| panic!("{error}"));
     let server = Arc::new(Server::new(network, key, records, keygen, timeout, ack_quorum));
     listen(&server);
     info!("operator {id} of {n} is ready");
@@ -608,6 +609,8 @@ pub async fn acknowledge(dir: &Path, network: &Arc<Network>, leaf: u32, message:
 ///   silent operator leaves it to the time limit of the caller.
 /// - Two sets of `q` acknowledgers share `2q − n` operators, and an honest operator acknowledges one message at a leaf.
 ///   So two messages at one leaf need `2q − n` corrupt operators, as [`ack_quorum`] states.
+/// - The default `q = 4` at 3-of-4 stops a coalition of `t − 1 = 2`, the bound against a coalition that corrupts after
+///   the DKG erased its MPC keys. `q = 3` there stops only 1.
 #[instrument(skip_all, fields(leaf = leaf))]
 pub async fn acknowledgers(
     dir: &Path,

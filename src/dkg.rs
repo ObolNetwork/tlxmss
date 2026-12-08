@@ -355,20 +355,22 @@ pub async fn seed_gen(
     rng: &mut impl CryptoRng,
 ) -> Result<(Operator, Zeroizing<Vec<Key>>, Zeroizing<Key>), String> {
     let id = network.id;
-    let contribution: Key = rng.random();
+    // The contributions are the preimage of the VRF seed, and the reveals carry parts of the keys of the others.
+    let contribution: Zeroizing<Key> = Zeroizing::new(rng.random());
     let parts = setup::Parts::random(group, rng);
     let outgoing = (0..group.n)
-        .map(|j| [&contribution[..], &parts.reveal(group, id, j)].concat())
+        .map(|j| [&contribution[..], &Zeroizing::new(parts.reveal(group, id, j))].concat())
         .collect();
     let mut channel = network.channel();
     // The reveals of the others hold their parts of this operator's keys.
     let received = Zeroizing::new(setup::commit_reveal(&mut channel, id, outgoing).await?);
-    let contributions: Vec<u8> = (0..group.n)
-        .flat_map(|j| match j == id {
-            true => contribution.to_vec(),
-            false => received[j][..32].to_vec(),
-        })
-        .collect();
+    let mut contributions = Zeroizing::new(Vec::with_capacity(32 * group.n));
+    for j in 0..group.n {
+        contributions.extend_from_slice(match j == id {
+            true => &contribution[..],
+            false => &received[j][..32],
+        });
+    }
     let contributions_hash = setup::derive(KeyKind::Parameter, &[&contributions]);
     let revealed: Vec<&[u8]> = received.iter().map(|bytes| &bytes[32.min(bytes.len())..]).collect();
     let mut keys = parts.keys(group, id, &revealed);
