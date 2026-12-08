@@ -233,7 +233,18 @@ func TestSameSignatureForEveryQuorum(t *testing.T) {
 
 			for _, set := range Quorums(sh.n, sh.t) {
 				quorum := Members(set)
-				combiner := signers[(quorum[len(quorum)-1]+1)%sh.n] // Outside J if J is not everyone.
+				// The lowest operator outside J combines (J is never everyone here, since t < n).
+				outside := -1
+				for k := range sh.n {
+					if !slices.Contains(quorum, k) {
+						outside = k
+
+						break
+					}
+				}
+				require.NotEqual(t, -1, outside, "J must leave an operator outside it")
+				require.NotContains(t, quorum, outside)
+				combiner := signers[outside]
 
 				var r1 [][16]byte
 
