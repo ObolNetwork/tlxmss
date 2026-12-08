@@ -1,12 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1100" height="430" viewBox="0 0 1100 430" font-family="Helvetica, Arial, sans-serif">
   <title>tlxmss at a glance: a dealerless DKG makes one post-quantum key, it registers on chain, and operators sign each duty in one exchange</title>
   <rect width="1100" height="430" fill="#ffffff"/>
-  <text x="32" y="40" font-size="22" font-weight="bold" fill="#0b0b0b">tlxmss: one post-quantum validator key, held by a cluster, made without a dealer</text>
+  <text x="32" y="40" font-size="22" font-weight="bold" fill="#0b1a1f">tlxmss: one post-quantum validator key, held by a cluster, made without a dealer</text>
+  <rect x="32" y="72" width="64" height="4" rx="2" fill="#2fe4ab"/>
   <text x="32" y="64" font-size="13" fill="#52514e">Threshold leanXMSS for distributed validators: hash-only cryptography (Keccak), no lattices, no trusted dealer.</text>
 
   <!-- panel 1: DKG -->
-  <rect x="32" y="92" width="320" height="270" rx="10" fill="#eef4fc" stroke="#2a78d6" stroke-width="1.5"/>
-  <text x="52" y="124" font-size="12" font-weight="bold" fill="#2a78d6">1 · ONCE, BEFORE REGISTERING</text>
+  <rect x="32" y="92" width="320" height="270" rx="10" fill="#ecfcf6" stroke="#2fe4ab" stroke-width="1.5"/>
+  <text x="52" y="124" font-size="12" font-weight="bold" fill="#0f8a66">1 · ONCE, BEFORE REGISTERING</text>
   <text x="52" y="150" font-size="17" font-weight="bold" fill="#0b0b0b">Dealerless key generation</text>
   <g font-size="13" fill="#2b2b28">
     <text x="52" y="178">Operators run an honest-majority MPC</text>
@@ -20,12 +21,12 @@
   <text x="52" y="340" font-size="12" fill="#52514e">2-of-3 · 3-of-5 · 3-of-4 · pruned keys</text>
 
   <!-- arrow -->
-  <path d="M358,227 L382,227" stroke="#8a8984" stroke-width="2"/>
-  <path d="M382,221 L392,227 L382,233 Z" fill="#8a8984"/>
+  <path d="M358,227 L382,227" stroke="#2fe4ab" stroke-width="2.5"/>
+  <path d="M382,221 L392,227 L382,233 Z" fill="#2fe4ab"/>
 
   <!-- panel 2: register -->
-  <rect x="398" y="92" width="304" height="270" rx="10" fill="#eefaf4" stroke="#1baf7a" stroke-width="1.5"/>
-  <text x="418" y="124" font-size="12" font-weight="bold" fill="#118a5e">2 · ON CHAIN (EIP-8483)</text>
+  <rect x="398" y="92" width="304" height="270" rx="10" fill="#e2f8f0" stroke="#1fc493" stroke-width="1.5"/>
+  <text x="418" y="124" font-size="12" font-weight="bold" fill="#0f8a66">2 · ON CHAIN (EIP-8483)</text>
   <text x="418" y="150" font-size="17" font-weight="bold" fill="#0b0b0b">Register the key</text>
   <g font-size="13" fill="#2b2b28">
     <text x="418" y="178">The cluster signs a proof of</text>
@@ -39,12 +40,12 @@
   <text x="418" y="340" font-size="12" fill="#52514e">1,668 B registration · leaf 0 reserved</text>
 
   <!-- arrow -->
-  <path d="M708,227 L732,227" stroke="#8a8984" stroke-width="2"/>
-  <path d="M732,221 L742,227 L732,233 Z" fill="#8a8984"/>
+  <path d="M708,227 L732,227" stroke="#2fe4ab" stroke-width="2.5"/>
+  <path d="M732,221 L742,227 L732,233 Z" fill="#2fe4ab"/>
 
   <!-- panel 3: sign -->
-  <rect x="748" y="92" width="320" height="270" rx="10" fill="#fdf3ec" stroke="#eb6834" stroke-width="1.5"/>
-  <text x="768" y="124" font-size="12" font-weight="bold" fill="#c4521f">3 · EVERY DUTY</text>
+  <rect x="748" y="92" width="320" height="270" rx="10" fill="#d8f5ea" stroke="#13a77c" stroke-width="1.5"/>
+  <text x="768" y="124" font-size="12" font-weight="bold" fill="#0f8a66">3 · EVERY DUTY</text>
   <text x="768" y="150" font-size="17" font-weight="bold" fill="#0b0b0b">Sign in one exchange</text>
   <g font-size="13" fill="#2b2b28">
     <text x="768" y="178">Consensus (QBFT) picks the message</text>
