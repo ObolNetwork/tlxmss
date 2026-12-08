@@ -494,3 +494,36 @@ pub async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     stream.read_exact(&mut bytes).await.unwrap();
     bytes
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::Runtime;
+
+    use crate::node::net::*;
+
+    /// A transport whose peer is gone: it takes no frame.
+    struct Gone;
+
+    impl FrameSink for Gone {
+        fn send(&self, _: u64, _: Vec<u64>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_disconnected_peer_counts_as_aborted_and_sending_to_it_does_not_panic() {
+        let (network, inboxes) = Network::new(0, vec![None, Some(Arc::new(Gone))]);
+        inboxes[1].as_ref().unwrap().disconnect();
+        assert!(!network.try_send(1, 0, vec![1]));
+        let (received, enough, waiting) = Runtime::new().unwrap().block_on(async {
+            let mut channel = network.channel();
+            channel
+                .gather_bytes(vec![vec![1]; 2], |received| received[1].is_some())
+                .await
+        });
+        assert_eq!(
+            (received, enough, waiting),
+            (vec![None, None], false, vec![false, false])
+        );
+    }
+}

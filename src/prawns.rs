@@ -218,14 +218,13 @@ pub fn eval_masked(
 ) -> Vec<Digest> {
     assert_eq!(ec.len(), 32);
     let quorum_bits = quorum.iter().map(|&j| 1u32 << j).sum::<u32>().to_le_bytes();
-    let seeds: Zeroizing<Vec<Key>> = group
-        .held(operator.id)
-        .into_iter()
-        .zip(&operator.sk)
-        .filter(|&(k, _)| quorum.iter().find(|&&j| group.holds(j, k)) == Some(&operator.id))
-        .map(|(_, seed)| *seed)
-        .collect::<Vec<Key>>()
-        .into();
+    // The capacity is set first, so the copies of the seeds never move to a larger buffer and leave the old one behind.
+    let mut seeds = Zeroizing::new(Vec::with_capacity(operator.sk.len()));
+    let held = group.held(operator.id).into_iter().zip(&operator.sk);
+    seeds.extend(
+        held.filter(|&(k, _)| quorum.iter().find(|&&j| group.holds(j, k)) == Some(&operator.id))
+            .map(|(_, seed)| *seed),
+    );
     let chunks: Vec<&[Key]> = seeds.chunks(parallel::recommended_chunk_size(seeds.len())).collect();
     let sums = parallel::map_collect(xs.len() * chunks.len(), |task| {
         prf(chunks[task % chunks.len()], xs[task / chunks.len()])
