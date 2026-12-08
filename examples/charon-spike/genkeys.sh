@@ -3,12 +3,12 @@
 # (and 16 VRF slots), then each exports a keystore (PBKDF2, password "pqspike") and the public SSZ cache, which is the
 # same for all operators.
 #
-# Usage: TLXMSS_DIR=../.. ./genkeys.sh [t n]
+# Usage: ./genkeys.sh [t n]   (uses this repository's target/release/tlxmss)
 #   2 3 (default) writes testdata/ (the 2-of-3 keys at the top level); any other shape writes testdata/<t>of<n>/.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-tlxmss_dir="${TLXMSS_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+tlxmss_dir="$(cd "$(dirname "$0")/../.." && pwd)"
 t="${1:-2}"
 n="${2:-3}"
 (cd "$tlxmss_dir" && nice -n 19 cargo build -j 4 --release --quiet)

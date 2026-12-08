@@ -1,6 +1,6 @@
-# The spike links the static library of this repository's tlxmss crate; tlxmss.go points cgo at ../../include and
-# ../../target/release.
-TLXMSS_DIR ?= $(abspath ../..)
+# The spike links the static library of this repository's tlxmss crate: tlxmss.go points cgo at ../../include and
+# ../../target/release, so the Rust build below is always the one it links.
+TLXMSS_DIR := $(abspath ../..)
 
 .PHONY: rust test latency vet keys
 
