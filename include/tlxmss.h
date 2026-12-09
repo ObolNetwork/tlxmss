@@ -8,6 +8,16 @@
  * text, NUL-terminated and cut to fit, to `err` of `err_len` bytes if `err` is not null. A handle is safe to use from
  * several threads at once.
  *
+ * Handle lifetimes: tlxmss_signer_free and tlxmss_combiner_free are safe against calls in flight on other threads. A
+ * handle is a lock around its state: each call holds it shared, the free takes it exclusively, so the free waits for
+ * the calls in flight, then drops the state (for a signer: the key share and the lock of its records). The free leaves
+ * a small shell (a few dozen bytes) allocated and never reuses it, so a later call on the freed handle returns
+ * TLXMSS_INVALID ("the signer is freed") instead of touching freed memory, and a second free does nothing.
+ *
+ * Passwords are byte buffers (`password`, `password_len`), UTF-8 as ERC-2335 asks (TLXMSS_INVALID otherwise). The
+ * caller owns the buffer and wipes it after the call; the library reads it during the call only and keeps no copy
+ * past the call, other than in buffers it zeroes on drop. It need not be NUL-terminated.
+ *
  * The flow of a signing at `leaf` of the 32-byte `root` with a quorum J of t operators:
  *   round 1: each member of J sends tlxmss_round1_share(leaf, J, context); release it only once `root` is fixed at
  *            `leaf`, under a context that names the step of the agreement that releases it;
@@ -38,6 +48,24 @@ extern "C" {
 #define TLXMSS_BUFFER 5  /* the output buffer is too small */
 #define TLXMSS_PANIC 6   /* a panic in the library, as an I/O error on the records */
 
+/* How tlxmss_signer_open and tlxmss_signer_open_pinned open the leaf records. There is no default: 0 is TLXMSS_INVALID.
+ *   PROVISION: the first open after the ceremony. Makes the records directory if needed and a fresh record for every
+ *              range; refuses (TLXMSS_LOAD) a directory that holds any record.
+ *   RESUME:    every later open. Needs the record of every range, bound to this share; refuses (TLXMSS_LOAD) a missing
+ *              directory or record, a damaged or truncated record, a record of another public key, operator index or
+ *              range, and a record that still awaits its recovery fence. It never makes anything.
+ *   RECOVER:   the records are lost or may be stale (a wipe, a restore from backup, a move to a new host). Keeps the
+ *              records of this share that exist, makes the missing ones, and marks every range pending, durably, before
+ *              it returns. A pending range refuses round 1 and round 2 (TLXMSS_REFUSED) until tlxmss_signer_raise_floor
+ *              installs its fence: for the attestation range the leaf of the startup epoch + 2, for a counter range the
+ *              leaf of its accepted recovery cursor. A RESUME of a pending record is refused, so a recovery that stops
+ *              before its fences is recovered again. A damaged or foreign record is refused here too: move it aside.
+ * A byte-identical restore of old records cannot be told from current ones by the files alone: any restore of the
+ * records goes through RECOVER. */
+#define TLXMSS_OPEN_PROVISION 1
+#define TLXMSS_OPEN_RESUME 2
+#define TLXMSS_OPEN_RECOVER 3
+
 #define TLXMSS_SIGNATURE_SIZE 1556
 #define TLXMSS_ROUND2_MAX 1024 /* 16 bytes for each of at most 64 chains */
 
@@ -63,9 +91,9 @@ typedef struct TlxmssPin {
 } TlxmssPin;
 
 /* Opens a key share without a pin: for ceremony tooling that checks its own output before a lock exists. A validator
- * client imports with tlxmss_signer_open_pinned. */
-int tlxmss_signer_open(const char *keystore, const char *password, const char *cache, const char *records,
-                       TlxmssSigner **out, char *err, size_t err_len);
+ * client imports with tlxmss_signer_open_pinned. `mode` is a TLXMSS_OPEN_*. */
+int tlxmss_signer_open(const char *keystore, const uint8_t *password, size_t password_len, const char *cache,
+                       const char *records, uint32_t mode, TlxmssSigner **out, char *err, size_t err_len);
 
 /* As tlxmss_signer_open, after checking the clear fields of the keystore against `expected` (not null): TLXMSS_LOAD if
  * any differs.
@@ -74,14 +102,28 @@ int tlxmss_signer_open(const char *keystore, const char *password, const char *c
  * above it with the root of each used leaf, and the last (leaf, root), constant size, written and synced (file and
  * directory) before tlxmss_round2_shares releases anything. Leaves of a range may complete out of order within the
  * window; a leaf below the window, or a used leaf with another root, is TLXMSS_REFUSED; an identical re-sign is
- * allowed. One handle holds a records directory at a time (a second open is TLXMSS_LOAD). */
-int tlxmss_signer_open_pinned(const char *keystore, const char *password, const char *cache, const char *records,
-                              const TlxmssPin *expected, TlxmssSigner **out, char *err, size_t err_len);
+ * allowed. tlxmss_round1_share consults the same guard without I/O: it refuses a leaf below the window and a pending
+ * range. The header of each record carries the group public key, the operator index and the range, checked on every
+ * open.
+ *
+ * The signer owns the single-writer rule: it takes an exclusive lock on `records`/leafguard.lock before it reads or
+ * writes a record and holds it until tlxmss_signer_free, so a second handle on the directory, in this or another
+ * process, is TLXMSS_LOAD ("another signer holds the leaf records"). */
+int tlxmss_signer_open_pinned(const char *keystore, const uint8_t *password, size_t password_len, const char *cache,
+                              const char *records, uint32_t mode, const TlxmssPin *expected, TlxmssSigner **out,
+                              char *err, size_t err_len);
 
 /* Raises the base of the leaf guard of the range of `floor` to `floor`, durably (a fresh-start floor); it never lowers
- * a base. TLXMSS_REFUSED for a leaf with no key. */
+ * a base. On a range that awaits its recovery fence (TLXMSS_OPEN_RECOVER) it installs the fence in the same durable
+ * write: the range takes both rounds again, from `floor`. TLXMSS_REFUSED for a leaf with no key. */
 int tlxmss_signer_raise_floor(const TlxmssSigner *signer, uint32_t floor, char *err, size_t err_len);
 
+/* The guard state of the range of `leaf`: `*pending` 1 while it awaits its recovery fence, else 0; `*base` the lowest
+ * leaf that is not closed. TLXMSS_REFUSED for a leaf with no key. */
+int tlxmss_signer_guard_state(const TlxmssSigner *signer, uint32_t leaf, uint32_t *pending, uint32_t *base, char *err,
+                              size_t err_len);
+
+/* Waits for the calls in flight, then drops the key share and releases the records (see "Handle lifetimes"). */
 void tlxmss_signer_free(TlxmssSigner *signer);
 
 /* `leaves` is the count of the leaves of all ranges of the key; tlxmss_signer_ranges gives the ranges. */
@@ -124,6 +166,7 @@ typedef struct TlxmssCombiner TlxmssCombiner;
 int tlxmss_combiner_open_pinned(const char *public_json, const char *cache, const TlxmssPin *expected,
                                 TlxmssCombiner **out, char *err, size_t err_len);
 
+/* As tlxmss_signer_free: waits for the calls in flight; a later call is TLXMSS_INVALID. */
 void tlxmss_combiner_free(TlxmssCombiner *combiner);
 
 /* As tlxmss_signer_info, without an operator number. */

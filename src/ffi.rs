@@ -4,7 +4,13 @@
 //!   buffer `err` of `err_len` bytes that the caller passes, if it is not null. A caller buffer, not a thread-local
 //!   last error, because a Go goroutine can move to another thread between two calls.
 //! - Each function catches a panic and returns [`PANIC`].
-//! - A handle is safe to use from several threads at once.
+//! - A handle is safe to use from several threads at once, and its free is safe against calls in flight: the handle is a
+//!   lock around its state. A call holds it shared; the free takes it exclusively, so it waits for the calls in flight,
+//!   then drops the state (the key share, the lock of the records, the cache). The small shell of the lock stays
+//!   allocated and is never reused, so a later call on the freed handle fails with [`INVALID`] instead of reading freed
+//!   memory, and a second free does nothing.
+//! - A password is a byte buffer `(password, password_len)` that the caller owns and wipes. The library reads it during
+//!   the call and keeps no copy beyond the call, except in buffers that it zeroes on drop.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -12,8 +18,9 @@ use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
+use std::sync::{PoisonError, RwLock};
 
-use crate::steps::{Combiner, Pin, Public, Signer, StepError};
+use crate::steps::{Combiner, Mode, Pin, Public, Signer, StepError};
 
 pub mod dkg;
 use crate::ranges::Ranges;
@@ -33,11 +40,18 @@ pub const BUFFER: i32 = 5;
 /// A panic in the library, as an I/O error on the records.
 pub const PANIC: i32 = 6;
 
-/// The opaque handle of a [`Signer`].
-pub struct TlxmssSigner(Signer);
+/// [`Mode::Provision`]: the first open after the ceremony.
+pub const OPEN_PROVISION: u32 = 1;
+/// [`Mode::Resume`]: every later open.
+pub const OPEN_RESUME: u32 = 2;
+/// [`Mode::Recover`]: the records are lost or stale; every range waits for its fence.
+pub const OPEN_RECOVER: u32 = 3;
 
-/// The opaque handle of a [`Combiner`]: public data only, no key share.
-pub struct TlxmssCombiner(Combiner);
+/// The opaque handle of a [`Signer`]: `None` once freed.
+pub struct TlxmssSigner(RwLock<Option<Box<Signer>>>);
+
+/// The opaque handle of a [`Combiner`], public data only, no key share: `None` once freed.
+pub struct TlxmssCombiner(RwLock<Option<Box<Combiner>>>);
 
 struct Error(i32, String);
 
@@ -89,6 +103,21 @@ unsafe fn text<'a>(pointer: *const c_char, name: &str) -> Result<&'a str, Error>
         .map_err(|_| invalid(&format!("{name} is not UTF-8")))
 }
 
+/// The password of `(pointer, length)`, borrowed: it must be UTF-8, as ERC-2335 asks.
+unsafe fn password<'a>(pointer: *const u8, length: usize) -> Result<&'a str, Error> {
+    let bytes = unsafe { bytes(pointer, length, "password") }?;
+    std::str::from_utf8(bytes).map_err(|_| invalid("password is not UTF-8"))
+}
+
+fn mode(mode: u32) -> Result<Mode, Error> {
+    match mode {
+        OPEN_PROVISION => Ok(Mode::Provision),
+        OPEN_RESUME => Ok(Mode::Resume),
+        OPEN_RECOVER => Ok(Mode::Recover),
+        other => Err(invalid(&format!("the open mode {other} is not 1, 2 or 3"))),
+    }
+}
+
 unsafe fn bytes<'a>(pointer: *const u8, length: usize, name: &str) -> Result<&'a [u8], Error> {
     match (pointer.is_null(), length) {
         (_, 0) => Ok(&[]),
@@ -111,18 +140,34 @@ unsafe fn quorum(pointer: *const u32, length: usize) -> Result<Vec<usize>, Error
         .collect())
 }
 
-unsafe fn handle<'a>(signer: *const TlxmssSigner) -> Result<&'a Signer, Error> {
-    match signer.is_null() {
-        true => Err(invalid("the signer is null")),
-        false => Ok(unsafe { &(*signer).0 }),
+/// Runs `body` on the signer of a handle, holding the handle shared, so a free waits for it.
+unsafe fn with_signer<T>(
+    signer: *const TlxmssSigner,
+    body: impl FnOnce(&Signer) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if signer.is_null() {
+        return Err(invalid("the signer is null"));
     }
+    let slot = unsafe { &(*signer).0 }.read().unwrap_or_else(PoisonError::into_inner);
+    body(slot.as_deref().ok_or_else(|| invalid("the signer is freed"))?)
 }
 
-unsafe fn combiner<'a>(combiner: *const TlxmssCombiner) -> Result<&'a Combiner, Error> {
-    match combiner.is_null() {
-        true => Err(invalid("the combiner is null")),
-        false => Ok(unsafe { &(*combiner).0 }),
+/// Runs `body` on the combiner of a handle, holding the handle shared, so a free waits for it.
+unsafe fn with_combiner<T>(
+    combiner: *const TlxmssCombiner,
+    body: impl FnOnce(&Combiner) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if combiner.is_null() {
+        return Err(invalid("the combiner is null"));
     }
+    let slot = unsafe { &(*combiner).0 }.read().unwrap_or_else(PoisonError::into_inner);
+    body(slot.as_deref().ok_or_else(|| invalid("the combiner is freed"))?)
+}
+
+/// Waits for the calls in flight on `slot`, then drops its state. The shell stays allocated: see the module doc.
+fn close<T>(slot: &RwLock<Option<Box<T>>>) {
+    let taken = slot.write().unwrap_or_else(PoisonError::into_inner).take();
+    drop(taken);
 }
 
 unsafe fn out<'a>(pointer: *mut u8, length: usize, name: &str) -> Result<&'a mut [u8], Error> {
@@ -132,37 +177,50 @@ unsafe fn out<'a>(pointer: *mut u8, length: usize, name: &str) -> Result<&'a mut
     }
 }
 
-/// Loads the key share of a keystore and its cache, with the leaf records in `records`, into `*out`.
+/// Loads the key share of a keystore and its cache, with the leaf records in `records` opened in `mode`
+/// ([`OPEN_PROVISION`], [`OPEN_RESUME`] or [`OPEN_RECOVER`]), into `*out`.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tlxmss_signer_open(
     keystore: *const c_char,
-    password: *const c_char,
+    password: *const u8,
+    password_len: usize,
     cache: *const c_char,
     records: *const c_char,
+    mode: u32,
     out: *mut *mut TlxmssSigner,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let (keystore, password) = (text(keystore, "keystore")?, text(password, "password")?);
+            let (keystore, password) = (text(keystore, "keystore")?, self::password(password, password_len)?);
             let (cache, records) = (text(cache, "cache")?, text(records, "records")?);
+            let mode = self::mode(mode)?;
             if out.is_null() {
                 return Err(invalid("out is null"));
             }
-            let signer = Signer::open(Path::new(keystore), password, Path::new(cache), Path::new(records))
-                .map_err(|reason| Error(LOAD, reason))?;
-            *out = Box::into_raw(Box::new(TlxmssSigner(signer)));
+            let signer = Signer::open(
+                Path::new(keystore),
+                password,
+                Path::new(cache),
+                Path::new(records),
+                mode,
+            )
+            .map_err(|reason| Error(LOAD, reason))?;
+            *out = Box::into_raw(Box::new(TlxmssSigner(RwLock::new(Some(Box::new(signer))))));
             Ok(())
         })
     }
 }
 
-/// Frees a handle of [`tlxmss_signer_open`]. A null handle is fine.
+/// Frees the state of a handle of [`tlxmss_signer_open`]: it waits for the calls in flight, then drops the key share
+/// and releases the lock of the records. A later call on the handle fails with [`INVALID`]; a second free and a null
+/// handle are fine.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_free(signer: *mut TlxmssSigner) {
     if !signer.is_null() {
-        drop(unsafe { Box::from_raw(signer) });
+        let _ = catch_unwind(AssertUnwindSafe(|| close(unsafe { &(*signer).0 })));
     }
 }
 
@@ -181,16 +239,18 @@ pub unsafe extern "C" fn tlxmss_signer_info(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let key = handle(signer)?.key();
-            if id.is_null() || threshold.is_null() || operators.is_null() || leaves.is_null() {
-                return Err(invalid("an output is null"));
-            }
-            *id = key.id() as u32;
-            *threshold = key.threshold() as u32;
-            *operators = key.operators() as u32;
-            *leaves = key.leaves() as u32;
-            out(public_key, 32, "public_key")?.copy_from_slice(&key.public_key());
-            Ok(())
+            with_signer(signer, |signer| {
+                let key = signer.key();
+                if id.is_null() || threshold.is_null() || operators.is_null() || leaves.is_null() {
+                    return Err(invalid("an output is null"));
+                }
+                *id = key.id() as u32;
+                *threshold = key.threshold() as u32;
+                *operators = key.operators() as u32;
+                *leaves = key.leaves() as u32;
+                out(public_key, 32, "public_key")?.copy_from_slice(&key.public_key());
+                Ok(())
+            })
         })
     }
 }
@@ -241,9 +301,11 @@ unsafe fn pin(pin: *const TlxmssPin) -> Result<Pin, Error> {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tlxmss_signer_open_pinned(
     keystore: *const c_char,
-    password: *const c_char,
+    password: *const u8,
+    password_len: usize,
     cache: *const c_char,
     records: *const c_char,
+    mode: u32,
     expected: *const TlxmssPin,
     out: *mut *mut TlxmssSigner,
     err: *mut c_char,
@@ -251,9 +313,9 @@ pub unsafe extern "C" fn tlxmss_signer_open_pinned(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let (keystore, password) = (text(keystore, "keystore")?, text(password, "password")?);
+            let (keystore, password) = (text(keystore, "keystore")?, self::password(password, password_len)?);
             let (cache, records) = (text(cache, "cache")?, text(records, "records")?);
-            let expected = pin(expected)?;
+            let (expected, mode) = (pin(expected)?, self::mode(mode)?);
             if out.is_null() {
                 return Err(invalid("out is null"));
             }
@@ -263,16 +325,18 @@ pub unsafe extern "C" fn tlxmss_signer_open_pinned(
                 Path::new(cache),
                 Path::new(records),
                 Some(&expected),
+                mode,
             )
             .map_err(|reason| Error(LOAD, reason))?;
-            *out = Box::into_raw(Box::new(TlxmssSigner(signer)));
+            *out = Box::into_raw(Box::new(TlxmssSigner(RwLock::new(Some(Box::new(signer))))));
             Ok(())
         })
     }
 }
 
 /// Raises the floor of the leaf guard of the range of `floor`: the leaves of that range below `floor` are closed,
-/// durably, as for a fresh start. It never lowers a floor.
+/// durably, as for a fresh start. It never lowers a floor. On a range that awaits its recovery fence it installs the
+/// fence: the range takes both rounds again, from `floor`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_raise_floor(
     signer: *const TlxmssSigner,
@@ -282,10 +346,38 @@ pub unsafe extern "C" fn tlxmss_signer_raise_floor(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            handle(signer)?
-                .guard()
-                .raise_floor(floor)
-                .map_err(|reason| Error(REFUSED, reason))
+            with_signer(signer, |signer| {
+                signer
+                    .guard()
+                    .raise_floor(floor)
+                    .map_err(|reason| Error(REFUSED, reason))
+            })
+        })
+    }
+}
+
+/// The guard state of the range of `leaf`: `*pending` gets 1 while the range awaits its recovery fence, else 0, and
+/// `*base` the lowest leaf that is not closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_guard_state(
+    signer: *const TlxmssSigner,
+    leaf: u32,
+    pending: *mut u32,
+    base: *mut u32,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                if pending.is_null() || base.is_null() {
+                    return Err(invalid("an output is null"));
+                }
+                let state = signer.guard().state(leaf).map_err(|reason| Error(REFUSED, reason))?;
+                *pending = u32::from(state.pending);
+                *base = state.base;
+                Ok(())
+            })
         })
     }
 }
@@ -303,7 +395,7 @@ pub unsafe extern "C" fn tlxmss_signer_ranges(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            write_ranges(handle(signer)?.key().ranges(), ranges, cap, len)
+            with_signer(signer, |signer| write_ranges(signer.key().ranges(), ranges, cap, len))
         })
     }
 }
@@ -322,11 +414,12 @@ pub unsafe extern "C" fn tlxmss_round1_share(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let signer = handle(signer)?;
-            let (quorum, context) = (quorum(quorum_ids, quorum_len)?, array::<32>(context, "context")?);
-            let part = signer.round1_share(leaf, &quorum, &context)?;
-            out(share, 16, "share")?.copy_from_slice(&part);
-            Ok(())
+            with_signer(signer, |signer| {
+                let (quorum, context) = (quorum(quorum_ids, quorum_len)?, array::<32>(context, "context")?);
+                let part = signer.round1_share(leaf, &quorum, &context)?;
+                out(share, 16, "share")?.copy_from_slice(&part);
+                Ok(())
+            })
         })
     }
 }
@@ -346,7 +439,9 @@ pub unsafe extern "C" fn tlxmss_combine_round1(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            combine_round1(handle(signer)?.public(), leaf, quorum_ids, quorum_len, shares, rho)
+            with_signer(signer, |signer| {
+                combine_round1(signer.public(), leaf, quorum_ids, quorum_len, shares, rho)
+            })
         })
     }
 }
@@ -369,19 +464,20 @@ pub unsafe extern "C" fn tlxmss_round2_shares(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let signer = handle(signer)?;
-            let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
-            let quorum = quorum(quorum_ids, quorum_len)?;
-            if share_len.is_null() {
-                return Err(invalid("share_len is null"));
-            }
-            let part = signer.round2_shares(leaf, &root, &quorum, &rho)?;
-            *share_len = part.len();
-            if part.len() > share_cap {
-                return Err(Error(BUFFER, format!("the share needs {} bytes", part.len())));
-            }
-            out(share, part.len(), "share")?.copy_from_slice(&part);
-            Ok(())
+            with_signer(signer, |signer| {
+                let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
+                let quorum = quorum(quorum_ids, quorum_len)?;
+                if share_len.is_null() {
+                    return Err(invalid("share_len is null"));
+                }
+                let part = signer.round2_shares(leaf, &root, &quorum, &rho)?;
+                *share_len = part.len();
+                if part.len() > share_cap {
+                    return Err(Error(BUFFER, format!("the share needs {} bytes", part.len())));
+                }
+                out(share, part.len(), "share")?.copy_from_slice(&part);
+                Ok(())
+            })
         })
     }
 }
@@ -404,10 +500,19 @@ pub unsafe extern "C" fn tlxmss_combine_round2(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let public = handle(signer)?.public();
-            combine_round2(
-                public, leaf, root, quorum_ids, quorum_len, rho, shares, share_len, signature,
-            )
+            with_signer(signer, |signer| {
+                combine_round2(
+                    signer.public(),
+                    leaf,
+                    root,
+                    quorum_ids,
+                    quorum_len,
+                    rho,
+                    shares,
+                    share_len,
+                    signature,
+                )
+            })
         })
     }
 }
@@ -505,17 +610,18 @@ pub unsafe extern "C" fn tlxmss_combiner_open_pinned(
             }
             let combiner = Combiner::open_pinned(Path::new(public), Path::new(cache), &expected)
                 .map_err(|reason| Error(LOAD, reason))?;
-            *out = Box::into_raw(Box::new(TlxmssCombiner(combiner)));
+            *out = Box::into_raw(Box::new(TlxmssCombiner(RwLock::new(Some(Box::new(combiner))))));
             Ok(())
         })
     }
 }
 
-/// Frees a handle of [`tlxmss_combiner_open_pinned`]. A null handle is fine.
+/// Frees the state of a handle of [`tlxmss_combiner_open_pinned`], as [`tlxmss_signer_free`]: it waits for the calls in
+/// flight, and a later call fails with [`INVALID`]. A second free and a null handle are fine.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combiner_free(combiner: *mut TlxmssCombiner) {
     if !combiner.is_null() {
-        drop(unsafe { Box::from_raw(combiner) });
+        let _ = catch_unwind(AssertUnwindSafe(|| close(unsafe { &(*combiner).0 })));
     }
 }
 
@@ -533,15 +639,16 @@ pub unsafe extern "C" fn tlxmss_combiner_info(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let combiner = self::combiner(combiner)?;
-            if threshold.is_null() || operators.is_null() || leaves.is_null() {
-                return Err(invalid("an output is null"));
-            }
-            *threshold = combiner.threshold() as u32;
-            *operators = combiner.operators() as u32;
-            *leaves = combiner.ranges().count() as u32;
-            out(public_key, 32, "public_key")?.copy_from_slice(&combiner.public_key());
-            Ok(())
+            with_combiner(combiner, |combiner| {
+                if threshold.is_null() || operators.is_null() || leaves.is_null() {
+                    return Err(invalid("an output is null"));
+                }
+                *threshold = combiner.threshold() as u32;
+                *operators = combiner.operators() as u32;
+                *leaves = combiner.ranges().count() as u32;
+                out(public_key, 32, "public_key")?.copy_from_slice(&combiner.public_key());
+                Ok(())
+            })
         })
     }
 }
@@ -558,7 +665,7 @@ pub unsafe extern "C" fn tlxmss_combiner_ranges(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            write_ranges(self::combiner(combiner)?.ranges(), ranges, cap, len)
+            with_combiner(combiner, |combiner| write_ranges(combiner.ranges(), ranges, cap, len))
         })
     }
 }
@@ -575,8 +682,9 @@ pub unsafe extern "C" fn tlxmss_combiner_check_rho(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let combiner = self::combiner(combiner)?;
-            Ok(combiner.check_rho(leaf, &array::<16>(rho, "rho")?)?)
+            with_combiner(combiner, |combiner| {
+                Ok(combiner.check_rho(leaf, &array::<16>(rho, "rho")?)?)
+            })
         })
     }
 }
@@ -595,14 +703,9 @@ pub unsafe extern "C" fn tlxmss_combiner_combine_round1(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            combine_round1(
-                self::combiner(combiner)?.public(),
-                leaf,
-                quorum_ids,
-                quorum_len,
-                shares,
-                rho,
-            )
+            with_combiner(combiner, |combiner| {
+                combine_round1(combiner.public(), leaf, quorum_ids, quorum_len, shares, rho)
+            })
         })
     }
 }
@@ -624,10 +727,19 @@ pub unsafe extern "C" fn tlxmss_combiner_combine_round2(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let public = self::combiner(combiner)?.public();
-            combine_round2(
-                public, leaf, root, quorum_ids, quorum_len, rho, shares, share_len, signature,
-            )
+            with_combiner(combiner, |combiner| {
+                combine_round2(
+                    combiner.public(),
+                    leaf,
+                    root,
+                    quorum_ids,
+                    quorum_len,
+                    rho,
+                    shares,
+                    share_len,
+                    signature,
+                )
+            })
         })
     }
 }
@@ -657,6 +769,7 @@ pub unsafe extern "C" fn tlxmss_verify(
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
+    use std::path::Path;
     use std::ptr;
 
     use crate::ffi::*;
@@ -684,13 +797,14 @@ mod tests {
                     c(cache.to_str().unwrap()),
                     c(records.to_str().unwrap()),
                 );
-                let password = c(PASSWORD);
                 let code = unsafe {
                     tlxmss_signer_open(
                         keystore.as_ptr(),
-                        password.as_ptr(),
+                        PASSWORD.as_ptr(),
+                        PASSWORD.len(),
                         cache.as_ptr(),
                         records.as_ptr(),
+                        OPEN_PROVISION,
                         &mut signer,
                         err.as_mut_ptr(),
                         err.len(),
@@ -752,15 +866,17 @@ mod tests {
             assert!(refused.is_null());
         }
         // The pinned signer opens with the right pin, and refuses a wrong one.
-        let (password, records) = (c(PASSWORD), c(dirs[3].join("pinned").to_str().unwrap()));
+        let records = c(dirs[3].join("pinned").to_str().unwrap());
         let mut pinned = ptr::null_mut();
         for (pin, want) in [(&wrong as *const TlxmssPin, LOAD), (&lock_pin as *const TlxmssPin, OK)] {
             let code = unsafe {
                 tlxmss_signer_open_pinned(
                     public.as_ptr(),
-                    password.as_ptr(),
+                    PASSWORD.as_ptr(),
+                    PASSWORD.len(),
                     cache_c.as_ptr(),
                     records.as_ptr(),
+                    OPEN_PROVISION,
                     pin,
                     &mut pinned,
                     err.as_mut_ptr(),
@@ -774,7 +890,10 @@ mod tests {
             unsafe { tlxmss_signer_raise_floor(pinned, 5, err.as_mut_ptr(), err.len()) },
             OK
         );
-        assert_eq!(unsafe { pinned.as_ref() }.unwrap().0.guard().state(4).unwrap().base, 5);
+        let (mut pending, mut base) = (9, 0);
+        let code =
+            unsafe { tlxmss_signer_guard_state(pinned, 4, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, pending, base), (OK, 0, 5));
         unsafe { tlxmss_signer_free(pinned) };
         let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; 32]);
         let code = unsafe {
@@ -947,5 +1066,184 @@ mod tests {
         for signer in signers {
             unsafe { tlxmss_signer_free(signer) };
         }
+    }
+
+    fn error_text(err: &[c_char]) -> String {
+        let bytes: Vec<u8> = err.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Opens the signer of `keystore` through the ABI: the code, the handle and the error text.
+    fn open(
+        keystore: &Path,
+        cache: &Path,
+        records: &Path,
+        password: &[u8],
+        mode: u32,
+    ) -> (i32, *mut TlxmssSigner, String) {
+        let (keystore, cache, records) = (
+            c(keystore.to_str().unwrap()),
+            c(cache.to_str().unwrap()),
+            c(records.to_str().unwrap()),
+        );
+        let (mut signer, mut err) = (ptr::null_mut(), [0 as c_char; 512]);
+        let code = unsafe {
+            tlxmss_signer_open(
+                keystore.as_ptr(),
+                password.as_ptr(),
+                password.len(),
+                cache.as_ptr(),
+                records.as_ptr(),
+                mode,
+                &mut signer,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        (code, signer, error_text(&err))
+    }
+
+    fn round1(signer: *const TlxmssSigner, leaf: u32) -> (i32, String) {
+        let (quorum, context, mut share, mut err) = ([0u32, 1, 2], [0u8; 32], [0u8; 16], [0 as c_char; 512]);
+        let code = unsafe {
+            tlxmss_round1_share(
+                signer,
+                leaf,
+                quorum.as_ptr(),
+                3,
+                context.as_ptr(),
+                share.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        (code, error_text(&err))
+    }
+
+    /// The open modes of the ABI: no default mode, a resume of missing records refused, a recovery that refuses
+    /// round 1 until its fence, and a password as a byte buffer that must be UTF-8.
+    #[test]
+    fn the_signer_of_the_c_abi_opens_in_an_explicit_mode() {
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let ((keystore, cache), records) = (&files[0], dirs[0].join("records"));
+        let password = PASSWORD.as_bytes();
+        for mode in [0, 4] {
+            let (code, signer, text) = open(keystore, cache, &records, password, mode);
+            assert_eq!((code, signer.is_null()), (INVALID, true), "{text}");
+        }
+        let (code, _, text) = open(keystore, cache, &records, password, OPEN_RESUME);
+        assert_eq!(code, LOAD);
+        assert!(text.contains("missing"), "{text}");
+        let (code, _, text) = open(keystore, cache, &records, &[0xff, 0xfe], OPEN_PROVISION);
+        assert_eq!((code, text.as_str()), (INVALID, "password is not UTF-8"));
+        let (code, _, text) = open(keystore, cache, &records, b"wrong", OPEN_PROVISION);
+        assert_eq!(code, LOAD, "{text}");
+        let (code, signer, _) = open(keystore, cache, &records, password, OPEN_PROVISION);
+        assert_eq!(code, OK);
+        // A second handle on the records of a live one.
+        let (code, _, text) = open(keystore, cache, &records, password, OPEN_RESUME);
+        assert_eq!(code, LOAD);
+        assert!(text.contains("another signer"), "{text}");
+        unsafe { tlxmss_signer_free(signer) };
+        let (code, signer, _) = open(keystore, cache, &records, password, OPEN_RECOVER);
+        assert_eq!(code, OK);
+        let (code, text) = round1(signer, 3);
+        assert_eq!(code, REFUSED);
+        assert!(text.contains("awaits its recovery fence"), "{text}");
+        let (mut pending, mut base, mut err) = (0, 0, [0 as c_char; 256]);
+        let code =
+            unsafe { tlxmss_signer_guard_state(signer, 3, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, pending, base), (OK, 1, 0));
+        assert_eq!(
+            unsafe { tlxmss_signer_raise_floor(signer, 4, err.as_mut_ptr(), err.len()) },
+            OK
+        );
+        assert_eq!(round1(signer, 3).0, REFUSED);
+        assert_eq!(round1(signer, 4).0, OK);
+        unsafe { tlxmss_signer_free(signer) };
+        let (code, signer, _) = open(keystore, cache, &records, password, OPEN_RESUME);
+        assert_eq!(code, OK);
+        unsafe { tlxmss_signer_free(signer) };
+    }
+
+    /// A free waits for the calls in flight on other threads; a call after it fails cleanly, a second free does
+    /// nothing, and the records are free for the next handle.
+    #[test]
+    fn a_free_waits_for_calls_in_flight_and_later_calls_fail_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let ((keystore, cache), records) = (&files[0], dirs[0].join("records"));
+        let password = PASSWORD.as_bytes();
+        let (code, signer, _) = open(keystore, cache, &records, password, OPEN_PROVISION);
+        assert_eq!(code, OK);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let address = signer as usize;
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let calls = calls.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let (code, text) = round1(address as *const TlxmssSigner, 5);
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        match code {
+                            OK => continue,
+                            INVALID => return text,
+                            other => panic!("{other}: {text}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        while calls.load(Ordering::Relaxed) < 40 {
+            std::thread::yield_now();
+        }
+        unsafe { tlxmss_signer_free(signer) };
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), "the signer is freed");
+        }
+        assert_eq!(round1(signer, 5), (INVALID, "the signer is freed".to_string()));
+        let mut err = [0 as c_char; 64];
+        assert_eq!(
+            unsafe { tlxmss_signer_raise_floor(signer, 6, err.as_mut_ptr(), err.len()) },
+            INVALID
+        );
+        unsafe { tlxmss_signer_free(signer) };
+        let (code, again, text) = open(keystore, cache, &records, password, OPEN_RESUME);
+        assert_eq!(code, OK, "{text}");
+        unsafe { tlxmss_signer_free(again) };
+        // The combiner handle too.
+        let held = crate::keystore::Keystore::read(keystore).unwrap().public().unwrap();
+        let held_ranges = [TlxmssRange { first: 0, last: 7 }];
+        let pin = TlxmssPin {
+            public_key: held.pubkey,
+            cache_sha256: held.cache_checksum,
+            threshold: 3,
+            operators: 4,
+            ranges: held_ranges.as_ptr(),
+            range_count: 1,
+        };
+        let (public, cache) = (c(keystore.to_str().unwrap()), c(cache.to_str().unwrap()));
+        let mut combiner = ptr::null_mut();
+        let code = unsafe {
+            tlxmss_combiner_open_pinned(
+                public.as_ptr(),
+                cache.as_ptr(),
+                &pin,
+                &mut combiner,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(code, OK);
+        unsafe { tlxmss_combiner_free(combiner) };
+        let rho = [0u8; 16];
+        assert_eq!(
+            unsafe { tlxmss_combiner_check_rho(combiner, 1, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
+            INVALID
+        );
+        unsafe { tlxmss_combiner_free(combiner) };
     }
 }
