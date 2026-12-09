@@ -76,6 +76,19 @@ pub struct Network {
     writers: Vec<Option<Arc<dyn FrameSink>>>,
     routes: Vec<Routes>,
     pub sent: Arc<AtomicU64>,
+    /// The progress of the key ceremonies on this network, for a host that reports it.
+    pub progress: Arc<Progress>,
+}
+
+/// Counters of the tree ceremonies of a network, which only report: nothing in a ceremony reads them.
+#[derive(Default)]
+pub struct Progress {
+    /// The chain and commitment batches that the ceremonies opened.
+    pub batches_total: AtomicU64,
+    /// The batches that ended with their check and their opening.
+    pub batches_done: AtomicU64,
+    /// The most rounds of a finished batch.
+    pub rounds: AtomicU64,
 }
 
 /// Connects to all operators. Each operator dials the operators with lower numbers and accepts the
@@ -305,6 +318,7 @@ impl Network {
             writers,
             routes,
             sent: Arc::default(),
+            progress: Arc::default(),
         })
     }
 
@@ -326,6 +340,7 @@ impl Network {
             writers: self.writers.clone(),
             routes: self.routes.clone(),
             sent: self.sent.clone(),
+            progress: self.progress.clone(),
         })
     }
 

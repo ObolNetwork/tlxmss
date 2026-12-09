@@ -14,6 +14,8 @@ use std::path::Path;
 use std::slice;
 
 use crate::steps::{Signer, StepError};
+
+pub mod dkg;
 use crate::wots::{self, Digest};
 
 pub const OK: i32 = 0;
