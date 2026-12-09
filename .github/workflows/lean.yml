@@ -18,14 +18,14 @@ jobs:
   formalization:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       # No option of the lakefile skips the kernel.
       - name: Forbid kernel-skipping options in the lakefile
         run: |
           ! grep -nE 'skipKernelTC|debug\.' formal/lakefile.toml
       # The action installs the toolchain of `formal/lean-toolchain`, fetches the Mathlib cache and runs `lake build`
       # on the default signing and DKG targets with the pinned manifest.
-      - uses: leanprover/lean-action@v1
+      - uses: leanprover/lean-action@v1.7.1
         with:
           lake-package-directory: formal
       # The library code imports no module of a `Proofs` folder, so a proof cannot change a definition. Across the
