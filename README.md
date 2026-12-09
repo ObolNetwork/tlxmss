@@ -159,8 +159,8 @@ match ticket.poll() {
 
 A consensus-driven client drives the rounds itself with the stateless steps of [`src/steps.rs`](src/steps.rs) (C ABI: [`include/tlxmss.h`](include/tlxmss.h)). The two roles hold different data:
 
-- **`steps::Signer`** (`tlxmss_signer_open`): the key share, opened from the keystore with its password, and the leaf records. It makes the round-1 and round-2 parts.
-- **`steps::Combiner`** (`tlxmss_combiner_open`): public data only, from the public cache and the clear fields of a keystore (`pubkey`, `threshold`, `operators`, `leaves`, `cache_checksum`). It takes no password and never reads `crypto`, so a keystore with `crypto` removed works as well. It checks ρ against `c_e`, combines the parts of both rounds of any quorum and verifies the signature, with the same results as a signer's own combine. A DV client that sits between validator clients and their peers combines with it and holds no key material.
+- **`steps::Signer`** (`tlxmss_signer_open_pinned`, or `tlxmss_signer_open` for ceremony tooling): the key share, opened from the keystore with its password, and the leaf records: a constant-size leaf guard per range (`src/guard.rs`; 64-leaf out-of-order window, re-sign of an identical root allowed). It makes the round-1 and round-2 parts.
+- **`steps::Combiner`** (`tlxmss_combiner_open_pinned`): pinned to the key's fields in the operator-signed cluster lock (public key, cache SHA-256, t, n, leaves); public data only, from the public cache and the clear fields of a keystore (`pubkey`, `threshold`, `operators`, `leaves`, `cache_checksum`). It takes no password and never reads `crypto`, so a keystore with `crypto` removed works as well. It checks ρ against `c_e`, combines the parts of both rounds of any quorum and verifies the signature, with the same results as a signer's own combine. A DV client that sits between validator clients and their peers combines with it and holds no key material.
 
 ```rust
 let combiner = Combiner::open(&public_json, &cache)?; // a keystore, or one without `crypto`
