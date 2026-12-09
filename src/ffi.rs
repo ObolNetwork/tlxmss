@@ -39,6 +39,9 @@ pub const LOAD: i32 = 4;
 pub const BUFFER: i32 = 5;
 /// A panic in the library, as an I/O error on the records.
 pub const PANIC: i32 = 6;
+/// A ceremony ended with a key in its staging directory, but erasing its temporary secrets failed: the caller decides
+/// whether to export the key and destroy the staging storage, or to wipe it and abandon the key.
+pub const ERASURE: i32 = 7;
 
 /// [`Mode::Provision`]: the first open after the ceremony.
 pub const OPEN_PROVISION: u32 = 1;

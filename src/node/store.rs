@@ -146,16 +146,128 @@ pub fn read_mpc_keys(dir: &Path) -> Option<Zeroizing<Vec<Key>>> {
     Some(keys.into())
 }
 
-/// Erases the PRSS keys of the MPC terms: it overwrites the file with zeros, syncs it, and removes it.
-pub fn erase_mpc_keys(dir: &Path) {
+/// Erases the PRSS keys of the MPC terms: it overwrites the file with zeros, syncs it, removes it and syncs its folder.
+/// A missing file is erased already. A failure is returned, not ignored: the caller decides what to do with a key
+/// whose temporary secrets may remain.
+pub fn erase_mpc_keys(dir: &Path) -> Result<(), String> {
     let file = mpc_keys_file(dir);
-    if let Ok(length) = fs::metadata(&file).map(|metadata| metadata.len()) {
-        if let Ok(mut handle) = OpenOptions::new().write(true).open(&file) {
-            let _ = handle
-                .write_all(&vec![0; length as usize])
-                .and_then(|()| handle.sync_all());
+    match fs::symlink_metadata(&file) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", file.display())),
+        Ok(_) => {
+            wipe_file(&file)?;
+            try_sync_dir(file.parent().unwrap())
         }
-        fs::remove_file(file).unwrap();
+    }
+}
+
+/// Overwrites the regular file `file` with zeros, syncs it and removes it; a symbolic link is removed, never followed.
+///
+/// The overwrite reaches the blocks of the file only where the file system writes in place: a copy-on-write file
+/// system, a snapshot or the wear levelling of a flash device can keep the old bytes. Keep the files that it erases on
+/// storage in RAM (tmpfs) or under encryption whose key goes with the storage.
+pub fn wipe_file(file: &Path) -> Result<(), String> {
+    let at = |error: std::io::Error| format!("{}: {error}", file.display());
+    let metadata = fs::symlink_metadata(file).map_err(at)?;
+    if metadata.file_type().is_file() {
+        let mut handle = OpenOptions::new().write(true).open(file).map_err(at)?;
+        let zeros = vec![0; 1 << 20];
+        let mut left = metadata.len();
+        while left > 0 {
+            let chunk = left.min(zeros.len() as u64) as usize;
+            handle.write_all(&zeros[..chunk]).map_err(at)?;
+            left -= chunk as u64;
+        }
+        handle.sync_all().map_err(at)?;
+    }
+    fs::remove_file(file).map_err(at)
+}
+
+/// Syncs the directory `dir`, so that the removal of a name in it is durable.
+pub fn try_sync_dir(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("{}: {error}", dir.display()))
+}
+
+/// Wipes the staging directory of a ceremony: each file of its `prawns` folder is overwritten with zeros, synced and
+/// removed ([`wipe_file`]), its folders are removed, and the directory is synced. The directory itself stays, empty. A
+/// missing directory is wiped already.
+///
+/// It refuses a directory that holds anything but the `prawns` folder, before it touches anything: that is not a
+/// staging directory of the ceremony. It tries every file, and returns every failure: a file that it could not
+/// overwrite or remove may still hold secrets.
+pub fn cleanup_staging(dir: &Path) -> Result<(), Cleanup> {
+    let failed = |error: std::io::Error| Cleanup::Failed(format!("{}: {error}", dir.display()));
+    let metadata = match fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
+        Ok(metadata) => metadata,
+    };
+    if !metadata.file_type().is_dir() {
+        return Err(Cleanup::NotStaging(format!("{} is not a directory", dir.display())));
+    }
+    let entries: Vec<_> = fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|entry| entry.file_name())).collect())
+        .map_err(failed)?;
+    if let Some(other) = entries.iter().find(|name| *name != PRAWNS) {
+        return Err(Cleanup::NotStaging(format!(
+            "{} holds {}, which no ceremony writes: it is not a staging directory",
+            dir.display(),
+            other.to_string_lossy()
+        )));
+    }
+    let mut failures = Vec::new();
+    if !entries.is_empty() {
+        wipe_tree(&dir.join(PRAWNS), &mut failures);
+    }
+    if let Err(error) = try_sync_dir(dir) {
+        failures.push(error);
+    }
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(Cleanup::Failed(failures.join("; "))),
+    }
+}
+
+/// Why [`cleanup_staging`] did not wipe a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    /// The directory is not a staging directory of a ceremony: nothing was touched.
+    NotStaging(String),
+    /// Some files or folders could not be wiped, so they may still hold secrets.
+    Failed(String),
+}
+
+/// Wipes the files under `path` and removes its folders, without following symbolic links.
+fn wipe_tree(path: &Path, failures: &mut Vec<String>) {
+    let at = |error: std::io::Error| format!("{}: {error}", path.display());
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            match fs::read_dir(path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => wipe_tree(&entry.path(), failures),
+                            Err(error) => failures.push(at(error)),
+                        }
+                    }
+                }
+                Err(error) => failures.push(at(error)),
+            }
+            if let Err(error) = try_sync_dir(path) {
+                failures.push(error);
+            }
+            if let Err(error) = fs::remove_dir(path) {
+                failures.push(at(error));
+            }
+        }
+        Ok(_) => {
+            if let Err(error) = wipe_file(path) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(at(error)),
     }
 }
 
@@ -465,6 +577,25 @@ pub mod tests {
 
     pub fn temp_dirs(count: usize) -> Vec<TempDir> {
         (0..count).map(|_| temp_dir()).collect()
+    }
+
+    /// The erasure of the MPC keys overwrites them before it removes them, returns a failure instead of ignoring it,
+    /// and takes a missing file as erased.
+    #[test]
+    fn the_erasure_of_the_mpc_keys_reports_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        assert_eq!(erase_mpc_keys(&dir), Ok(()));
+        write_mpc_keys(&dir, &[[7; 32], [8; 32]]);
+        let folder = dir.join(PRAWNS);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = erase_mpc_keys(&dir);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.unwrap_err().contains("Permission denied"));
+        // The overwrite ran before the removal failed.
+        assert_eq!(fs::read(mpc_keys_file(&dir)).unwrap(), vec![0; 64]);
+        assert_eq!(erase_mpc_keys(&dir), Ok(()));
+        assert!(read_mpc_keys(&dir).is_none());
     }
 
     #[test]

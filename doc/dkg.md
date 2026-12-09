@@ -935,7 +935,7 @@ The named commitments of 3.1 are not in the note [Wam26](https://github.com/TomW
 | top signature   | No vote follows the top signature, so one operator can keep a bottom tree that another operator does not keep.             |
 | coalition       | The argument covers one static coalition of at most $t - 1$ operators.                                                     |
 | one at a time   | The argument covers no ceremonies or batches at the same time. The implementation runs batches at the same time.           |
-| erasure         | An operator must erase its private ceremony state at the end of each ceremony, as [`sign.md`](sign.md#4-security) assumes. |
+| erasure         | An operator must erase its private ceremony state at the end of each ceremony, as [`sign.md`](sign.md#4-security) assumes. The implementation keeps that state in an explicit staging directory, apart from the output, which must be on RAM-backed or encrypted storage; its erasure (overwrite, sync, unlink) reports failure instead of ignoring it. An overwrite alone does not reach copy-on-write blocks, snapshots or flash remapping, so the storage requirement carries the claim. |
 | fewer keys      | No proof covers a tree with fewer keys.                                                                                    |
 | lock            | A lock stays after an abort. If no later ceremony gives its root, the tree gets no top signature.                          |
 | store           | The code reads only a store that the same version of the code wrote.                                                       |

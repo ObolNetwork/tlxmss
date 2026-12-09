@@ -9,6 +9,10 @@
 //! - [`tlxmss_dkg_peer_gone`] is the disconnection of a transport: the frames that arrived stay, later ones are
 //!   dropped, and the ceremony counts the peer as aborted.
 //! - The ceremony is the one of the TCP and in-memory transports: same session round, tags and vote.
+//! - The ceremony writes the key share, the VRF seed and the MPC keys unencrypted to its staging directory, an explicit
+//!   argument that must be on storage in RAM (tmpfs) or under encryption, and apart from the output directory, which
+//!   [`tlxmss_dkg_new_ranges`] and [`tlxmss_dkg_export`] check. [`tlxmss_dkg_cleanup_staging`] wipes it and reports what
+//!   it could not wipe.
 
 use std::ffi::{c_char, c_void};
 use std::panic::AssertUnwindSafe;
@@ -26,7 +30,7 @@ use tokio::runtime::{self, Runtime};
 use crate::dkg::mpc::LANES;
 use crate::dkg::mpc::reshare::Reshare;
 use crate::dkg::{self, BATCH_SIZE, Settings};
-use crate::ffi::{Error, FAILED, INVALID, PANIC, TlxmssRange, call, invalid, out, text};
+use crate::ffi::{ERASURE, Error, FAILED, INVALID, PANIC, TlxmssRange, call, invalid, out, password, text};
 use crate::keystore::Kdf;
 use crate::node::net::{FrameSink, Inbox, Network};
 use crate::node::serve::check_ack_quorum;
@@ -242,7 +246,8 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
     leaves: u32,
     vrf_slots: u32,
     session: u32,
-    out_dir: *const c_char,
+    staging_dir: *const c_char,
+    output_dir: *const c_char,
     settings: *const TlxmssDkgSettings,
     send_cb: Option<SendCallback>,
     cb_ctx: *mut c_void,
@@ -258,7 +263,18 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
             let ranges = Ranges::prefix(leaves).map_err(|reason| invalid(&reason))?;
             let settings = settings.as_ref();
             new(
-                id, n, t, ranges, vrf_slots, session, out_dir, settings, send_cb, cb_ctx, out,
+                id,
+                n,
+                t,
+                ranges,
+                vrf_slots,
+                session,
+                staging_dir,
+                output_dir,
+                settings,
+                send_cb,
+                cb_ctx,
+                out,
             )
         })
     }
@@ -268,8 +284,13 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
 /// sorted, disjoint, at most 16 after adjacent ones merge, at most 2^31 leaves in all), with a VRF tree over
 /// `vrf_slots` slots (none at 0), in session `session` (at least 1, the same at all operators and new for each
 /// ceremony that the operators run on one transport). All operators must pass the same ranges; the session round
-/// aborts otherwise. It writes the key share to `out_dir`, which must hold no key, and puts the handle in `*out`.
+/// aborts otherwise. It writes the key share to `staging_dir`, which must hold no key, and puts the handle in `*out`.
 /// `settings` may be null.
+///
+/// `staging_dir` holds the key share, the VRF seed and the MPC keys unencrypted: put it on storage in RAM (tmpfs) or
+/// under encryption. It must be apart from `output_dir`, where the keystore and the cache go and which the operator
+/// keeps and backs up: neither may be the other or inside it ([`INVALID`] otherwise). It is made, readable only by its
+/// owner, if it does not exist.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_dkg_new_ranges(
     id: u32,
@@ -279,7 +300,8 @@ pub unsafe extern "C" fn tlxmss_dkg_new_ranges(
     range_count: usize,
     vrf_slots: u32,
     session: u32,
-    out_dir: *const c_char,
+    staging_dir: *const c_char,
+    output_dir: *const c_char,
     settings: *const TlxmssDkgSettings,
     send_cb: Option<SendCallback>,
     cb_ctx: *mut c_void,
@@ -297,7 +319,18 @@ pub unsafe extern "C" fn tlxmss_dkg_new_ranges(
                 .map_err(|reason| invalid(&reason))?;
             let settings = settings.as_ref();
             new(
-                id, n, t, ranges, vrf_slots, session, out_dir, settings, send_cb, cb_ctx, out,
+                id,
+                n,
+                t,
+                ranges,
+                vrf_slots,
+                session,
+                staging_dir,
+                output_dir,
+                settings,
+                send_cb,
+                cb_ctx,
+                out,
             )
         })
     }
@@ -312,7 +345,8 @@ unsafe fn new(
     ranges: Ranges,
     vrf_slots: u32,
     session: u32,
-    out_dir: *const c_char,
+    staging_dir: *const c_char,
+    output_dir: *const c_char,
     settings: Option<&TlxmssDkgSettings>,
     send_cb: Option<SendCallback>,
     cb_ctx: *mut c_void,
@@ -320,7 +354,8 @@ unsafe fn new(
 ) -> Result<(), Error> {
     unsafe {
         {
-            let dir = PathBuf::from(text(out_dir, "out_dir")?);
+            let dir = PathBuf::from(text(staging_dir, "staging_dir")?);
+            let output = PathBuf::from(text(output_dir, "output_dir")?);
             let send = send_cb.ok_or_else(|| invalid("send_cb is null"))?;
             if out.is_null() {
                 return Err(invalid("out is null"));
@@ -335,6 +370,7 @@ unsafe fn new(
             // The checks of `Server::run` before a key ceremony.
             let group = Group::shape(n, t).map_err(|reason| invalid(&reason))?;
             check_ack_quorum(n, group.t, None).map_err(|reason| invalid(&reason))?;
+            dkg::check_staging(&dir, &output).map_err(|reason| invalid(&reason))?;
             if store::key_exists(&dir) {
                 return Err(Error(INVALID, format!("{} holds a key", dir.display())));
             }
@@ -372,6 +408,7 @@ unsafe fn new(
                     let keygen = dkg::keygen(&dir, &network, &ranges, vrf_slots, &settings, &mut rng);
                     let outcome = match AssertUnwindSafe(keygen).catch_unwind().await {
                         Ok(Ok(reply)) => Ok(reply),
+                        Ok(Err(reason)) if reason.starts_with(dkg::ERASURE) => Err((ERASURE, reason)),
                         Ok(Err(reason)) => Err((FAILED, reason)),
                         Err(panic) => Err((PANIC, panic_text(&*panic))),
                     };
@@ -542,13 +579,16 @@ pub const KDF_SCRYPT: u32 = 0;
 /// PBKDF2-SHA256 with `c = param` (default 262,144).
 pub const KDF_PBKDF2: u32 = 1;
 
-/// Writes the key share of the operator directory `dir` of a finished ceremony to a keystore under `password`, and its
+/// Writes the key share of the staging directory `dir` of a finished ceremony to a keystore under `password`, and its
 /// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 32-byte
-/// public key to `public_key` if it is not null.
+/// public key to `public_key` if it is not null. The folders of `keystore` and `cache` must be apart from `dir`, as in
+/// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tlxmss_dkg_export(
     dir: *const c_char,
-    password: *const c_char,
+    password: *const u8,
+    password_len: usize,
     kdf: u32,
     kdf_param: u32,
     keystore: *const c_char,
@@ -559,8 +599,17 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let (dir, password) = (text(dir, "dir")?, text(password, "password")?);
+            let (dir, password) = (text(dir, "dir")?, self::password(password, password_len)?);
             let (keystore, cache) = (text(keystore, "keystore")?, text(cache, "cache")?);
+            for output in [keystore, cache] {
+                let folder = Path::new(output).parent().unwrap_or(Path::new("."));
+                let folder = if folder.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    folder
+                };
+                dkg::check_staging(Path::new(dir), folder).map_err(|reason| invalid(&reason))?;
+            }
             let kdf = match (kdf, kdf_param) {
                 (KDF_SCRYPT, 0) => Kdf::default(),
                 (KDF_SCRYPT, log_n) if log_n < 64 => Kdf::Scrypt {
@@ -590,6 +639,29 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
     }
 }
 
+/// Wipes the staging directory of a ceremony after [`tlxmss_dkg_free`]: it overwrites each file of the key share with
+/// zeros, syncs and removes it, and leaves the directory empty ([`store::cleanup_staging`]). [`OK`] once all is wiped
+/// or the directory does not exist; [`ERASURE`] with every failure otherwise, as a file that may still hold secrets;
+/// [`INVALID`] for a directory that holds anything a ceremony does not write, which it leaves untouched. The overwrite
+/// cannot reach copies that a copy-on-write file system, a snapshot or a flash device keeps: the storage requirement
+/// of the staging directory is what protects those.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_dkg_cleanup_staging(
+    staging_dir: *const c_char,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let dir = Path::new(text(staging_dir, "staging_dir")?);
+            store::cleanup_staging(dir).map_err(|cleanup| match cleanup {
+                store::Cleanup::NotStaging(reason) => invalid(&reason),
+                store::Cleanup::Failed(reason) => Error(ERASURE, reason),
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
@@ -602,7 +674,7 @@ mod tests {
 
     use crate::ffi::dkg::*;
     use crate::ffi::{
-        BUFFER, FAILED, INVALID, OK, OPEN_PROVISION, REFUSED, tlxmss_round1_share, tlxmss_signer_free,
+        BUFFER, ERASURE, FAILED, INVALID, OK, OPEN_PROVISION, REFUSED, tlxmss_round1_share, tlxmss_signer_free,
         tlxmss_signer_info, tlxmss_signer_open, tlxmss_signer_ranges,
     };
     use crate::node::store::tests::{TempDir, temp_dir, temp_dirs};
@@ -689,8 +761,9 @@ mod tests {
                 .collect();
             let dirs = temp_dirs(n);
             for (id, dir) in dirs.iter().enumerate() {
-                let (dir, mut handle, mut err) = (
+                let (dir, output, mut handle, mut err) = (
                     CString::new(dir.join("op").to_str().unwrap()).unwrap(),
+                    CString::new(dir.join("out").to_str().unwrap()).unwrap(),
                     null_mut(),
                     [0u8; 256],
                 );
@@ -706,6 +779,7 @@ mod tests {
                             vrf_slots,
                             1,
                             dir.as_ptr(),
+                            output.as_ptr(),
                             &settings,
                             Some(send),
                             ctx,
@@ -722,6 +796,7 @@ mod tests {
                             vrf_slots,
                             1,
                             dir.as_ptr(),
+                            output.as_ptr(),
                             &settings,
                             Some(send),
                             ctx,
@@ -790,13 +865,13 @@ mod tests {
     fn export(dir: &Path, out: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
         let (keystore, cache) = (out.join("keystore.json"), out.join("cache.ssz"));
         let text = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
-        let (dir, password, keystore_c, cache_c) =
-            (text(dir), CString::new("pq").unwrap(), text(&keystore), text(&cache));
+        let (dir, keystore_c, cache_c) = (text(dir), text(&keystore), text(&cache));
         let (mut public_key, mut err) = ([0; 32], [0u8; 256]);
         let code = unsafe {
             tlxmss_dkg_export(
                 dir.as_ptr(),
-                password.as_ptr(),
+                b"pq".as_ptr(),
+                2,
                 KDF_PBKDF2,
                 1000,
                 keystore_c.as_ptr(),
@@ -1014,7 +1089,10 @@ mod tests {
     fn overlapping_ranges_are_refused() {
         let ranges = [TlxmssRange { first: 0, last: 7 }, TlxmssRange { first: 7, last: 9 }];
         let (dir, mut handle, mut err) = (temp_dir(), null_mut(), [0u8; 256]);
-        let dir = CString::new(dir.join("op").to_str().unwrap()).unwrap();
+        let (staging, output) = (
+            CString::new(dir.join("op").to_str().unwrap()).unwrap(),
+            CString::new(dir.join("out").to_str().unwrap()).unwrap(),
+        );
         let code = unsafe {
             tlxmss_dkg_new_ranges(
                 0,
@@ -1024,7 +1102,8 @@ mod tests {
                 2,
                 0,
                 1,
-                dir.as_ptr(),
+                staging.as_ptr(),
+                output.as_ptr(),
                 null(),
                 Some(send),
                 null_mut(),
@@ -1070,9 +1149,11 @@ mod tests {
         let check = |n, t| unsafe { tlxmss_dkg_check_shape(n, t, null_mut(), 0) };
         assert_eq!((check(3, 2), check(4, 3), check(5, 3)), (OK, OK, OK));
         assert_eq!((check(7, 5), check(6, 5), check(4, 1)), (INVALID, INVALID, INVALID));
-        let dir = temp_dir();
-        let new = |id, n, t, session, dir: &Path| {
+        let base = temp_dir();
+        let dir = base.join("staging");
+        let new_in = |id, n, t, session, dir: &Path, output: &Path| {
             let (dir, mut handle, mut err) = (CString::new(dir.to_str().unwrap()).unwrap(), null_mut(), [0u8; 256]);
+            let output = CString::new(output.to_str().unwrap()).unwrap();
             let code = unsafe {
                 tlxmss_dkg_new(
                     id,
@@ -1082,6 +1163,7 @@ mod tests {
                     0,
                     session,
                     dir.as_ptr(),
+                    output.as_ptr(),
                     null(),
                     Some(send),
                     null_mut(),
@@ -1093,6 +1175,7 @@ mod tests {
             assert!(handle.is_null());
             (code, error_text(&err))
         };
+        let new = |id, n, t, session, dir: &Path| new_in(id, n, t, session, dir, &base.join("output"));
         let (code, err) = new(0, 7, 5, 1, &dir);
         assert_eq!(code, INVALID);
         assert!(err.contains("5-of-7"), "{err}");
@@ -1102,5 +1185,93 @@ mod tests {
         let (code, err) = new(0, 3, 2, 1, &dir);
         assert_eq!(code, INVALID);
         assert!(err.contains("holds a key"), "{err}");
+        // The staging directory must be apart from the output: not inside it, not around it, not the same, also
+        // through a symbolic link.
+        let staging = base.join("fresh");
+        for (staging, output, reason) in [
+            (
+                base.join("output/staging"),
+                base.join("output"),
+                "is inside the output directory",
+            ),
+            (staging.clone(), staging.join("keys"), "is inside the staging directory"),
+            (staging.clone(), staging.clone(), "is the output directory"),
+        ] {
+            let (code, err) = new_in(0, 3, 2, 1, &staging, &output);
+            assert_eq!(code, INVALID);
+            assert!(err.contains(reason), "{err}");
+        }
+        fs::create_dir(base.join("output")).unwrap();
+        std::os::unix::fs::symlink(base.join("output"), base.join("link")).unwrap();
+        let (code, err) = new_in(0, 3, 2, 1, &base.join("output/x"), &base.join("link"));
+        assert_eq!(code, INVALID);
+        assert!(err.contains("is inside the output directory"), "{err}");
+    }
+
+    /// The export refuses a keystore or a cache in the staging directory or around it, and the cleanup wipes the
+    /// staging directory of a ceremony, refuses one that holds anything else, and reports what it cannot wipe.
+    #[test]
+    fn the_staging_directory_stays_apart_from_the_output_and_its_cleanup_reports_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let ceremony = Ceremony::start(3, 2, &[(0, 3)], 4, test_settings(0));
+        for id in 0..3 {
+            assert_eq!(ceremony.wait(id).0, OK);
+        }
+        let staging = ceremony.dirs[0].join("op");
+        let text = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
+        let export_to = |keystore: &Path, cache: &Path| {
+            let (dir, keystore, cache, mut err) = (text(&staging), text(keystore), text(cache), [0u8; 256]);
+            let code = unsafe {
+                tlxmss_dkg_export(
+                    dir.as_ptr(),
+                    b"pq".as_ptr(),
+                    2,
+                    KDF_PBKDF2,
+                    1000,
+                    keystore.as_ptr(),
+                    cache.as_ptr(),
+                    null_mut(),
+                    err.as_mut_ptr() as *mut c_char,
+                    err.len(),
+                )
+            };
+            (code, error_text(&err))
+        };
+        let out = temp_dir();
+        let (code, err) = export_to(&staging.join("keystore.json"), &out.join("cache.ssz"));
+        assert_eq!(code, INVALID);
+        assert!(err.contains("is the output directory"), "{err}");
+        let (code, err) = export_to(&out.join("keystore.json"), &staging.join("prawns/cache.ssz"));
+        assert_eq!(code, INVALID, "{err}");
+        let (code, err) = export_to(&ceremony.dirs[0].join("keystore.json"), &out.join("cache.ssz"));
+        assert_eq!(code, INVALID);
+        assert!(err.contains("is inside the output directory"), "{err}");
+        assert_eq!(export_to(&out.join("keystore.json"), &out.join("cache.ssz")).0, OK);
+        ceremony.free(0);
+        let cleanup = |dir: &Path| {
+            let (dir, mut err) = (text(dir), [0u8; 512]);
+            let code = unsafe { tlxmss_dkg_cleanup_staging(dir.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
+            (code, error_text(&err))
+        };
+        // A directory with anything but the key share is not a staging directory: it stays untouched.
+        fs::write(staging.join("notes"), b"keep").unwrap();
+        let (code, err) = cleanup(&staging);
+        assert_eq!(code, INVALID);
+        assert!(err.contains("not a staging directory"), "{err}");
+        assert!(store::key_exists(&staging));
+        fs::remove_file(staging.join("notes")).unwrap();
+        // A folder that cannot be changed: the files stay, and the cleanup says which.
+        let prawns = staging.join("prawns");
+        fs::set_permissions(&prawns, fs::Permissions::from_mode(0o500)).unwrap();
+        let (code, err) = cleanup(&staging);
+        fs::set_permissions(&prawns, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(code, ERASURE);
+        assert!(err.contains("Permission denied"), "{err}");
+        assert!(store::key_exists(&staging));
+        assert_eq!(cleanup(&staging), (OK, String::new()));
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        // Wiped already, or never made.
+        assert_eq!(cleanup(&staging).0, OK);
+        assert_eq!(cleanup(&staging.join("missing")).0, OK);
     }
 }
