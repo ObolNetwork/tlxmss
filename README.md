@@ -24,7 +24,7 @@ signature, which clients verify exactly as they verify a solo validator's.
   Upstream `lean_xmss::verify` and py-lean-pq 0.22 accept every signature.
 - **Keys cover only the leaves you use.** A key covers up to 16 ranges of leaves anywhere in the tree; everything else
   is a public surrogate. The `dv-v1` layout puts a validator's attestations, rare duties and one-offs in ranges of their
-  own: a ~3-year key is ~2^18.2 leaves (2^18 of them attestations).
+  own: a ~3-year key is ~2^18.25 leaves (2^18 of them attestations).
 
 ## Status
 
@@ -161,18 +161,24 @@ match ticket.poll() {
 
 [`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically, under the id `dv-v1` (the numbers may change in a later version). Each leaf signs once, so all operators must use the same layout, parameters and inputs.
 
-| Leaves | Use |
-|---|---|
-| $0$ | the proof of possession (EIP-8483) |
-| $1$ to $2^8 - 1$ | reserved one-offs: preregistration, exits |
-| $A = 2^{24}$ onwards | the attestation of epoch $e$ at $A + (e - e_0)$ |
-| $2^{30} + k \cdot 2^{16}$, $2^{16}$ each | rare-duty class $k$: 0 proposer (block, payload envelope, proposer preferences), 1 PTC, 2 aggregate |
+| Leaves | Use | Allocation |
+|---|---|---|
+| $0$ | the proof of possession (EIP-8483) | fixed |
+| $1$ to $2^8 - 1$ | reserved one-offs: preregistration, exits | fixed |
+| $A = 2^{24}$ onwards | the attestation of epoch $e$ at $A + (e - e_0)$ | by epoch |
+| $2^{30}$, $2^{16}$ leaves | class 0, proposer: block and payload envelope | planned |
+| $2^{30} + 2^{16}$ | class 1, proposer preferences | just in time |
+| $2^{30} + 2 \cdot 2^{16}$ | class 2, PTC attestations | planned |
+| $2^{30} + 3 \cdot 2^{16}$ | class 3, aggregates | planned |
 
 - $e_0$, `anchor_epoch`, is the epoch of the fork that brings post-quantum keys. It is a parameter: no epoch is set yet, and every cluster of a network must pass the same one. An epoch before it has no leaf.
-- `Layout::key_ranges(start, lifetime)` gives the ranges of a key: the 256 reserved leaves, the attestation leaves of its epochs, and the first `class_leaves` leaves of each rare-duty region (default $2^{14}$, at most $2^{16}$, a power of two). The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once.
-- **Rare duties** take the next leaf of their class from a counter, in signing order: `2^30 + k·2^16 + counter`. The counter only grows; a leaf taken by a duty that then failed is skipped, never reused. The operators must agree on the counters and the order, which charon's QBFT fixes as it decides each duty. `Layout::allocate(counters, duties)` gives the leaves of a list of duties in their agreed order and the counters after them; a class that runs out refuses its duty, and the key must be rotated first.
-- **Sizing.** For $N$ validators and $L$ epochs, a validator expects about $3 \cdot 32 L / N$ proposer leaves, $512 \cdot 32 L / N$ PTC leaves and $32768\, L / N$ aggregates (16 aggregators per committee). For 3 years at $N = 10^6$ that is about 24, 4,040 and 8,080 leaves: $2^{14}$ per class covers twice that, down to about 500,000 validators (250,000 for PTC). Fewer validators after consolidation mean more rare duties each, so choose `class_leaves` for the expected count.
-- **Cost.** A 3-year key (246,544 epochs) has $256 + 246{,}544 + 3 \times 16{,}384 = 295{,}952$ leaves, about $2^{18.2}$: 1.2 times an attestation-only key.
+- `Layout::key_ranges(start, lifetime)` gives the ranges of a key: the 256 reserved leaves, the attestation leaves of its epochs, and the first `class_leaves` leaves of the region of each class of the key (default $2^{14}$, at most $2^{16}$, a power of two). `Layout::with_classes` can omit a class, such as the aggregate class on a devnet without aggregation; its duties are then refused. The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once.
+- **Rare duties** take the next leaf of their class from a counter: `2^30 + k·2^16 + counter`. The counter only grows; a leaf taken by a duty that then failed is skipped, never reused. The operators must agree on the counters.
+  - A **planned** class has duties that the beacon state assigns ahead (proposer lookahead, PTC seats, aggregator selection). `Layout::plan(counters, duties)` gives the leaves of the set of duties of a planning period, sorted by slot and kind, so the same set gives the same leaves.
+  - A **just-in-time** class (proposer preferences) has duties not assigned ahead. `Layout::allocate(counters, duties)` gives their leaves in the signing order that charon's QBFT fixes.
+  - `plan` refuses a just-in-time duty and `allocate` refuses a planned one. A class that runs out refuses its duty, and the key must be rotated first.
+- **Sizing.** For $N$ validators and $L$ epochs, a validator expects about $2 \cdot 32 L / N$ proposer leaves and about $32 L / N$ preferences, $512 \cdot 32 L / N$ PTC leaves and $32768\, L / N$ aggregates (16 aggregators per committee). For 3 years at $N = 10^6$ that is about 16, 8, 4,040 and 8,080 leaves: $2^{14}$ per class covers twice the largest, down to about 500,000 validators (250,000 for PTC). Fewer validators after consolidation mean more rare duties each, so choose `class_leaves` for the expected count.
+- **Cost.** A 3-year key (246,544 epochs) with all four classes has $256 + 246{,}544 + 4 \times 16{,}384 = 312{,}336$ leaves, about $2^{18.25}$: 1.27 times an attestation-only key.
 - Aggregator selection must come from the VRF, not a leaf. Sync-committee messages need a class of their own if the fork keeps that committee.
 
 ## Benchmark
