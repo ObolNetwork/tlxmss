@@ -169,6 +169,29 @@ pub struct Public {
     pub cache_checksum: [u8; 32],
 }
 
+/// The clear fields of a keystore that combining reads, all public: the group public key, the shape, the leaves and the
+/// checksum of the cache. Serde ignores every other field, `crypto` among them.
+#[derive(Deserialize)]
+struct ClearFields {
+    version: u64,
+    scheme: String,
+    pubkey: String,
+    threshold: u32,
+    operators: u32,
+    leaves: Leaves,
+    cache_checksum: String,
+}
+
+/// The public fields of a keystore that a combiner takes, [`Keystore::combine_fields`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombineFields {
+    pub pubkey: [u8; 32],
+    pub threshold: u32,
+    pub operators: u32,
+    pub leaves: Ranges,
+    pub cache_checksum: [u8; 32],
+}
+
 /// The key derivation of a new keystore.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kdf {
@@ -385,6 +408,26 @@ impl Keystore {
             vrf,
             leaves: self.leaves.ranges()?,
             cache_checksum: hex_bytes(&self.cache_checksum, "cache_checksum")?,
+        })
+    }
+
+    /// The clear fields that a combiner needs from a keystore or from its public part (a keystore without `crypto`),
+    /// with the checks of the version and the scheme. It never reads `crypto`, which may be absent or anything.
+    pub fn combine_fields(json: &str) -> Result<CombineFields, String> {
+        let fields: ClearFields =
+            serde_json::from_str(json).map_err(|error| format!("the keystore clear fields are damaged: {error}"))?;
+        if fields.version != VERSION {
+            return Err(format!("the keystore version {} is not {VERSION}", fields.version));
+        }
+        if fields.scheme != SCHEME {
+            return Err(format!("the keystore scheme {:?} is not {SCHEME:?}", fields.scheme));
+        }
+        Ok(CombineFields {
+            pubkey: hex_bytes(&fields.pubkey, "pubkey")?,
+            threshold: fields.threshold,
+            operators: fields.operators,
+            leaves: fields.leaves.ranges()?,
+            cache_checksum: hex_bytes(&fields.cache_checksum, "cache_checksum")?,
         })
     }
 
