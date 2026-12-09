@@ -905,6 +905,30 @@ mod tests {
         assert_eq!(outcomes, expected.concat());
     }
 
+    /// An operator with a key of two ranges refuses to acknowledge a leaf in the gap between them, as an announced
+    /// session would ask, and records nothing there; it acknowledges a leaf of a range.
+    #[test]
+    fn an_acknowledgement_at_a_leaf_in_a_gap_is_refused_and_not_recorded() {
+        let dirs = temp_dirs(3);
+        let ranges = Ranges::new(vec![(0, 1), (1 << 20, (1 << 20) + 1)]).unwrap();
+        dealer::keygen_ranges(&dirs, &ranges, &mut StdRng::from_os_rng());
+        let outcomes = local_networks(2, async |network, _| {
+            let server = server(&dirs[network.id], network);
+            let acknowledge = |leaf| Session::Acknowledge {
+                leaf,
+                message: vec![3; 32],
+            };
+            let gap = server.run(1, &acknowledge(2)).await;
+            let covered = server.run(2, &acknowledge(1 << 20)).await.map(|_| ());
+            (gap, covered, server.records.join("acknowledgement2").exists())
+        });
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| *outcome == (Err("leaf 2 has no key".into()), Ok(()), false))
+        );
+    }
+
     #[test]
     fn a_directory_of_the_dealer_admits_a_sign_request_at_its_keys_and_no_ceremony() {
         let dirs = temp_dirs(3);

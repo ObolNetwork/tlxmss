@@ -24,7 +24,7 @@ signature, which clients verify exactly as they verify a solo validator's.
   Upstream `lean_xmss::verify` and py-lean-pq 0.22 accept every signature.
 - **Keys cover only the leaves you use.** A key covers up to 16 ranges of leaves anywhere in the tree; everything else
   is a public surrogate. The `dv-v1` layout puts a validator's attestations, rare duties and one-offs in ranges of their
-  own: a ~3-year key is ~2^21 leaves (2^18 of them attestations).
+  own: a ~3-year key is ~2^18.2 leaves (2^18 of them attestations).
 
 ## Status
 
@@ -36,7 +36,7 @@ signature, which clients verify exactly as they verify a solo validator's.
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
 | **On-chain registration** | [`demo/prereg.py`](demo/prereg.py) signs the EIP-8483 proof of possession at leaf 0. [`demo/eip8483`](demo/eip8483) runs it against the Hegota registration contract (ethereum/sys-asm#60), which accepts it. |
 | **charon spike** | [`examples/charon-spike`](examples/charon-spike): charon's QBFT decides (root, leaf), round-1 shares ride on COMMITs, then one round-2 exchange. 2-of-3 and 3-of-4, with crash and Byzantine tests. |
-| **Measured** | 2-of-3: 883 KB sent per leaf per operator; a ~3-year key in 38.5 min with three operators on one host. 3-of-4: 1.11 MB per leaf. Signing inside charon's QBFT (3-of-4, emulated per-message delay): ~124 ms at 17.5 ms one-way (35 ms RTT), ~173 ms at 35 ms one-way (70 ms RTT); tens of ms on a LAN. |
+| **Measured** | 2-of-3: 883 KB sent per leaf per operator; a $2^{18}$-leaf key (~3 years of attestations) in 38.5 min with three operators on one host. 3-of-4: 1.11 MB per leaf. Signing inside charon's QBFT (3-of-4, emulated per-message delay): ~124 ms at 17.5 ms one-way (35 ms RTT), ~173 ms at 35 ms one-way (70 ms RTT); tens of ms on a LAN. |
 
 ## Cluster security
 
@@ -159,20 +159,21 @@ match ticket.poll() {
 
 ### Leaf layout of a distributed validator
 
-[`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically, under the id `dv-v1`. Each leaf signs once, so all operators must use the same layout, anchor epoch and inputs.
+[`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically, under the id `dv-v1` (the numbers may change in a later version). Each leaf signs once, so all operators must use the same layout, parameters and inputs.
 
 | Leaves | Use |
 |---|---|
 | $0$ | the proof of possession (EIP-8483) |
 | $1$ to $2^8 - 1$ | reserved one-offs: preregistration, exits |
 | $A = 2^{24}$ onwards | the attestation of epoch $e$ at $A + (e - e_0)$ |
-| $C = 2^{30}$ to $2^{31} - 1$ | rare duties, 8 leaves per epoch from $C + 8 (e - e_0)$ |
+| $2^{30} + k \cdot 2^{16}$, $2^{16}$ each | rare-duty class $k$: 0 proposer (block, payload envelope, proposer preferences), 1 PTC, 2 aggregate |
 
 - $e_0$, `anchor_epoch`, is the epoch of the fork that brings post-quantum keys. It is a parameter: no epoch is set yet, and every cluster of a network must pass the same one. An epoch before it has no leaf.
-- `Layout::key_ranges(start, lifetime)` gives the three ranges of a key: the 256 reserved leaves, the attestation leaves of its epochs and the rare-duty leaves of its epochs. The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once.
-- `Layout::allocate` gives each rare duty `(epoch, kind, slot)` of an epoch its leaf: the duties sorted by epoch, kind (proposal, payload envelope, proposer preferences, PTC, aggregate) and slot, the $k$-th of an epoch at $C + 8 (e - e_0) + k$. Operators get the same leaves only from the same list, which charon's QBFT agrees on; the list of an epoch must be final before its first rare-duty signature. An epoch with more than 8 is refused.
-- **The budget.** One validator needs at most 5–6 rare-duty leaves in the worst realistic epoch: a proposal with its payload envelope and proposer preferences, one aggregate, one or two PTC attestations. Eight leave headroom for a second proposal. Aggregator selection must come from the VRF, not a leaf, and sync-committee messages need a region of their own if the fork keeps that committee.
-- **The cost.** Every epoch builds its 8 rare-duty leaves, used or not, so a key has $256 + 9 \times$ lifetime leaves. Three years (246,544 epochs) is 2,219,152 leaves, about $2^{21.1}$: 246,544 attestation leaves, 1,972,352 rare-duty leaves and 256 reserved ones. That is about 8.5 times the DKG traffic, time and cache of an attestation-only key. By the 2-of-3 figures below, roughly 2 TB sent per operator, a 6.9 GB cache and hours of ceremony on one host. A smaller or pooled rare-duty budget would cut this; the layout keeps the per-epoch budget for its determinism.
+- `Layout::key_ranges(start, lifetime)` gives the ranges of a key: the 256 reserved leaves, the attestation leaves of its epochs, and the first `class_leaves` leaves of each rare-duty region (default $2^{14}$, at most $2^{16}$, a power of two). The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once.
+- **Rare duties** take the next leaf of their class from a counter, in signing order: `2^30 + k·2^16 + counter`. The counter only grows; a leaf taken by a duty that then failed is skipped, never reused. The operators must agree on the counters and the order, which charon's QBFT fixes as it decides each duty. `Layout::allocate(counters, duties)` gives the leaves of a list of duties in their agreed order and the counters after them; a class that runs out refuses its duty, and the key must be rotated first.
+- **Sizing.** For $N$ validators and $L$ epochs, a validator expects about $3 \cdot 32 L / N$ proposer leaves, $512 \cdot 32 L / N$ PTC leaves and $32768\, L / N$ aggregates (16 aggregators per committee). For 3 years at $N = 10^6$ that is about 24, 4,040 and 8,080 leaves: $2^{14}$ per class covers twice that, down to about 500,000 validators (250,000 for PTC). Fewer validators after consolidation mean more rare duties each, so choose `class_leaves` for the expected count.
+- **Cost.** A 3-year key (246,544 epochs) has $256 + 246{,}544 + 3 \times 16{,}384 = 295{,}952$ leaves, about $2^{18.2}$: 1.2 times an attestation-only key.
+- Aggregator selection must come from the VRF, not a leaf. Sync-committee messages need a class of their own if the fork keeps that committee.
 
 ## Benchmark
 
