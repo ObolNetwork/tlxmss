@@ -11,12 +11,20 @@
 //! - So leaves within a region may complete out of order, as long as they stay within [`WINDOW`] leaves of the
 //!   highest one signed: in the attestation class that is 64 epochs, in a counter class 64 duties.
 //! - A change is durable before [`LeafGuard::acquire`] returns: the record is written whole to a temporary file,
-//!   synced, renamed over the record, and the directory is synced. A record that does not parse, whose checksum or
-//!   range does not match, refuses to open: it is never taken as a fresh start.
-//! - One process holds the guard of a directory: an exclusive lock on `leafguard.lock` refuses a second opener, so two
-//!   live copies of a share cannot sign from one directory.
-//! - A directory with the `acknowledgement{leaf}` records of the networked signer (`node::serve`) and no guard of a
-//!   range imports them once, as used leaves with their roots, in ascending order.
+//!   synced, renamed over the record, and the directory is synced. A record that does not parse, whose checksum does
+//!   not match, or whose header names another key, operator or range, refuses to open in every [`Mode`]: it is never
+//!   taken as a fresh start.
+//! - The header of a record binds it to one share: the group public key, the operator index and the range. A record of
+//!   another validator or another operator of the same validator, even one of an equal range, refuses to open.
+//! - The guard owns the single-writer rule: it takes an exclusive lock on `leafguard.lock` in the directory before it
+//!   reads or writes a record, and holds it for its lifetime, so a second guard of the directory, in this or another
+//!   process, refuses to open. The lock is advisory (`flock`): it binds every opener through this module.
+//! - Missing state never enables signing by itself. The caller names how it opens the records ([`Mode`]):
+//!   [`Mode::Provision`] the first time after the ceremony, [`Mode::Resume`] on every restart, [`Mode::Recover`] when
+//!   the records are lost or may be stale. A recovered range is disabled for both rounds, durably, until the caller
+//!   installs its fence with [`LeafGuard::raise_floor`].
+//! - Under [`Mode::Recover`], a directory with the `acknowledgement{leaf}` records of the networked signer
+//!   (`node::serve`) and no guard of a range imports them, as used leaves with their roots, in ascending order.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -25,6 +33,7 @@ use std::sync::Mutex;
 
 use sha2::{Digest as _, Sha256};
 
+use crate::node::serve;
 use crate::ranges::Ranges;
 
 /// The leaves above the base of a range that may complete out of order.
@@ -32,19 +41,46 @@ pub const WINDOW: u32 = 64;
 
 /// The magic of a guard record.
 const MAGIC: &[u8; 8] = b"TLXMSSLG";
-/// The version of the guard record.
-const VERSION: u32 = 1;
-/// The size of a guard record: magic, version, first, last, base, used, has-last, last leaf, last root, the roots of
-/// the window, and the SHA-256 of all of it.
-pub const RECORD_SIZE: usize = 8 + 4 + 4 + 4 + 4 + 8 + 1 + 4 + 32 + 32 * WINDOW as usize + 32;
+/// The version of the guard record. Version 1 had no identity in its header; it refuses to open.
+const VERSION: u32 = 2;
+/// The size of a guard record: magic, version, public key, operator, first, last, pending, base, used, has-last, last
+/// leaf, last root, the roots of the window, and the SHA-256 of all of it.
+pub const RECORD_SIZE: usize = 8 + 4 + 32 + 4 + 4 + 4 + 1 + 4 + 8 + 1 + 4 + 32 + 32 * WINDOW as usize + 32;
 /// The name of the lock file of a directory.
 const LOCK: &str = "leafguard.lock";
+/// The prefix of the name of a record.
+const RECORD: &str = "leafguard-";
+
+/// How a signer opens its leaf records. There is no default: the caller states which case it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The first open after the ceremony: it makes the directory if necessary and a fresh record for every range, and
+    /// refuses a directory with any record (of a guard or of the networked signer).
+    Provision,
+    /// Every later open: a record must exist for every range, bound to this share, with no recovery fence pending. A
+    /// missing, damaged, foreign or pending record refuses to open. It never makes the directory.
+    Resume,
+    /// The records are lost, or may be stale, as after a restore from a backup. It keeps the records of this share that
+    /// exist, makes the missing ones, and marks every range pending, durably, before it returns: a pending range
+    /// refuses both rounds until [`LeafGuard::raise_floor`] installs its fence. A damaged or foreign record still
+    /// refuses to open: move it aside first.
+    Recover,
+}
+
+/// The share that a record belongs to: the group public key and the operator index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub public_key: [u8; 32],
+    pub operator: u32,
+}
 
 /// The guard state of one range of leaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Region {
     pub first: u32,
     pub last: u32,
+    /// Whether the range awaits its recovery fence: it refuses both rounds while it does.
+    pub pending: bool,
     /// The lowest leaf that is not closed: every leaf below it is refused, but the last `(leaf, root)`.
     pub base: u32,
     /// Bit `i` is set when leaf `base + i` is used.
@@ -60,6 +96,7 @@ impl Region {
         Region {
             first,
             last,
+            pending: false,
             base: first,
             used: 0,
             roots: Box::new([[0; 32]; WINDOW as usize]),
@@ -82,8 +119,31 @@ impl Region {
         window.max(self.last_signed.map(|(leaf, _)| leaf))
     }
 
+    fn check_enabled(&self) -> Result<(), String> {
+        match self.pending {
+            true => Err(format!(
+                "the range [{}, {}] awaits its recovery fence: raise its floor first",
+                self.first, self.last
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// Fails unless the range is enabled and `leaf` is not closed: the check of round 1, which knows no root.
+    fn open(&self, leaf: u32) -> Result<(), String> {
+        self.check_enabled()?;
+        if leaf < self.base && self.last_signed.map(|(last, _)| last) != Some(leaf) {
+            return Err(format!(
+                "leaf {leaf} is below the window of its range, which starts at {}",
+                self.base
+            ));
+        }
+        Ok(())
+    }
+
     /// The state after accepting `root` at `leaf`, `None` if it is accepted as it is, or why it is refused.
     fn accept(&self, leaf: u32, root: &[u8; 32]) -> Result<Option<Region>, String> {
+        self.check_enabled()?;
         if self.last_signed == Some((leaf, *root)) {
             return Ok(None);
         }
@@ -126,36 +186,44 @@ impl Region {
         }
     }
 
-    /// The state with the base raised to `floor`, `None` if it is already there.
+    /// The state with the base raised to `floor` and the fence installed, `None` if it is already so.
     fn raise(&self, floor: u32) -> Option<Region> {
-        if floor <= self.base {
+        if floor <= self.base && !self.pending {
             return None;
         }
         let mut next = self.clone();
-        next.slide(u64::from(floor - self.base));
+        next.pending = false;
+        if floor > self.base {
+            next.slide(u64::from(floor - self.base));
+        }
         Some(next)
     }
 
-    /// The durable record of the range of `leaf` in `dir`, without taking the guard: `None` if it has none.
-    pub fn load(dir: &Path, ranges: &Ranges, leaf: u32) -> Result<Option<Region>, String> {
+    /// The durable record of the range of `leaf` in `dir`, of the share `identity`, without taking the guard: `None` if
+    /// it has none.
+    pub fn load(dir: &Path, ranges: &Ranges, identity: &Identity, leaf: u32) -> Result<Option<Region>, String> {
         let &(first, last) = ranges
             .as_slice()
             .iter()
             .find(|(first, last)| (*first..=*last).contains(&leaf))
             .ok_or_else(|| format!("leaf {leaf} has no key"))?;
         match fs::read(dir.join(record_name(first))) {
-            Ok(bytes) => Region::parse(&bytes, first, last).map(Some),
+            Ok(bytes) => Region::parse(&bytes, identity, first, last).map(Some),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),
         }
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    fn bytes(&self, identity: &Identity) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(RECORD_SIZE);
         bytes.extend_from_slice(MAGIC);
-        for word in [VERSION, self.first, self.last, self.base] {
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&identity.public_key);
+        for word in [identity.operator, self.first, self.last] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
+        bytes.push(u8::from(self.pending));
+        bytes.extend_from_slice(&self.base.to_le_bytes());
         bytes.extend_from_slice(&self.used.to_le_bytes());
         let (has, leaf, root) = match self.last_signed {
             Some((leaf, root)) => (1, leaf, root),
@@ -172,7 +240,7 @@ impl Region {
         bytes
     }
 
-    fn parse(bytes: &[u8], first: u32, last: u32) -> Result<Region, String> {
+    fn parse(bytes: &[u8], identity: &Identity, first: u32, last: u32) -> Result<Region, String> {
         if bytes.len() != RECORD_SIZE {
             return Err(format!("the record has {} bytes, not {RECORD_SIZE}", bytes.len()));
         }
@@ -187,30 +255,46 @@ impl Region {
         if word(8) != VERSION {
             return Err(format!("the record version {} is not {VERSION}", word(8)));
         }
-        if (word(12), word(16)) != (first, last) {
+        if body[12..44] != identity.public_key {
+            return Err("the record is of another public key".into());
+        }
+        if word(44) != identity.operator {
             return Err(format!(
-                "the record is of the range [{}, {}], not [{first}, {last}]",
-                word(12),
-                word(16)
+                "the record is of operator {}, not {}",
+                word(44),
+                identity.operator
             ));
         }
-        let base = word(20);
-        let used = u64::from_le_bytes(body[24..32].try_into().unwrap());
+        if (word(48), word(52)) != (first, last) {
+            return Err(format!(
+                "the record is of the range [{}, {}], not [{first}, {last}]",
+                word(48),
+                word(52)
+            ));
+        }
+        let pending = match body[56] {
+            0 => false,
+            1 => true,
+            _ => return Err("the record is damaged".into()),
+        };
+        let base = word(57);
+        let used = u64::from_le_bytes(body[61..69].try_into().unwrap());
         if base < first || u64::from(base) > u64::from(last) + 1 {
             return Err(format!("the record base {base} is outside its range"));
         }
-        let last_signed = match body[32] {
+        let last_signed = match body[69] {
             0 => None,
-            1 => Some((word(33), body[37..69].try_into().unwrap())),
+            1 => Some((word(70), body[74..106].try_into().unwrap())),
             _ => return Err("the record is damaged".into()),
         };
         let mut roots = Box::new([[0; 32]; WINDOW as usize]);
         for (k, root) in roots.iter_mut().enumerate() {
-            *root = body[69 + 32 * k..101 + 32 * k].try_into().unwrap();
+            *root = body[106 + 32 * k..138 + 32 * k].try_into().unwrap();
         }
         Ok(Region {
             first,
             last,
+            pending,
             base,
             used,
             roots,
@@ -223,6 +307,7 @@ impl Region {
 #[derive(Debug)]
 pub struct LeafGuard {
     dir: PathBuf,
+    identity: Identity,
     /// The first and last leaf of each range, with its state.
     regions: Vec<(u32, u32, Mutex<Region>)>,
     /// The lock of the directory, held while the guard lives.
@@ -230,10 +315,21 @@ pub struct LeafGuard {
 }
 
 impl LeafGuard {
-    /// The guard of `ranges` in `dir`, which must exist. It refuses a directory that another guard holds, and a record
-    /// that does not parse.
-    pub fn open(dir: &Path, ranges: &Ranges) -> Result<LeafGuard, String> {
+    /// The guard of `ranges` of the share `identity` in `dir`, opened as `mode` says. It refuses a directory that
+    /// another guard holds, and a record that does not parse or is of another share or range.
+    pub fn open(dir: &Path, ranges: &Ranges, identity: &Identity, mode: Mode) -> Result<LeafGuard, String> {
         let display = |error: std::io::Error| format!("{}: {error}", dir.display());
+        match mode {
+            Mode::Provision | Mode::Recover => serve::create_records(dir).map_err(display)?,
+            Mode::Resume => {
+                if !dir.is_dir() {
+                    return Err(format!(
+                        "{}: the leaf records are missing; a resume needs them (recover if they are lost)",
+                        dir.display()
+                    ));
+                }
+            }
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -247,35 +343,76 @@ impl LeafGuard {
             }
             Err(fs::TryLockError::Error(error)) => return Err(display(error)),
         }
+        // Under the lock: a record of a range that the key does not have is of another key.
+        let (records, acknowledged) = scan(dir).map_err(display)?;
+        if let Some(first) = records
+            .iter()
+            .find(|first| !ranges.as_slice().iter().any(|(f, _)| f == *first))
+        {
+            return Err(format!(
+                "{}: the record {RECORD}{first} is of a range that this key does not have",
+                dir.display()
+            ));
+        }
+        if mode == Mode::Provision && (!records.is_empty() || !acknowledged.is_empty()) {
+            return Err(format!(
+                "{}: the directory holds leaf records already; provision needs an empty one (resume or recover)",
+                dir.display()
+            ));
+        }
         let mut regions = Vec::with_capacity(ranges.as_slice().len());
-        let mut legacy = None;
         for &(first, last) in ranges.as_slice() {
             let path = dir.join(record_name(first));
-            let region = match fs::read(&path) {
-                Ok(bytes) => {
-                    Region::parse(&bytes, first, last).map_err(|error| format!("{}: {error}", path.display()))?
+            let existing = match fs::read(&path) {
+                Ok(bytes) => Some(
+                    Region::parse(&bytes, identity, first, last)
+                        .map_err(|error| format!("{}: {error}", path.display()))?,
+                ),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            };
+            let region = match (mode, existing) {
+                (Mode::Provision, _) => {
+                    let region = Region::fresh(first, last);
+                    persist(dir, identity, &region)?;
+                    region
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    let acknowledged = legacy.get_or_insert_with(|| acknowledgements(dir));
-                    let mut region = Region::fresh(first, last);
-                    let mut imported = false;
-                    for (leaf, root) in acknowledged.iter().filter(|(leaf, _)| (first..=last).contains(leaf)) {
-                        if let Ok(Some(next)) = region.accept(*leaf, root) {
-                            region = next;
-                            imported = true;
-                        }
-                    }
-                    if imported {
-                        persist(dir, &region);
+                (Mode::Resume, None) => {
+                    return Err(format!(
+                        "{}: the record of the range [{first}, {last}] is missing; a resume needs it (recover if it is \
+                         lost)",
+                        path.display()
+                    ));
+                }
+                (Mode::Resume, Some(region)) => {
+                    if region.pending {
+                        return Err(format!(
+                            "{}: the range [{first}, {last}] awaits its recovery fence; recover and raise its floor",
+                            path.display()
+                        ));
                     }
                     region
                 }
-                Err(error) => return Err(format!("{}: {error}", path.display())),
+                (Mode::Recover, existing) => {
+                    let mut region = existing.unwrap_or_else(|| {
+                        let mut region = Region::fresh(first, last);
+                        for (leaf, root) in acknowledged.iter().filter(|(leaf, _)| (first..=last).contains(leaf)) {
+                            if let Ok(Some(next)) = region.accept(*leaf, root) {
+                                region = next;
+                            }
+                        }
+                        region
+                    });
+                    region.pending = true;
+                    persist(dir, identity, &region)?;
+                    region
+                }
             };
             regions.push((first, last, Mutex::new(region)));
         }
         Ok(LeafGuard {
             dir: dir.to_path_buf(),
+            identity: *identity,
             regions,
             _lock: lock,
         })
@@ -289,23 +426,30 @@ impl LeafGuard {
             .ok_or_else(|| format!("leaf {leaf} has no key"))
     }
 
-    /// Accepts `root` at `leaf`, durably before it returns, or refuses it: a leaf below the window of its range, or a
-    /// used leaf with another root. An identical re-sign does no I/O.
+    /// Fails unless round 1 may run at `leaf`: its range is not pending and `leaf` is not below its window (or is the
+    /// last leaf signed). It does no I/O.
+    pub fn check_open(&self, leaf: u32) -> Result<(), String> {
+        self.region(leaf)?.lock().unwrap().open(leaf)
+    }
+
+    /// Accepts `root` at `leaf`, durably before it returns, or refuses it: a pending range, a leaf below the window of
+    /// its range, or a used leaf with another root. An identical re-sign does no I/O.
     pub fn acquire(&self, leaf: u32, root: &[u8; 32]) -> Result<(), String> {
         let mut region = self.region(leaf)?.lock().unwrap();
         if let Some(next) = region.accept(leaf, root)? {
-            persist(&self.dir, &next);
+            persist_or_panic(&self.dir, &self.identity, &next);
             *region = next;
         }
         Ok(())
     }
 
     /// Raises the base of the range of `floor` to `floor`, durably: the leaves below it are closed, as after a fresh
-    /// start from a floor. It never lowers a base.
+    /// start from a floor. It never lowers a base. On a pending range it is the recovery fence: the range takes
+    /// both rounds again once it returns.
     pub fn raise_floor(&self, floor: u32) -> Result<(), String> {
         let mut region = self.region(floor)?.lock().unwrap();
         if let Some(next) = region.raise(floor) {
-            persist(&self.dir, &next);
+            persist_or_panic(&self.dir, &self.identity, &next);
             *region = next;
         }
         Ok(())
@@ -318,52 +462,61 @@ impl LeafGuard {
 }
 
 fn record_name(first: u32) -> String {
-    format!("leafguard-{first}")
+    format!("{RECORD}{first}")
 }
 
-/// The `acknowledgement{leaf}` records of the networked signer in `dir`, ascending.
-fn acknowledgements(dir: &Path) -> Vec<(u32, [u8; 32])> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<(u32, [u8; 32])> = entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let leaf = entry
-                .file_name()
-                .to_str()?
-                .strip_prefix("acknowledgement")?
-                .parse()
-                .ok()?;
-            let root = fs::read(entry.path()).ok()?.try_into().ok()?;
-            Some((leaf, root))
-        })
-        .collect();
-    found.sort();
-    found
+/// The `(leaf, root)` acknowledgements of the networked signer.
+type Acknowledged = Vec<(u32, [u8; 32])>;
+
+/// The first leaves of the guard records in `dir`, and the `acknowledgement{leaf}` records of the networked signer,
+/// ascending.
+fn scan(dir: &Path) -> std::io::Result<(Vec<u32>, Acknowledged)> {
+    let (mut records, mut acknowledged) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(first) = name.strip_prefix(RECORD) {
+            if let Ok(first) = first.parse() {
+                records.push(first);
+            }
+        } else if let Some(leaf) = name.strip_prefix("acknowledgement").and_then(|leaf| leaf.parse().ok())
+            && let Some(root) = fs::read(entry.path()).ok().and_then(|root| root.try_into().ok())
+        {
+            acknowledged.push((leaf, root));
+        }
+    }
+    acknowledged.sort();
+    Ok((records, acknowledged))
+}
+
+/// [`persist`] for a change of a live guard: an I/O error panics, so the caller's lock is poisoned and the guard
+/// refuses everything after it.
+fn persist_or_panic(dir: &Path, identity: &Identity, region: &Region) {
+    persist(dir, identity, region).unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// Writes the record of `region` whole to a synced temporary file, renames it over the record and syncs the directory.
-/// An I/O error panics: the caller's lock is poisoned, so the guard refuses everything after it.
-fn persist(dir: &Path, region: &Region) {
+fn persist(dir: &Path, identity: &Identity, region: &Region) -> Result<(), String> {
     #[cfg(test)]
     crate::node::store::io_counts::WRITES.set(crate::node::store::io_counts::WRITES.get() + 1);
     let name = record_name(region.first);
     let temporary = dir.join(format!(".{name}.{:016x}", rand::random::<u64>()));
+    fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+        move |error| format!("{}: {error}", path.display())
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
-        .unwrap_or_else(|error| panic!("{}: {error}", temporary.display()));
-    file.write_all(&region.bytes())
+        .map_err(at(&temporary))?;
+    file.write_all(&region.bytes(identity))
         .and_then(|()| file.sync_all())
-        .unwrap_or_else(|error| panic!("{}: {error}", temporary.display()));
-    fs::rename(&temporary, dir.join(&name)).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+        .map_err(at(&temporary))?;
+    fs::rename(&temporary, dir.join(&name)).map_err(at(dir))?;
     #[cfg(test)]
     crate::node::store::io_counts::DIR_SYNCS.set(crate::node::store::io_counts::DIR_SYNCS.get() + 1);
-    File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+    File::open(dir).and_then(|dir| dir.sync_all()).map_err(at(dir))
 }
 
 #[cfg(test)]
@@ -377,11 +530,26 @@ mod tests {
     }
 
     const A: u32 = 1 << 24;
+    const ME: Identity = Identity {
+        public_key: [7; 32],
+        operator: 1,
+    };
+
+    fn open(dir: &Path, mode: Mode) -> Result<LeafGuard, String> {
+        LeafGuard::open(dir, &ranges(), &ME, mode)
+    }
+
+    /// A provisioned directory, its guard dropped.
+    fn provisioned() -> crate::node::store::tests::TempDir {
+        let dir = temp_dir();
+        drop(open(&dir, Mode::Provision).unwrap());
+        dir
+    }
 
     #[test]
     fn leaves_complete_out_of_order_within_the_window() {
         let dir = temp_dir();
-        let guard = LeafGuard::open(&dir, &ranges()).unwrap();
+        let guard = open(&dir, Mode::Provision).unwrap();
         for leaf in [A + 10, A + 3, A + 60, A, A + 63] {
             guard.acquire(leaf, &[leaf as u8; 32]).unwrap();
         }
@@ -397,33 +565,37 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_below_the_window_is_refused() {
+    fn a_leaf_below_the_window_is_refused_in_both_rounds() {
         let dir = temp_dir();
-        let guard = LeafGuard::open(&dir, &ranges()).unwrap();
+        let guard = open(&dir, Mode::Provision).unwrap();
         guard.acquire(A + 100, &[1; 32]).unwrap();
         let state = guard.state(A).unwrap();
         assert_eq!(state.base, A + 100 - (WINDOW - 1));
         // Never used, but below the window now.
-        assert_eq!(
-            guard.acquire(A + 36, &[2; 32]),
-            Err(format!(
-                "leaf {} is below the window of its range, which starts at {}",
-                A + 36,
-                A + 37
-            ))
-        );
+        let below = Err(format!(
+            "leaf {} is below the window of its range, which starts at {}",
+            A + 36,
+            A + 37
+        ));
+        assert_eq!(guard.acquire(A + 36, &[2; 32]), below);
+        assert_eq!(guard.check_open(A + 36), below);
         // The bottom of the window is open.
+        guard.check_open(A + 37).unwrap();
         guard.acquire(A + 37, &[2; 32]).unwrap();
         assert_eq!(
             guard.acquire(A + 2000, &[0; 32]),
             Err(format!("leaf {} has no key", A + 2000))
         );
+        // The floor closes round 1 too.
+        guard.raise_floor(A + 90).unwrap();
+        assert!(guard.check_open(A + 89).is_err());
+        guard.check_open(A + 100).unwrap();
     }
 
     #[test]
     fn an_identical_re_sign_is_allowed_and_another_root_is_refused() {
         let dir = temp_dir();
-        let guard = LeafGuard::open(&dir, &ranges()).unwrap();
+        let guard = open(&dir, Mode::Provision).unwrap();
         guard.acquire(A + 5, &[5; 32]).unwrap();
         guard.acquire(A + 2, &[2; 32]).unwrap();
         let before = io_counts::get();
@@ -442,22 +614,25 @@ mod tests {
         // After the window moves past it, the last (leaf, root) is still a re-sign, any other root below is refused.
         guard.acquire(A + 300, &[3; 32]).unwrap();
         guard.acquire(A + 300, &[3; 32]).unwrap();
+        guard.check_open(A + 300).unwrap();
         assert!(guard.acquire(A + 5, &[5; 32]).is_err());
         assert!(guard.acquire(A + 300, &[4; 32]).is_err());
     }
 
     #[test]
-    fn the_guard_persists_across_a_reopen_and_refuses_a_damaged_record_or_a_second_opener() {
+    fn the_guard_persists_across_a_resume_and_refuses_a_damaged_record_or_a_second_opener() {
         let dir = temp_dir();
         {
-            let guard = LeafGuard::open(&dir, &ranges()).unwrap();
+            let guard = open(&dir, Mode::Provision).unwrap();
             guard.acquire(A + 70, &[7; 32]).unwrap();
             guard.acquire(A + 40, &[4; 32]).unwrap();
             guard.raise_floor(9).unwrap();
-            // A second opener of the directory is refused while the first lives.
-            assert!(LeafGuard::open(&dir, &ranges()).unwrap_err().contains("another signer"));
+            // A second opener of the directory is refused while the first lives, in every mode.
+            for mode in [Mode::Provision, Mode::Resume, Mode::Recover] {
+                assert!(open(&dir, mode).unwrap_err().contains("another signer"));
+            }
         }
-        let guard = LeafGuard::open(&dir, &ranges()).unwrap();
+        let guard = open(&dir, Mode::Resume).unwrap();
         assert_eq!(
             guard.acquire(A + 40, &[5; 32]),
             Err(format!("leaf {} holds another root", A + 40))
@@ -469,22 +644,204 @@ mod tests {
         let state = guard.state(A).unwrap();
         assert_eq!((state.base, state.last_signed), (A + 7, Some((A + 40, [4; 32]))));
         drop(guard);
-        // A damaged record never opens as a fresh start.
+        // A damaged record never opens as a fresh start, in any mode.
         let path = dir.join(format!("leafguard-{A}"));
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[30] ^= 1;
+        bytes[60] ^= 1;
         std::fs::write(&path, &bytes).unwrap();
-        assert!(LeafGuard::open(&dir, &ranges()).unwrap_err().contains("checksum"));
-        std::fs::write(&path, &bytes[..100]).unwrap();
-        assert!(LeafGuard::open(&dir, &ranges()).is_err());
+        for mode in [Mode::Resume, Mode::Recover] {
+            assert!(open(&dir, mode).unwrap_err().contains("checksum"));
+        }
+        assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
     }
 
     #[test]
-    fn acknowledgements_of_the_networked_signer_are_imported() {
+    fn an_interrupted_write_is_refused_on_resume() {
+        let dir = provisioned();
+        let path = dir.join(format!("leafguard-{A}"));
+        let bytes = std::fs::read(&path).unwrap();
+        // A truncated record, a partial one and an empty one.
+        for cut in [RECORD_SIZE - 1, 100, 0] {
+            std::fs::write(&path, &bytes[..cut]).unwrap();
+            let error = open(&dir, Mode::Resume).unwrap_err();
+            assert!(error.contains(&format!("the record has {cut} bytes")), "{error}");
+        }
+        // The temporary file of an interrupted write is ignored: the record it would have replaced stays.
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(dir.join(format!(".leafguard-{A}.0123456789abcdef")), &bytes[..10]).unwrap();
+        open(&dir, Mode::Resume).unwrap();
+    }
+
+    #[test]
+    fn a_wiped_directory_or_record_is_refused_on_resume() {
+        let dir = provisioned();
+        // One record gone.
+        std::fs::remove_file(dir.join("leafguard-0")).unwrap();
+        let error = open(&dir, Mode::Resume).unwrap_err();
+        assert!(error.contains("the record of the range [0, 255] is missing"), "{error}");
+        // The whole directory gone: a resume does not make it.
+        std::fs::remove_dir_all(&*dir).unwrap();
+        let error = open(&dir, Mode::Resume).unwrap_err();
+        assert!(error.contains("the leaf records are missing"), "{error}");
+        assert!(!dir.exists());
+        std::fs::create_dir(&*dir).unwrap();
+    }
+
+    #[test]
+    fn records_of_another_share_or_range_are_refused() {
+        let dir = provisioned();
+        let other_key = Identity {
+            public_key: [8; 32],
+            ..ME
+        };
+        let other_operator = Identity { operator: 2, ..ME };
+        for (identity, reason) in [
+            (other_key, "another public key".to_string()),
+            (other_operator, "the record is of operator 1, not 2".to_string()),
+        ] {
+            for mode in [Mode::Resume, Mode::Recover] {
+                let error = LeafGuard::open(&dir, &ranges(), &identity, mode).unwrap_err();
+                assert!(error.contains(&reason), "{error}");
+            }
+        }
+        // An equal-range record copied from another operator of the key.
+        let foreign = temp_dir();
+        drop(LeafGuard::open(&foreign, &ranges(), &other_operator, Mode::Provision).unwrap());
+        std::fs::copy(foreign.join("leafguard-0"), dir.join("leafguard-0")).unwrap();
+        let error = open(&dir, Mode::Resume).unwrap_err();
+        assert!(error.contains("the record is of operator 2, not 1"), "{error}");
+        // A record of a range that the key does not have.
+        let dir = provisioned();
+        std::fs::copy(dir.join("leafguard-0"), dir.join("leafguard-512")).unwrap();
+        let error = open(&dir, Mode::Resume).unwrap_err();
+        assert!(
+            error.contains("leafguard-512 is of a range that this key does not have"),
+            "{error}"
+        );
+        // A record of another range under the name of this one.
+        let dir = provisioned();
+        std::fs::copy(dir.join(format!("leafguard-{A}")), dir.join("leafguard-0")).unwrap();
+        let error = open(&dir, Mode::Resume).unwrap_err();
+        assert!(
+            error.contains(&format!("the record is of the range [{A}, {}], not [0, 255]", A + 999)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_recovered_range_refuses_both_rounds_until_its_fence_then_signs_from_the_floor() {
+        let dir = temp_dir();
+        let guard = open(&dir, Mode::Recover).unwrap();
+        for leaf in [5, A + 5] {
+            assert!(
+                guard
+                    .check_open(leaf)
+                    .unwrap_err()
+                    .contains("awaits its recovery fence")
+            );
+            assert!(
+                guard
+                    .acquire(leaf, &[1; 32])
+                    .unwrap_err()
+                    .contains("awaits its recovery fence")
+            );
+        }
+        // The fence of the attestation range does not enable the reserved range.
+        guard.raise_floor(A + 10).unwrap();
+        assert!(guard.check_open(A + 9).unwrap_err().contains("below the window"));
+        assert!(guard.acquire(A + 9, &[1; 32]).unwrap_err().contains("below the window"));
+        guard.check_open(A + 10).unwrap();
+        guard.acquire(A + 10, &[1; 32]).unwrap();
+        guard.acquire(A + 12, &[1; 32]).unwrap();
+        assert!(guard.check_open(5).is_err());
+        guard.raise_floor(3).unwrap();
+        guard.acquire(5, &[1; 32]).unwrap();
+        drop(guard);
+        // The fenced records resume.
+        let guard = open(&dir, Mode::Resume).unwrap();
+        assert!(guard.acquire(A + 10, &[2; 32]).is_err());
+        guard.acquire(A + 11, &[2; 32]).unwrap();
+    }
+
+    #[test]
+    fn a_recovery_that_stops_before_its_fence_leaves_the_records_pending() {
+        let dir = provisioned();
+        {
+            let guard = open(&dir, Mode::Recover).unwrap();
+            guard.raise_floor(A + 1).unwrap();
+            // The process stops before the fence of the reserved range.
+        }
+        let error = open(&dir, Mode::Resume).unwrap_err();
+        assert!(
+            error.contains("the range [0, 255] awaits its recovery fence"),
+            "{error}"
+        );
+        // A wipe after the recovery started is a fresh recovery, not a resume.
+        std::fs::remove_dir_all(&*dir).unwrap();
+        assert!(open(&dir, Mode::Resume).is_err());
+        let guard = open(&dir, Mode::Recover).unwrap();
+        assert!(guard.check_open(A + 1).is_err());
+    }
+
+    #[test]
+    fn a_stale_restore_is_caught_by_the_lock_or_the_pending_flag_and_recovers_behind_its_fence() {
+        let dir = provisioned();
+        let snapshot = temp_dir();
+        let copy = |from: &Path, to: &Path| {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        copy(&dir, &snapshot);
+        let guard = open(&dir, Mode::Resume).unwrap();
+        guard.acquire(A + 20, &[1; 32]).unwrap();
+        // A restore of the old records over the directory of the live signer: a second signer on them is refused.
+        copy(&snapshot, &dir);
+        assert!(open(&dir, Mode::Resume).unwrap_err().contains("another signer"));
+        drop(guard);
+        // A restore of a directory in the middle of a recovery is refused on resume.
+        let recovering = temp_dir();
+        copy(&dir, &recovering);
+        drop(open(&recovering, Mode::Recover).unwrap());
+        assert!(
+            open(&recovering, Mode::Resume)
+                .unwrap_err()
+                .contains("awaits its recovery fence")
+        );
+        // A byte-identical old directory cannot be told from a current one on its own: a restore goes through recover,
+        // whose fence closes every leaf below the floor, whatever the stale record says.
+        let guard = open(&dir, Mode::Recover).unwrap();
+        assert_eq!(guard.state(A).unwrap().last_signed, None);
+        guard.raise_floor(A + 21).unwrap();
+        guard.raise_floor(0).unwrap();
+        assert!(guard.acquire(A + 20, &[2; 32]).is_err());
+        assert!(guard.check_open(A + 20).is_err());
+        guard.acquire(A + 21, &[2; 32]).unwrap();
+    }
+
+    #[test]
+    fn provision_refuses_a_directory_with_records() {
+        let dir = provisioned();
+        assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
+        let dir = temp_dir();
+        std::fs::write(dir.join("acknowledgement3"), [3; 32]).unwrap();
+        assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
+        // A provision makes the directory, which a resume then needs.
+        let dir = temp_dir();
+        let nested = dir.join("a/b");
+        drop(open(&nested, Mode::Provision).unwrap());
+        open(&nested, Mode::Resume).unwrap();
+    }
+
+    #[test]
+    fn acknowledgements_of_the_networked_signer_are_imported_on_recover() {
         let dir = temp_dir();
         std::fs::write(dir.join("acknowledgement3"), [3; 32]).unwrap();
         std::fs::write(dir.join(format!("acknowledgement{}", A + 1)), [1; 32]).unwrap();
-        let guard = LeafGuard::open(&dir, &ranges()).unwrap();
+        let guard = open(&dir, Mode::Recover).unwrap();
+        guard.raise_floor(0).unwrap();
+        guard.raise_floor(A).unwrap();
         assert!(guard.acquire(3, &[4; 32]).is_err());
         guard.acquire(3, &[3; 32]).unwrap();
         assert!(guard.acquire(A + 1, &[0; 32]).is_err());

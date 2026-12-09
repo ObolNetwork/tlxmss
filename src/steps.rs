@@ -12,9 +12,13 @@
 //!   constant-size record per range of a base, a window of 64 leaves above it and the last `(leaf, root)`. It refuses
 //!   another message at a used leaf and any leaf below the window. A guard is written and synced once for a
 //!   `(leaf, root)`: round 2 for another quorum of the same `(leaf, root)`, as a client that tries several quorums runs
-//!   it, finds it in the window and does no I/O. The guard imports the `acknowledgement{e}` records of the networked
-//!   signer ([`crate::node::serve`]) of a directory once, when it has no guard of the range yet; after that the two
-//!   keep separate records, so do not run both on one directory.
+//!   it, finds it in the window and does no I/O. [`Signer::round1_share`] consults the same guard, with no I/O: it
+//!   refuses a leaf below the window and a range that awaits its recovery fence.
+//! - A signer opens its records in a [`Mode`] that the caller states: provision after the ceremony, resume on every
+//!   restart, recover when the records are lost or stale. Missing records never enable signing: a resume refuses them,
+//!   and a recovery keeps every range disabled for both rounds until the caller raises its floor (the fence). The
+//!   records bind to the share (group public key, operator index, range), and the signer holds an exclusive lock on
+//!   the directory while it lives: the signer owns the single-writer rule.
 //! - The steps hold no state of a signing, except a cache of the randomizer searches.
 //! - Combining needs no secret: [`Combiner`] checks `ρ_e`, combines both rounds and verifies the signature from the
 //!   public cache and the clear fields of a keystore alone (the group public key, `t`, `n` and the leaves). It never
@@ -30,9 +34,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::cache::Cache;
-use crate::guard::LeafGuard;
+pub use crate::guard::Mode;
+use crate::guard::{Identity, LeafGuard};
 use crate::keystore::Keystore;
-use crate::node::serve;
 use crate::prawns::{self, MASK, MASK_ROUND1};
 use crate::ranges::Ranges;
 use crate::signer::{KeyShare, PublicTree, Signature};
@@ -367,10 +371,13 @@ pub struct Signer {
 }
 
 impl Signer {
-    /// The steps of `key`, with the leaf records in `records`, which it creates if necessary.
-    pub fn new(key: KeyShare, records: &Path) -> Result<Signer, String> {
-        serve::create_records(records).map_err(|error| format!("{}: {error}", records.display()))?;
-        let guard = LeafGuard::open(records, key.tree.ranges())?;
+    /// The steps of `key`, with the leaf records in `records`, opened as `mode` says ([`LeafGuard::open`]).
+    pub fn new(key: KeyShare, records: &Path, mode: Mode) -> Result<Signer, String> {
+        let identity = Identity {
+            public_key: key.public_key(),
+            operator: key.id() as u32,
+        };
+        let guard = LeafGuard::open(records, key.tree.ranges(), &identity, mode)?;
         Ok(Signer {
             key,
             records: records.to_path_buf(),
@@ -380,8 +387,8 @@ impl Signer {
     }
 
     /// The steps of the key share of a keystore with its cache, as `export` writes them.
-    pub fn open(keystore: &Path, password: &str, cache: &Path, records: &Path) -> Result<Signer, String> {
-        Signer::open_pinned(keystore, password, cache, records, None)
+    pub fn open(keystore: &Path, password: &str, cache: &Path, records: &Path, mode: Mode) -> Result<Signer, String> {
+        Signer::open_pinned(keystore, password, cache, records, None, mode)
     }
 
     /// [`Signer::open`] that first checks the clear fields of the keystore against `pin`, if any: the fields of the key
@@ -392,6 +399,7 @@ impl Signer {
         cache: &Path,
         records: &Path,
         pin: Option<&Pin>,
+        mode: Mode,
     ) -> Result<Signer, String> {
         let keystore = Keystore::read(keystore)?;
         if let Some(pin) = pin {
@@ -404,7 +412,7 @@ impl Signer {
                 &public.leaves,
             )?;
         }
-        Signer::new(KeyShare::from_keystore(&keystore, password, cache)?, records)
+        Signer::new(KeyShare::from_keystore(&keystore, password, cache)?, records, mode)
     }
 
     pub fn key(&self) -> &KeyShare {
@@ -452,10 +460,12 @@ impl Signer {
     }
 
     /// The round-1 part of this operator for `ρ_e` in `quorum`, under the masks of `context`. It does not depend on
-    /// the message and writes no record.
+    /// the message and writes no record, but it refuses what the leaf guard closes: a range that awaits its recovery
+    /// fence, and a leaf below the window of its range.
     pub fn round1_share(&self, leaf: u32, quorum: &[usize], context: &[u8; 32]) -> Result<Digest, StepError> {
         let quorum = self.member_quorum(quorum)?;
         self.public().leaf(leaf)?;
+        self.guard.check_open(leaf).map_err(StepError::Refused)?;
         let (group, operator) = (&self.key.group, &self.key.operator);
         let x = randomizer_address(leaf, 0);
         Ok(prawns::eval_masked(group, operator, &quorum, &[x], MASK_ROUND1, context)[0])
@@ -580,8 +590,12 @@ pub(crate) mod tests {
     }
 
     fn steps(dirs: &[TempDir], records: &str) -> Vec<Signer> {
+        steps_as(dirs, records, Mode::Provision)
+    }
+
+    fn steps_as(dirs: &[TempDir], records: &str, mode: Mode) -> Vec<Signer> {
         dirs.iter()
-            .map(|dir| Signer::new(KeyShare::from_prawns(dir).unwrap(), &dir.join(records)).unwrap())
+            .map(|dir| Signer::new(KeyShare::from_prawns(dir).unwrap(), &dir.join(records), mode).unwrap())
             .collect()
     }
 
@@ -713,7 +727,7 @@ pub(crate) mod tests {
         let refused = Err(StepError::Refused(format!("leaf {leaf} holds another root")));
         assert_eq!(signers[0].round2_shares(leaf, &b, &quorum, &rho), refused);
         drop(signers);
-        let again = steps(&dirs, "records");
+        let again = steps_as(&dirs, "records", Mode::Resume);
         assert_eq!(again[0].round2_shares(leaf, &b, &quorum, &rho), refused);
         assert_eq!(again[1].round2_shares(leaf, &b, &[1, 2], &rho), refused);
         // Operator 2 has no record at the leaf, so it alone gives a part; the quorum of 2 still needs another.
@@ -741,6 +755,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_signer_opens_its_records_only_in_the_mode_that_fits_them() {
+        let dirs = dealt(2);
+        let (leaf, quorum, root) = (5, [0, 1], [0x55; 32]);
+        // A resume before any provision, or after a wipe, refuses: missing records never enable signing.
+        let key = || KeyShare::from_prawns(&dirs[0]).unwrap();
+        let records = dirs[0].join("records");
+        assert!(
+            Signer::new(key(), &records, Mode::Resume)
+                .err()
+                .unwrap()
+                .contains("missing")
+        );
+        let signers = steps(&dirs, "records");
+        // A second handle on the records of a live one is refused.
+        assert!(
+            Signer::new(key(), &records, Mode::Resume)
+                .err()
+                .unwrap()
+                .contains("another signer")
+        );
+        let signature = step_sign(&signers, leaf, &root, &quorum).unwrap();
+        drop(signers);
+        // The records of operator 1 under operator 0's share: the wrong records directory.
+        let error = Signer::new(key(), &dirs[1].join("records"), Mode::Resume)
+            .err()
+            .unwrap();
+        assert!(error.contains("the record is of operator 1, not 0"), "{error}");
+        std::fs::remove_dir_all(&records).unwrap();
+        assert!(
+            Signer::new(key(), &records, Mode::Resume)
+                .err()
+                .unwrap()
+                .contains("missing")
+        );
+        // A recovery refuses both rounds until the fence, then signs at or above the floor only.
+        let signers = steps_as(&dirs, "records", Mode::Recover);
+        let refused = |result: Result<_, StepError>| match result {
+            Err(StepError::Refused(reason)) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(refused(signers[0].round1_share(leaf, &quorum, &[0; 32]).map(|_| ())).contains("recovery fence"));
+        let rho = {
+            // The value of rho from operators that kept their records, as a peer would send it.
+            let fresh: Vec<Signer> = dirs
+                .iter()
+                .map(|dir| {
+                    Signer::new(KeyShare::from_prawns(dir).unwrap(), &dir.join("other"), Mode::Provision).unwrap()
+                })
+                .collect();
+            let parts: Vec<Digest> = quorum
+                .iter()
+                .map(|&j| fresh[j].round1_share(leaf, &quorum, &[0; 32]).unwrap())
+                .collect();
+            fresh[0].combine_round1(leaf, &quorum, &parts).unwrap()
+        };
+        assert!(refused(signers[0].round2_shares(leaf, &root, &quorum, &rho).map(|_| ())).contains("recovery fence"));
+        for signer in &signers {
+            signer.guard().raise_floor(leaf + 1).unwrap();
+        }
+        assert!(refused(signers[0].round1_share(leaf, &quorum, &[0; 32]).map(|_| ())).contains("below the window"));
+        assert!(refused(signers[0].round2_shares(leaf, &root, &quorum, &rho).map(|_| ())).contains("below the window"));
+        let after = step_sign(&signers, leaf + 1, &root, &quorum).unwrap();
+        assert_ne!(after, signature);
+        drop(signers);
+        // Fenced, the records resume.
+        let signers = steps_as(&dirs, "records", Mode::Resume);
+        assert_eq!(step_sign(&signers, leaf + 1, &root, &quorum), Ok(after));
+    }
+
+    #[test]
     fn round_2_for_several_quorums_of_one_leaf_and_root_writes_and_syncs_the_record_once() {
         use crate::guard::Region;
         use crate::node::store::io_counts;
@@ -758,9 +842,18 @@ pub(crate) mod tests {
         for quorum in [[0, 1, 2], [0, 2, 4], [0, 3, 4]] {
             assert!(signers[0].round2_shares(leaf, &root, &quorum, &rho(&quorum)).is_ok());
             // The record is durable before the part leaves: a guard opened afresh from the directory holds it.
-            let state = Region::load(&dirs[0].join("records"), signers[0].key().tree.ranges(), leaf)
-                .unwrap()
-                .unwrap();
+            let identity = Identity {
+                public_key: signers[0].key().public_key(),
+                operator: 0,
+            };
+            let state = Region::load(
+                &dirs[0].join("records"),
+                signers[0].key().tree.ranges(),
+                &identity,
+                leaf,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(state.root(leaf), Some(root));
         }
         let after = io_counts::get();
@@ -788,7 +881,9 @@ pub(crate) mod tests {
             let signers: Vec<Signer> = files
                 .iter()
                 .zip(&dirs)
-                .map(|((keystore, cache), dir)| Signer::open(keystore, PASSWORD, cache, &dir.join("records")).unwrap())
+                .map(|((keystore, cache), dir)| {
+                    Signer::open(keystore, PASSWORD, cache, &dir.join("records"), Mode::Provision).unwrap()
+                })
                 .collect();
             let public_key = signers[0].key().public_key();
             // The combiner of each operator, from each public variant of its keystore, with no password.
@@ -903,7 +998,7 @@ pub(crate) mod tests {
         let pin = pin_of(keystore);
         assert!(Combiner::open_pinned(keystore, cache, &pin).is_ok());
         let records = dirs[0].join("pinned-records");
-        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&pin)).is_ok());
+        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&pin), Mode::Provision).is_ok());
         // A cache with its commitments changed and a keystore whose checksum was rewritten to match: the pair is
         // consistent, so only the pin catches it.
         let replaced = dirs[0].join("replaced.ssz");
@@ -928,7 +1023,7 @@ pub(crate) mod tests {
         let other = exported(&other_dirs);
         assert!(Combiner::open(&other[0].0, &other[0].1).is_ok());
         assert!(Combiner::open_pinned(&other[0].0, &other[0].1, &pin).is_err());
-        assert!(Signer::open_pinned(&other[0].0, PASSWORD, &other[0].1, &records, Some(&pin)).is_err());
+        assert!(Signer::open_pinned(&other[0].0, PASSWORD, &other[0].1, &records, Some(&pin), Mode::Resume).is_err());
         // Import metadata that differs from the lock in one field.
         let mut wrong = pin.clone();
         wrong.threshold = 2;
@@ -949,14 +1044,14 @@ pub(crate) mod tests {
         let mut wrong = pin.clone();
         wrong.public_key[0] ^= 1;
         assert!(
-            Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong))
+            Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong), Mode::Resume)
                 .err()
                 .unwrap()
                 .contains("pubkey")
         );
         let mut wrong = pin;
         wrong.cache_checksum[0] ^= 1;
-        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong)).is_err());
+        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong), Mode::Resume).is_err());
     }
 
     #[test]

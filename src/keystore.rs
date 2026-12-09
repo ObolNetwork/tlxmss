@@ -207,9 +207,18 @@ impl Default for Kdf {
 }
 
 /// The password as bytes, as ERC-2335 encodes it: NFKD, without the C0, Delete and C1 control codes.
+///
+/// The buffer is sized before it is filled, so it never grows: a growing buffer would leave copies of the password in
+/// freed memory that nothing zeroes.
 pub fn encode_password(password: &str) -> Zeroizing<Vec<u8>> {
-    let kept = password.nfkd().filter(|&c| !matches!(c as u32, 0..=0x1f | 0x7f..=0x9f));
-    Zeroizing::new(kept.collect::<String>().into_bytes())
+    let kept = || password.nfkd().filter(|&c| !matches!(c as u32, 0..=0x1f | 0x7f..=0x9f));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(kept().map(char::len_utf8).sum()));
+    let mut buffer = [0; 4];
+    for c in kept() {
+        bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+    }
+    buffer.zeroize();
+    bytes
 }
 
 /// The decryption key, zeroed on drop. The scrypt and PBKDF2 crates do not zero their own working memory.

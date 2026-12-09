@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -46,11 +47,19 @@ func openSigners(t *testing.T, sh shape, recordsDir string) []*Signer {
 	var signers []*Signer
 
 	for i := range sh.n {
+		records := filepath.Join(recordsDir, fmt.Sprintf("records-%d", i))
+
+		mode := uint32(OpenResume)
+		if _, err := os.Stat(records); os.IsNotExist(err) {
+			mode = OpenProvision
+		}
+
 		s, err := OpenSigner(
 			filepath.Join(sh.dir, fmt.Sprintf("keystore-%d.json", i)),
-			password,
+			[]byte(password),
 			filepath.Join(sh.dir, "cache.ssz"),
-			filepath.Join(recordsDir, fmt.Sprintf("records-%d", i)),
+			records,
+			mode,
 		)
 		require.NoError(t, err)
 		require.Equal(t, i, s.ID)

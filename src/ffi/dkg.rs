@@ -602,11 +602,11 @@ mod tests {
 
     use crate::ffi::dkg::*;
     use crate::ffi::{
-        BUFFER, FAILED, INVALID, OK, REFUSED, tlxmss_round1_share, tlxmss_signer_free, tlxmss_signer_info,
-        tlxmss_signer_open, tlxmss_signer_ranges,
+        BUFFER, FAILED, INVALID, OK, OPEN_PROVISION, REFUSED, tlxmss_round1_share, tlxmss_signer_free,
+        tlxmss_signer_info, tlxmss_signer_open, tlxmss_signer_ranges,
     };
     use crate::node::store::tests::{TempDir, temp_dir, temp_dirs};
-    use crate::steps::{Signer, StepError};
+    use crate::steps::{Mode, Signer, StepError};
     use crate::wots::Digest;
 
     /// A host that wires the handles of one process to each other through their callbacks, as a transport would.
@@ -869,7 +869,14 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(id, (keystore, cache, _))| {
-                Signer::open(keystore, "pq", cache, &out.join(format!("records{id}"))).unwrap()
+                Signer::open(
+                    keystore,
+                    "pq",
+                    cache,
+                    &out.join(format!("records{id}")),
+                    Mode::Provision,
+                )
+                .unwrap()
             })
             .collect();
         for (leaf, quorum) in quorums.iter().enumerate() {
@@ -918,7 +925,14 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(id, (keystore, cache, _))| {
-                Signer::open(keystore, "pq", cache, &out.join(format!("records{id}"))).unwrap()
+                Signer::open(
+                    keystore,
+                    "pq",
+                    cache,
+                    &out.join(format!("records{id}")),
+                    Mode::Provision,
+                )
+                .unwrap()
             })
             .collect();
         let public_key = results[0].1.public_key;
@@ -936,14 +950,15 @@ mod tests {
         let text = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
         let (keystore, cache, _) = &exported[0];
         let (keystore, cache, records) = (text(keystore), text(cache), text(&out.join("records-c")));
-        let password = CString::new("pq").unwrap();
         let mut handle = null_mut();
         let code = unsafe {
             tlxmss_signer_open(
                 keystore.as_ptr(),
-                password.as_ptr(),
+                b"pq".as_ptr(),
+                2,
                 cache.as_ptr(),
                 records.as_ptr(),
+                OPEN_PROVISION,
                 &mut handle,
                 null_mut(),
                 0,
