@@ -44,7 +44,8 @@ use crate::dkg::mpc::{LANES, MpcGroup, Party, Replicated, Tuples, Word};
 use crate::node::net::{Channel, Network, pack};
 use crate::node::store;
 use crate::prawns::{ChainRow, Group, Key, Operator, PRF, Tag, tag, tagged_hash, truncated_hash};
-use crate::wots::{self, Digest, LOG_LIFETIME, TWEAK_CHAIN, V, address, prf_address, randomizer_address, tweak};
+use crate::ranges::Ranges;
+use crate::wots::{self, Digest, TWEAK_CHAIN, V, address, prf_address, randomizer_address, tweak};
 
 pub mod check;
 pub mod circuit;
@@ -578,18 +579,33 @@ fn add_inputs<const W: usize>(values: &[Vec<Digest>], blocks: &mut Replicated<W>
     }
 }
 
-/// The descriptor of a ceremony of the tree with `leaves` keys. It has each setting that changes the messages of the
-/// ceremony. The first word was the tree number of the two layers, and it is 0.
+/// The descriptor of a ceremony of the tree with the leaves `ranges`. It has each setting that changes the messages of
+/// the ceremony, as 64-bit words.
 ///
-/// A group other than `t`-of-`(2t - 1)` also has `n` and `t`, so operators with other shapes abort in the session
-/// round. The descriptor of upstream keeps its bytes.
-fn descriptor(leaves: u32, settings: &Settings, group: &Group) -> Vec<u8> {
+/// - The key of a prefix of `2^k` leaves has the words `[0, 2^k, reshare, batch_size]`: the first word was the tree
+///   number of the two layers, and it is 0, so this descriptor keeps its bytes.
+/// - Any other key has `[1, r, first_1, last_1, ..., first_r, last_r, reshare, batch_size]` for its `r` canonical
+///   ranges. Its first word is 1, so it is never the descriptor of a prefix, and the count `r` fixes where each word
+///   is, so operators with other ranges abort in the session round.
+/// - A group other than `t`-of-`(2t - 1)` also has `n` and `t` at the end, so operators with other shapes abort in the
+///   session round. The descriptor of upstream keeps its bytes.
+fn descriptor(ranges: &Ranges, settings: &Settings, group: &Group) -> Vec<u8> {
     let (reshare, batch_size) = (settings.reshare as u64, settings.batch_size as u64);
     let shape = match group.native() {
         true => vec![],
         false => vec![group.n as u64, group.t as u64],
     };
-    [vec![0, leaves.into(), reshare, batch_size], shape]
+    let leaves = match ranges.power_of_two_prefix() {
+        Some(count) => vec![0, count.into()],
+        None => {
+            let pairs = ranges
+                .as_slice()
+                .iter()
+                .flat_map(|&(first, last)| [first.into(), last.into()]);
+            [vec![1, ranges.as_slice().len() as u64], pairs.collect()].concat()
+        }
+    };
+    [leaves, vec![reshare, batch_size], shape]
         .concat()
         .into_iter()
         .flat_map(u64::to_le_bytes)
@@ -608,16 +624,16 @@ fn session(descriptor: &[u8], messages: &[Vec<u8>]) -> Result<Key, String> {
     Ok(tagged_hash(SESSION, &parts))
 }
 
-/// Runs the session round of a ceremony of the tree with `leaves` keys, and returns the `Party` of the session.
+/// Runs the session round of a ceremony of the tree with the leaves `ranges`, and returns the `Party` of the session.
 async fn party(
-    leaves: u32,
+    ranges: &Ranges,
     group: MpcGroup,
     operator: &Operator,
     mpc_keys: &[Key],
     network: &Arc<Network>,
     settings: &Settings,
 ) -> Result<Arc<Party>, String> {
-    let descriptor = descriptor(leaves, settings, &group.sign);
+    let descriptor = descriptor(ranges, settings, &group.sign);
     let message = [&descriptor[..], &rand::random::<Key>()].concat();
     let outgoing = vec![message.clone(); network.n];
     let mut messages = network.channel().exchange_bytes(outgoing).await?;
@@ -647,8 +663,9 @@ fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: 
     }
 }
 
-/// Generates the key, its seeds and its tree with the first `leaves` keys, a power of two, and returns the public key
-/// `root || P`.
+/// Generates the key, its seeds and its tree with the keys of the leaves `ranges`, and returns the public key `root ||
+/// P`. The ceremony builds the keys of all ranges in the same batches; the tree has a surrogate in place of each
+/// subtree with none of them.
 ///
 /// - The group is `t`-of-`n` for the `n` operators of the network and the threshold of `settings`, by default
 ///   `(n + 1) / 2` for odd `n`.
@@ -660,7 +677,7 @@ fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: 
 pub async fn keygen(
     dir: &Path,
     network: &Arc<Network>,
-    leaves: u32,
+    ranges: &Ranges,
     vrf_slots: u32,
     settings: &Settings,
     rng: &mut (impl CryptoRng + Send),
@@ -706,17 +723,17 @@ pub async fn keygen(
     });
     let public_parameter = operator.public_parameter;
     let tree = async || {
-        let party = party(leaves, group, &operator, &mpc_keys, network, settings).await?;
-        let keys: Vec<u32> = (0..leaves).collect();
+        let party = party(ranges, group, &operator, &mpc_keys, network, settings).await?;
+        let keys: Vec<u32> = ranges.leaves().collect();
         let (leaves, cpk, commitments, ..) = ceremony(&party, public_parameter, &keys, settings.concurrency).await?;
-        let levels = wots::levels(&public_parameter, leaves);
-        let root = levels[LOG_LIFETIME][0];
+        let levels = wots::Levels::new(&public_parameter, ranges, leaves);
+        let root = levels.root();
         let vote = tree_vote(&cpk, &commitments, &root, vrf_root.as_ref());
         let pk = [root, public_parameter].concat();
-        Ok(((store::Tree::bytes(&levels, &cpk, &commitments), pk), vote))
+        Ok(((store::Tree::bytes(&levels.nodes, &cpk, &commitments), pk), vote))
     };
     let (tree, pk) = unanimous(network, settings.time_limit, tree).await?;
-    store::write_tree(dir, &tree);
+    store::write_tree(dir, ranges, &tree);
     if let Some(vrf_root) = vrf_root {
         store::write_vrf_root(dir, vrf_slots, &vrf_root);
     }
@@ -1075,7 +1092,15 @@ pub mod tests {
                     2 => other(),
                     _ => settings(BATCH_SIZE),
                 };
-                let outcome = keygen(dir, &network, 2, 0, &settings, &mut StdRng::from_os_rng()).await;
+                let outcome = keygen(
+                    dir,
+                    &network,
+                    &Ranges::prefix(2).unwrap(),
+                    0,
+                    &settings,
+                    &mut StdRng::from_os_rng(),
+                )
+                .await;
                 (outcome.unwrap_err(), fs::read(dir.join("prawns/operator")).unwrap())
             });
             let other_ceremony = |error: &str| (0..3).any(|j| error == format!("operator {j} runs another ceremony"));
@@ -1095,6 +1120,32 @@ pub mod tests {
         assert_eq!(tree(collector), first);
     }
 
+    /// The descriptor of a power-of-two prefix keeps the bytes of the earlier ceremonies, `[0, leaves, reshare,
+    /// batch_size]`, and keys of other ranges have descriptors of their own.
+    #[test]
+    fn the_descriptor_of_a_prefix_keeps_its_bytes_and_other_ranges_have_their_own() {
+        let (settings, group) = (settings(4), Group::new(2));
+        let words = |words: &[u64]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+        let reshare = settings.reshare as u64;
+        let prefix = descriptor(&Ranges::prefix(16).unwrap(), &settings, &group);
+        assert_eq!(prefix, words(&[0, 16, reshare, 4]));
+        let cases = [
+            vec![(0, 11)],
+            vec![(0, 7), (16, 23)],
+            vec![(0, 7), (17, 23)],
+            vec![(1, 16)],
+        ];
+        let mut descriptors: Vec<Vec<u8>> = cases
+            .into_iter()
+            .map(|case| descriptor(&Ranges::new(case).unwrap(), &settings, &group))
+            .collect();
+        assert_eq!(descriptors[1], words(&[1, 2, 0, 7, 16, 23, reshare, 4]));
+        descriptors.push(prefix);
+        descriptors.sort();
+        descriptors.dedup();
+        assert_eq!(descriptors.len(), 5);
+    }
+
     #[test]
     fn a_coalition_that_sends_another_value_to_each_honest_operator_splits_their_sessions_and_the_check_aborts() {
         let outcomes = local_keys(2, async |group, operator, network, _| {
@@ -1103,7 +1154,7 @@ pub mod tests {
                 // Operator 2 sends the value `[j; 32]` to operator `j`, and then plays with the session id of operator
                 // 0.
                 2 => {
-                    let descriptor = descriptor(2, &settings, &Group::new(2));
+                    let descriptor = descriptor(&Ranges::prefix(2).unwrap(), &settings, &Group::new(2));
                     let message = |j: usize| [&descriptor[..], &[j as u8; 32]].concat();
                     let mut channel = network.channel();
                     let mut messages = channel.exchange_bytes((0..3).map(message).collect()).await.unwrap();
@@ -1119,9 +1170,16 @@ pub mod tests {
                         session,
                     ))
                 }
-                _ => party(2, group, &operator, &operator.sk, &network, &settings)
-                    .await
-                    .unwrap(),
+                _ => party(
+                    &Ranges::prefix(2).unwrap(),
+                    group,
+                    &operator,
+                    &operator.sk,
+                    &network,
+                    &settings,
+                )
+                .await
+                .unwrap(),
             };
             let mut channel = party.network.channel();
             let (mut blocks, mut tuples) = (Replicated::new(&party, 1), Tuples::new(&party, 0));
@@ -1146,9 +1204,16 @@ pub mod tests {
             // same label.
             let run = async |number: u32| {
                 let network = network.session(number);
-                let party = party(2, group.clone(), &operator, &operator.sk, &network, &settings)
-                    .await
-                    .unwrap();
+                let party = party(
+                    &Ranges::prefix(2).unwrap(),
+                    group.clone(),
+                    &operator,
+                    &operator.sk,
+                    &network,
+                    &settings,
+                )
+                .await
+                .unwrap();
                 let stream = party.rand(&party.network.channel(), 0, 2).column(0, 0).to_vec();
                 (party.session, stream)
             };
@@ -1263,8 +1328,20 @@ pub mod tests {
         outgoing
     }
 
+    /// The DKG and the dealer write the same files for a prefix and for keys of two ranges, one of them at the end of
+    /// the tree.
     #[test]
     fn the_dkg_and_the_dealer_write_the_same_signing_setup_for_the_same_secrets() {
+        let ranges = [
+            Ranges::prefix(2).unwrap(),
+            Ranges::new(vec![(1, 2), (u32::MAX, u32::MAX)]).unwrap(),
+        ];
+        for ranges in &ranges {
+            the_dkg_and_the_dealer_write_the_same_signing_setup(ranges);
+        }
+    }
+
+    fn the_dkg_and_the_dealer_write_the_same_signing_setup(ranges: &Ranges) {
         let (generated, dealt) = (temp_dirs(3), temp_dirs(3));
         let operators = local_networks(2, async |network, _| {
             // Collector mode is the default of the operators. The server test runs peer mode.
@@ -1273,7 +1350,7 @@ pub mod tests {
                 ..settings(BATCH_SIZE)
             };
             let (dir, rng) = (&generated[network.id], &mut StdRng::from_os_rng());
-            keygen(dir, &network, 2, 0, &settings, rng).await.unwrap();
+            keygen(dir, &network, ranges, 0, &settings, rng).await.unwrap();
             Operator::load(dir).1
         });
         let group = Group::new(2);
@@ -1284,7 +1361,7 @@ pub mod tests {
             })
             .collect();
         let k_ij: Vec<Vec<Key>> = operators.iter().map(|operator| operator.k_ij.clone()).collect();
-        dealer::deal(&dealt, &group, operators[0].public_parameter, &all_seeds, &k_ij, 2);
+        dealer::deal(&dealt, &group, operators[0].public_parameter, &all_seeds, &k_ij, ranges);
         let setup = |dir: &Path| {
             let mut files: Vec<_> = fs::read_dir(dir.join("prawns"))
                 .unwrap()
@@ -1298,7 +1375,7 @@ pub mod tests {
         };
         for (id, (generated, dealt)) in generated.iter().zip(&dealt).enumerate() {
             let names: Vec<_> = setup(dealt).into_iter().map(|(name, _)| name).collect();
-            assert_eq!(names, ["operator", "pk", "tree"]);
+            assert_eq!(names, ["operator", "pk", "ranges", "tree"]);
             assert!(setup(generated) == setup(dealt), "operator {id}");
         }
     }
@@ -1686,9 +1763,16 @@ pub mod tests {
             if network.id == 1 {
                 other.batch_size = BATCH_SIZE / 2;
             }
-            keygen(dir, &network, 4, 0, &other, &mut StdRng::from_os_rng())
-                .await
-                .unwrap_err();
+            keygen(
+                dir,
+                &network,
+                &Ranges::prefix(4).unwrap(),
+                0,
+                &other,
+                &mut StdRng::from_os_rng(),
+            )
+            .await
+            .unwrap_err();
             (
                 store::read_mpc_keys(dir),
                 fs::read(dir.join("prawns/operator")).unwrap(),
@@ -1705,9 +1789,16 @@ pub mod tests {
         // The retry keeps the seeds and the MPC keys, and the vote erases the MPC keys.
         let second = local_group(&three_of_four(), async |network, _| {
             let dir = &dirs[network.id];
-            let pk = keygen(dir, &network, 4, 0, &settings, &mut StdRng::from_os_rng())
-                .await
-                .unwrap();
+            let pk = keygen(
+                dir,
+                &network,
+                &Ranges::prefix(4).unwrap(),
+                0,
+                &settings,
+                &mut StdRng::from_os_rng(),
+            )
+            .await
+            .unwrap();
             (
                 pk,
                 store::read_mpc_keys(dir),
@@ -1723,7 +1814,14 @@ pub mod tests {
         fs::remove_file(store::tree_file(&dirs[0])).unwrap();
         let network = crate::node::net::memory(4).remove(0);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let outcome = runtime.block_on(keygen(&dirs[0], &network, 4, 0, &settings, &mut StdRng::from_os_rng()));
+        let outcome = runtime.block_on(keygen(
+            &dirs[0],
+            &network,
+            &Ranges::prefix(4).unwrap(),
+            0,
+            &settings,
+            &mut StdRng::from_os_rng(),
+        ));
         assert_eq!(
             outcome,
             Err("the MPC keys of the seed generation are erased".to_string())

@@ -4,7 +4,7 @@
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
 > [!NOTE]
-> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over its first $2^k$ keys with public surrogates (Section 3.1), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates (Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
 
 This note gives the MPC building blocks that the protocol uses, and a toy example for understanding.
 
@@ -839,9 +839,13 @@ A failed run of a tree is run again, with the same files and the same count of k
 
 #### Fewer keys
 
-With `--leaves` $2^b$, a ceremony generates only the first $2^b$ keys of its tree. The note has full trees.
+A ceremony generates only the keys of the leaves that the key covers: a sorted list of disjoint inclusive ranges $[(f_1, l_1), \dots, (f_r, l_r)]$ of the tree of height 32, at most 16 ranges and $2^{31}$ leaves (`src/ranges.rs`). With `--leaves` $2^b$ it is the single prefix $[(0, 2^b - 1)]$; `--range FIRST-LAST`, repeated, gives other ranges, and `tlxmss_dkg_new_ranges` does so through the C ABI. The note has full trees.
 
-- A surrogate $`\mathrm{Th}(P,\ A_{\mathrm{sur}}(\mathrm{layer}, l, j),\ \varepsilon)`$ with the tweak kind 13 takes the place of each subtree with no keys.
+- **Surrogates.** A surrogate $`\mathrm{Th}(P,\ A_{\mathrm{sur}}(l, j),\ \varepsilon)`$ with the tweak kind 13, level $l$ and index $j$ takes the place of each subtree with no key of the ranges. It is a hash of $P$ alone, so it stays public: anyone with the public key and the ranges can recompute the whole tree from the chain ends. Level $l$ of the tree holds each node whose subtree has a key, and its sibling, a surrogate if the sibling's subtree has none. This includes level 0, beside the edge of a range that starts on an odd leaf or ends on an even one.
+- **Cost.** The MPC cost is per built leaf: the chain batches carry the chains of all ranges one after the other, so three ranges of 8 leaves cost what one range of 24 leaves costs. A range that is not aligned on a power of two adds at most one public surrogate at each of its two edges at each of the 32 levels, at most 64 hashes in the clear for each range, and no MPC.
+- **Binding.** The descriptor $D$ of the session round binds the ranges. A prefix of $2^b$ keeps the descriptor $[0, 2^b, \mathrm{reshare}, \mathrm{batch}]$ of the time before the ranges, so its ceremony, its tree and its public key are the same. Any other key has $[1, r, f_1, l_1, \dots, f_r, l_r, \mathrm{reshare}, \mathrm{batch}]$: operators with other ranges abort in the session round. The vote does not repeat the ranges; the root depends on them through the positions of the leaves and of the surrogates.
+- **Files.** The `prawns/ranges` file holds the ranges beside the tree, whose levels hold the nodes above level by level and whose rows follow range by range. A directory of the time before the ranges has no `ranges` file; its tree is a prefix of a power of two, read from the size of the file. The keystore and the SSZ cache carry the ranges too (README).
+- **Layout.** `src/layout.rs` places the leaves of a distributed validator, `dv-v1`: the proof of possession at leaf 0, reserved one-offs below $2^8$, the attestation of epoch $e$ at $2^{24} + (e - e_0)$ for the anchor epoch $e_0$, and 8 rare-duty leaves per epoch from $2^{30} + 8 (e - e_0)$. A key of a start epoch and a lifetime covers three ranges.
 - The lock of bottom tree $b$ holds its count, so an operator refuses another count.
 
 ### 3.2 Rounds and bandwidth

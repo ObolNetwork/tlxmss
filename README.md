@@ -22,15 +22,16 @@ signature, which clients verify exactly as they verify a solo validator's.
 - **The consensus-specs `pq` parameters.** Single-tree leanXMSS of height 32 with 64 chains, a 32 B public key and a
   1,556 B signature, as in leanVM [`2af6d8f`](https://github.com/leanEthereum/leanVM/commit/2af6d8f490ec198bed25d87948c89bd896b87832).
   Upstream `lean_xmss::verify` and py-lean-pq 0.22 accept every signature.
-- **Keys cover only the leaves you use.** A key covers a power-of-two prefix of leaves; everything else is a public
-  surrogate. A ~3-year validator key is 2^18 leaves.
+- **Keys cover only the leaves you use.** A key covers up to 16 ranges of leaves anywhere in the tree; everything else
+  is a public surrogate. The `dv-v1` layout puts a validator's attestations, rare duties and one-offs in ranges of their
+  own: a ~3-year key is ~2^21 leaves (2^18 of them attestations).
 
 ## Status
 
 | | |
 |---|---|
 | **Cluster shapes** | 2-of-3, 3-of-5, and 3-of-4 (the MPC runs on its own sharing; see [`doc/dkg.md` §4](doc/dkg.md)). 5-of-7 and 5-of-6 are refused for now. |
-| **Keys** | Pruned single-tree keys. A VRF seed the operators draw together, so RANDAO needs no threshold round. |
+| **Keys** | Pruned single-tree keys over up to 16 ranges of leaves (a power-of-two prefix is one range, byte-identical to the earlier keys). A deterministic DV leaf layout, `dv-v1` ([`src/layout.rs`](src/layout.rs)). A VRF seed the operators draw together, so RANDAO needs no threshold round. |
 | **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "tlxmss"`) holds the ~210 B secret. A byte-identical SSZ cache of public rows, ~3.1 KB per leaf, can be recovered from any operator. |
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
 | **On-chain registration** | [`demo/prereg.py`](demo/prereg.py) signs the EIP-8483 proof of possession at leaf 0. [`demo/eip8483`](demo/eip8483) runs it against the Hegota registration contract (ethereum/sys-asm#60), which accepts it. |
@@ -97,7 +98,13 @@ Generate the key and its tree over the first `--leaves` keys, a power of two up 
 target/release/tlxmss dkg --admin 127.0.0.1:48360 --leaves 1024
 ```
 
-Sign a 32-byte message at a leaf below the count of keys, which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
+Or generate a key over several ranges of leaves with `--range FIRST-LAST`, repeated: sorted, disjoint, at most 16 ranges and $2^{31}$ leaves in all. The ceremony builds exactly these leaves, in the same batches; its cost is per leaf, wherever the leaves are. Ranges aligned on powers of two are tidiest, but any range works: an unaligned edge only adds a public surrogate hash per level. All operators must request the same ranges, or the ceremony aborts in its session round.
+
+```sh
+target/release/tlxmss dkg --admin 127.0.0.1:48360 --range 0-7 --range 16777316-16777323 --range 1073741824-1073741831
+```
+
+Sign a 32-byte message at a leaf of the key (a leaf in a gap between the ranges, or past them, is refused), which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
 
 ```sh
 target/release/tlxmss sign --admin 127.0.0.1:48360 --leaf 0 --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc
@@ -121,7 +128,9 @@ TLXMSS_PASSWORD=... target/release/tlxmss export --sk keys/p0 --out p0.keystore.
 
 - The keystore has the shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md): version `5`, scheme `tlxmss`, a `crypto` section with scrypt ($N = 2^{18}$, `r = 8`, `p = 1`; or `--kdf pbkdf2` with $2^{18}$ rounds of HMAC-SHA-256), a 64-byte decryption key, AES-256-CTR and the SHA-256 checksum.
 - The secret is the `operator` file of the DKG and then the VRF seed ($178 + 32$ B at 2-of-3, $243 + 32$ B at 3-of-4). It never holds the MPC keys of a 3-of-4 ceremony. The clear fields are `pubkey`, `threshold`, `operators`, `index`, `vrf_root` and `vrf_slots` if the key has a VRF tree, `leaves` and `cache_checksum`.
-- The cache is an SSZ container: a header `{leaves: uint64, public_parameter: Bytes16, root: Bytes16}` of $40$ B, then for each key `{rows: Vector[Vector[Bytes16, 3], 64], commitment: Bytes16}` of $3{,}088$ B. It leaves out the Merkle levels. A load rebuilds them from the chain ends, checks the root against `pubkey` and the SHA-256 against `cache_checksum`, and then reads the rows of a key from the file when it signs.
+- `leaves` is the list of the ranges of the key, `[{"first": 0, "last": 7}, {"first": 16777316, "last": 16777323}]`.
+- The cache is an SSZ container `{header: Header, keys: List[Key, 2^31]}`. The header is `{ranges: List[Range, 16], public_parameter: Bytes16, root: Bytes16}` with `Range = {first: uint64, last: uint64}`, $8 + 36 + 16 r$ B with the offsets for $r$ ranges. Then come the keys, range by range, each `{rows: Vector[Vector[Bytes16, 3], 64], commitment: Bytes16}` of $3{,}088$ B; the key of a leaf is at its row among the leaves of the ranges. [`src/cache.rs`](src/cache.rs) gives the byte layout. It leaves out the Merkle levels. A load rebuilds them from the chain ends, checks the root against `pubkey` and the SHA-256 against `cache_checksum`, and then reads the rows of a key from the file when it signs.
+- **Earlier formats.** Keystores and caches from before the ranges still load: a keystore whose `leaves` is a count (`"leaves": 16`) reads as the prefix `[0, 15]`, with its 40-byte-header cache, which the loader tells apart by its bytes 4–8 (zero there, a nonzero offset in the new format). The keystore `version` stays $5$, the ERC-8519 version. `export` writes the new formats only; the public key of a prefix key does not change.
 
 Start an operator from its keystore in place of `--sk`. The leaf records go to `--data-dir`, which must survive restarts: a fresh data dir forgets which roots the operator acknowledged. An operator from a keystore runs no DKG.
 
@@ -137,6 +146,7 @@ A validator client signs through `tlxmss::signer::ThresholdSigner`, with no toki
 let key = KeyShare::from_keystore(&Keystore::read(path)?, &password, &cache)?;
 // `network` is any transport: `net::connect` over TCP, `net::memory(n)` in process, or `Network::new` over frame sinks.
 let signer = ThresholdSigner::new(key, &data_dir, network, Duration::from_secs(8))?;
+assert!(key.covers(leaf)); // key.ranges() lists the leaves of the key; any other leaf is refused
 let ticket = signer.submit(leaf, signing_root); // or submit_with_quorum(leaf, root, &quorum)
 // Later, on the client's own loop:
 match ticket.poll() {
@@ -146,6 +156,23 @@ match ticket.poll() {
     Some(Err(SignError::Timeout | SignError::Failed(_))) => {} // retry, maybe with another quorum
 }
 ```
+
+### Leaf layout of a distributed validator
+
+[`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically, under the id `dv-v1`. Each leaf signs once, so all operators must use the same layout, anchor epoch and inputs.
+
+| Leaves | Use |
+|---|---|
+| $0$ | the proof of possession (EIP-8483) |
+| $1$ to $2^8 - 1$ | reserved one-offs: preregistration, exits |
+| $A = 2^{24}$ onwards | the attestation of epoch $e$ at $A + (e - e_0)$ |
+| $C = 2^{30}$ to $2^{31} - 1$ | rare duties, 8 leaves per epoch from $C + 8 (e - e_0)$ |
+
+- $e_0$, `anchor_epoch`, is the epoch of the fork that brings post-quantum keys. It is a parameter: no epoch is set yet, and every cluster of a network must pass the same one. An epoch before it has no leaf.
+- `Layout::key_ranges(start, lifetime)` gives the three ranges of a key: the 256 reserved leaves, the attestation leaves of its epochs and the rare-duty leaves of its epochs. The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once.
+- `Layout::allocate` gives each rare duty `(epoch, kind, slot)` of an epoch its leaf: the duties sorted by epoch, kind (proposal, payload envelope, proposer preferences, PTC, aggregate) and slot, the $k$-th of an epoch at $C + 8 (e - e_0) + k$. Operators get the same leaves only from the same list, which charon's QBFT agrees on; the list of an epoch must be final before its first rare-duty signature. An epoch with more than 8 is refused.
+- **The budget.** One validator needs at most 5–6 rare-duty leaves in the worst realistic epoch: a proposal with its payload envelope and proposer preferences, one aggregate, one or two PTC attestations. Eight leave headroom for a second proposal. Aggregator selection must come from the VRF, not a leaf, and sync-committee messages need a region of their own if the fork keeps that committee.
+- **The cost.** Every epoch builds its 8 rare-duty leaves, used or not, so a key has $256 + 9 \times$ lifetime leaves. Three years (246,544 epochs) is 2,219,152 leaves, about $2^{21.1}$: 246,544 attestation leaves, 1,972,352 rare-duty leaves and 256 reserved ones. That is about 8.5 times the DKG traffic, time and cache of an attestation-only key. By the 2-of-3 figures below, roughly 2 TB sent per operator, a 6.9 GB cache and hours of ceremony on one host. A smaller or pooled rare-duty budget would cut this; the layout keeps the per-epoch budget for its determinism.
 
 ## Benchmark
 

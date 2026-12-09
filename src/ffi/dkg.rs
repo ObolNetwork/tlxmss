@@ -1,6 +1,6 @@
 //! The C ABI of one key ceremony over a transport of the host, which `include/tlxmss.h` declares.
 //!
-//! - [`tlxmss_dkg_new`] runs [`dkg::keygen`] for one operator on a runtime of its own, as `serve` runs a `Keygen`
+//! - [`tlxmss_dkg_new_ranges`] (and [`tlxmss_dkg_new`] for a prefix) runs [`dkg::keygen`] for one operator on a runtime of its own, as `serve` runs a `Keygen`
 //!   session: on the network of a session number, with the threshold of the request, after the shape and
 //!   acknowledgement-quorum checks, and only into a directory with no key.
 //! - The host moves the frames. Each frame to a peer goes out through the callback `send_cb`, from any thread of the
@@ -26,12 +26,13 @@ use tokio::runtime::{self, Runtime};
 use crate::dkg::mpc::LANES;
 use crate::dkg::mpc::reshare::Reshare;
 use crate::dkg::{self, BATCH_SIZE, Settings};
-use crate::ffi::{Error, FAILED, INVALID, PANIC, call, invalid, out, text};
+use crate::ffi::{Error, FAILED, INVALID, PANIC, TlxmssRange, call, invalid, out, text};
 use crate::keystore::Kdf;
 use crate::node::net::{FrameSink, Inbox, Network};
 use crate::node::serve::check_ack_quorum;
 use crate::node::store;
 use crate::prawns::Group;
+use crate::ranges::Ranges;
 use crate::signer;
 
 /// The ceremony is still running.
@@ -230,10 +231,9 @@ pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char
     }
 }
 
-/// Starts the ceremony of operator `id` of `n` for a `t`-of-`n` key of `leaves` keys, a power of two, with a VRF tree
-/// over `vrf_slots` slots (none at 0), in session `session` (at least 1, the same at all operators and new for each
-/// ceremony that the operators run on one transport). It writes the key share to `out_dir`, which must hold no key, and
-/// puts the handle in `*out`. `settings` may be null.
+/// Starts the ceremony of operator `id` of `n` for a `t`-of-`n` key of the first `leaves` keys, a power of two: the
+/// convenience of [`tlxmss_dkg_new_ranges`] for the prefix `[(0, leaves - 1)]`, whose ceremony and key keep the bytes of
+/// the time before the ranges.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_dkg_new(
     id: u32,
@@ -252,6 +252,74 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
+            if leaves == 0 || !leaves.is_power_of_two() {
+                return Err(invalid(&format!("the leaves {leaves} are not a power of two")));
+            }
+            let ranges = Ranges::prefix(leaves).map_err(|reason| invalid(&reason))?;
+            let settings = settings.as_ref();
+            new(
+                id, n, t, ranges, vrf_slots, session, out_dir, settings, send_cb, cb_ctx, out,
+            )
+        })
+    }
+}
+
+/// Starts the ceremony of operator `id` of `n` for a `t`-of-`n` key of the leaves `ranges` (`range_count` entries:
+/// sorted, disjoint, at most 16 after adjacent ones merge, at most 2^31 leaves in all), with a VRF tree over
+/// `vrf_slots` slots (none at 0), in session `session` (at least 1, the same at all operators and new for each
+/// ceremony that the operators run on one transport). All operators must pass the same ranges; the session round
+/// aborts otherwise. It writes the key share to `out_dir`, which must hold no key, and puts the handle in `*out`.
+/// `settings` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_dkg_new_ranges(
+    id: u32,
+    n: u32,
+    t: u32,
+    ranges: *const TlxmssRange,
+    range_count: usize,
+    vrf_slots: u32,
+    session: u32,
+    out_dir: *const c_char,
+    settings: *const TlxmssDkgSettings,
+    send_cb: Option<SendCallback>,
+    cb_ctx: *mut c_void,
+    out: *mut *mut TlxmssDkg,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            if ranges.is_null() || range_count == 0 {
+                return Err(invalid("the ranges are empty"));
+            }
+            let ranges = slice::from_raw_parts(ranges, range_count);
+            let ranges = Ranges::new(ranges.iter().map(|range| (range.first, range.last)).collect())
+                .map_err(|reason| invalid(&reason))?;
+            let settings = settings.as_ref();
+            new(
+                id, n, t, ranges, vrf_slots, session, out_dir, settings, send_cb, cb_ctx, out,
+            )
+        })
+    }
+}
+
+/// The body of [`tlxmss_dkg_new`] and [`tlxmss_dkg_new_ranges`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn new(
+    id: u32,
+    n: u32,
+    t: u32,
+    ranges: Ranges,
+    vrf_slots: u32,
+    session: u32,
+    out_dir: *const c_char,
+    settings: Option<&TlxmssDkgSettings>,
+    send_cb: Option<SendCallback>,
+    cb_ctx: *mut c_void,
+    out: *mut *mut TlxmssDkg,
+) -> Result<(), Error> {
+    unsafe {
+        {
             let dir = PathBuf::from(text(out_dir, "out_dir")?);
             let send = send_cb.ok_or_else(|| invalid("send_cb is null"))?;
             if out.is_null() {
@@ -264,16 +332,13 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
             if session == 0 {
                 return Err(invalid("session 0 carries the announcements of serve; start at 1"));
             }
-            if leaves == 0 || !leaves.is_power_of_two() {
-                return Err(invalid(&format!("the leaves {leaves} are not a power of two")));
-            }
             // The checks of `Server::run` before a key ceremony.
             let group = Group::shape(n, t).map_err(|reason| invalid(&reason))?;
             check_ack_quorum(n, group.t, None).map_err(|reason| invalid(&reason))?;
             if store::key_exists(&dir) {
                 return Err(Error(INVALID, format!("{} holds a key", dir.display())));
             }
-            let (settings, threads) = ceremony_settings(settings.as_ref(), group.t)?;
+            let (settings, threads) = ceremony_settings(settings, group.t)?;
             parallel::init();
             let sinks: Vec<Option<Arc<HostSink>>> = (0..n)
                 .map(|j| {
@@ -304,7 +369,7 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
                 let (shared, network) = (shared.clone(), network.session(session));
                 runtime.spawn(async move {
                     let mut rng = StdRng::from_os_rng();
-                    let keygen = dkg::keygen(&dir, &network, leaves, vrf_slots, &settings, &mut rng);
+                    let keygen = dkg::keygen(&dir, &network, &ranges, vrf_slots, &settings, &mut rng);
                     let outcome = match AssertUnwindSafe(keygen).catch_unwind().await {
                         Ok(Ok(reply)) => Ok(reply),
                         Ok(Err(reason)) => Err((FAILED, reason)),
@@ -325,7 +390,7 @@ pub unsafe extern "C" fn tlxmss_dkg_new(
                 runtime: Some(runtime),
             }));
             Ok(())
-        })
+        }
     }
 }
 
@@ -536,9 +601,12 @@ mod tests {
     use ::lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
 
     use crate::ffi::dkg::*;
-    use crate::ffi::{FAILED, INVALID, OK};
+    use crate::ffi::{
+        BUFFER, FAILED, INVALID, OK, REFUSED, tlxmss_round1_share, tlxmss_signer_free, tlxmss_signer_info,
+        tlxmss_signer_open, tlxmss_signer_ranges,
+    };
     use crate::node::store::tests::{TempDir, temp_dir, temp_dirs};
-    use crate::steps::Signer;
+    use crate::steps::{Signer, StepError};
     use crate::wots::Digest;
 
     /// A host that wires the handles of one process to each other through their callbacks, as a transport would.
@@ -598,8 +666,17 @@ mod tests {
     }
 
     impl Ceremony {
-        /// Starts the ceremonies of `n` operators at `t`, one handle each.
-        fn start(n: usize, t: usize, leaves: u32, vrf_slots: u32, settings: TlxmssDkgSettings) -> Ceremony {
+        /// Starts the ceremonies of `n` operators at `t`, one handle each, through `tlxmss_dkg_new` for a power-of-two
+        /// prefix and `tlxmss_dkg_new_ranges` for other ranges.
+        fn start(n: usize, t: usize, ranges: &[(u32, u32)], vrf_slots: u32, settings: TlxmssDkgSettings) -> Ceremony {
+            let prefix = match ranges {
+                [(0, last)] if (last + 1).is_power_of_two() => Some(last + 1),
+                _ => None,
+            };
+            let ranges: Vec<TlxmssRange> = ranges
+                .iter()
+                .map(|&(first, last)| TlxmssRange { first, last })
+                .collect();
             let hub = Arc::new(Hub {
                 slots: (0..n).map(|_| RwLock::new(0)).collect(),
                 started: (Mutex::new(false), Condvar::new()),
@@ -618,22 +695,41 @@ mod tests {
                     [0u8; 256],
                 );
                 let ctx = &contexts[id] as *const Context as *mut c_void;
+                let (id32, n32, t32, err_ptr) = (id as u32, n as u32, t as u32, err.as_mut_ptr() as *mut c_char);
                 let code = unsafe {
-                    tlxmss_dkg_new(
-                        id as u32,
-                        n as u32,
-                        t as u32,
-                        leaves,
-                        vrf_slots,
-                        1,
-                        dir.as_ptr(),
-                        &settings,
-                        Some(send),
-                        ctx,
-                        &mut handle,
-                        err.as_mut_ptr() as *mut c_char,
-                        err.len(),
-                    )
+                    match prefix {
+                        Some(leaves) => tlxmss_dkg_new(
+                            id32,
+                            n32,
+                            t32,
+                            leaves,
+                            vrf_slots,
+                            1,
+                            dir.as_ptr(),
+                            &settings,
+                            Some(send),
+                            ctx,
+                            &mut handle,
+                            err_ptr,
+                            err.len(),
+                        ),
+                        None => tlxmss_dkg_new_ranges(
+                            id32,
+                            n32,
+                            t32,
+                            ranges.as_ptr(),
+                            ranges.len(),
+                            vrf_slots,
+                            1,
+                            dir.as_ptr(),
+                            &settings,
+                            Some(send),
+                            ctx,
+                            &mut handle,
+                            err_ptr,
+                            err.len(),
+                        ),
+                    }
                 };
                 assert_eq!(code, OK, "{}", error_text(&err));
                 *hub.slots[id].write().unwrap() = handle as usize;
@@ -741,7 +837,7 @@ mod tests {
 
     /// Runs a ceremony of 16 keys through the handles, exports each share and signs with the quorums.
     fn a_ceremony_through_callbacks_gives_keys_that_sign(n: usize, t: usize, quorums: &[&[usize]]) {
-        let ceremony = Ceremony::start(n, t, 16, 16, test_settings(0));
+        let ceremony = Ceremony::start(n, t, &[(0, 15)], 16, test_settings(0));
         let results: Vec<_> = (0..n).map(|id| ceremony.wait(id)).collect();
         for (code, result, err) in &results {
             assert_eq!((*code, result.status), (OK, DONE), "{err}");
@@ -794,10 +890,144 @@ mod tests {
         a_ceremony_through_callbacks_gives_keys_that_sign(4, 3, &[&[0, 1, 2], &[1, 2, 3], &[0, 1, 3]]);
     }
 
+    /// A 2-of-3 ceremony of three ranges of 4 leaves through `tlxmss_dkg_new_ranges`: the keys sign at a leaf of each
+    /// range, refuse a leaf in a gap, and `tlxmss_signer_ranges` gives the ranges.
+    #[test]
+    fn a_ceremony_of_several_ranges_through_callbacks_gives_keys_that_sign_in_each_range() {
+        let ranges = [(0, 3), ((1 << 24) + 100, (1 << 24) + 103), (1 << 30, (1 << 30) + 3)];
+        let ceremony = Ceremony::start(3, 2, &ranges, 0, test_settings(0));
+        let results: Vec<_> = (0..3).map(|id| ceremony.wait(id)).collect();
+        for (code, result, err) in &results {
+            assert_eq!(
+                (*code, result.status, result.public_key),
+                (OK, DONE, results[0].1.public_key),
+                "{err}"
+            );
+        }
+        // 12 keys of 64 chains in batches of 128 chains, then one commitment batch.
+        assert_eq!(ceremony.stats(0).batches_total, 7);
+        let out = temp_dir();
+        let exported: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = out.join(format!("export{id}"));
+                fs::create_dir(&dir).unwrap();
+                export(&ceremony.dirs[id].join("op"), &dir)
+            })
+            .collect();
+        let signers: Vec<Signer> = exported
+            .iter()
+            .enumerate()
+            .map(|(id, (keystore, cache, _))| {
+                Signer::open(keystore, "pq", cache, &out.join(format!("records{id}"))).unwrap()
+            })
+            .collect();
+        let public_key = results[0].1.public_key;
+        for (leaf, quorum) in [(1, [0, 1]), ((1 << 24) + 103, [1, 2]), (1 << 30, [0, 2])] {
+            let message = [leaf as u8 ^ 0x5a; 32];
+            let signature = sign(&signers, leaf, &message, &quorum);
+            assert_eq!(signature[..4], leaf.to_le_bytes());
+            assert!(upstream_verify(&public_key, &message, &signature));
+        }
+        for gap in [4, (1 << 24) + 99, (1 << 24) + 104, (1 << 30) + 4] {
+            let refused = signers[0].round1_share(gap, &[0, 1], &[7; 32]);
+            assert_eq!(refused, Err(StepError::Refused(format!("leaf {gap} has no key"))));
+        }
+        // The C ABI gives the ranges of the key, and the count of its leaves.
+        let text = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
+        let (keystore, cache, _) = &exported[0];
+        let (keystore, cache, records) = (text(keystore), text(cache), text(&out.join("records-c")));
+        let password = CString::new("pq").unwrap();
+        let mut handle = null_mut();
+        let code = unsafe {
+            tlxmss_signer_open(
+                keystore.as_ptr(),
+                password.as_ptr(),
+                cache.as_ptr(),
+                records.as_ptr(),
+                &mut handle,
+                null_mut(),
+                0,
+            )
+        };
+        assert_eq!(code, OK);
+        let (mut held, mut len) = ([TlxmssRange { first: 9, last: 9 }; 16], 0);
+        assert_eq!(
+            unsafe { tlxmss_signer_ranges(handle, held.as_mut_ptr(), 2, &mut len, null_mut(), 0) },
+            BUFFER
+        );
+        assert_eq!(len, 3);
+        assert_eq!(
+            unsafe { tlxmss_signer_ranges(handle, held.as_mut_ptr(), 16, &mut len, null_mut(), 0) },
+            OK
+        );
+        let held: Vec<(u32, u32)> = held[..len].iter().map(|range| (range.first, range.last)).collect();
+        assert_eq!(held, ranges);
+        let (mut id, mut threshold, mut operators, mut leaves, mut pk) = (0, 0, 0, 0, [0; 32]);
+        let code = unsafe {
+            tlxmss_signer_info(
+                handle,
+                &mut id,
+                &mut threshold,
+                &mut operators,
+                &mut leaves,
+                pk.as_mut_ptr(),
+                null_mut(),
+                0,
+            )
+        };
+        assert_eq!((code, threshold, operators, leaves, pk), (OK, 2, 3, 12, public_key));
+        let mut share = [0; 16];
+        let quorum = [0u32, 1];
+        let code = unsafe {
+            tlxmss_round1_share(
+                handle,
+                4,
+                quorum.as_ptr(),
+                2,
+                [7; 32].as_ptr(),
+                share.as_mut_ptr(),
+                null_mut(),
+                0,
+            )
+        };
+        assert_eq!(code, REFUSED);
+        unsafe { tlxmss_signer_free(handle) };
+    }
+
+    /// Ranges that overlap are refused before any ceremony starts.
+    #[test]
+    fn overlapping_ranges_are_refused() {
+        let ranges = [TlxmssRange { first: 0, last: 7 }, TlxmssRange { first: 7, last: 9 }];
+        let (dir, mut handle, mut err) = (temp_dir(), null_mut(), [0u8; 256]);
+        let dir = CString::new(dir.join("op").to_str().unwrap()).unwrap();
+        let code = unsafe {
+            tlxmss_dkg_new_ranges(
+                0,
+                3,
+                2,
+                ranges.as_ptr(),
+                2,
+                0,
+                1,
+                dir.as_ptr(),
+                null(),
+                Some(send),
+                null_mut(),
+                &mut handle,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        assert_eq!(
+            (code, error_text(&err).as_str()),
+            (INVALID, "the ranges [0, 7] and [7, 9] overlap")
+        );
+    }
+
     #[test]
     fn a_peer_that_goes_mid_ceremony_fails_it_at_the_others_and_leaves_no_key() {
         // Small batches, so the tree runs long enough to lose operator 2 in it.
-        let ceremony = Ceremony::start(3, 2, 64, 0, test_settings(4));
+        let ceremony = Ceremony::start(3, 2, &[(0, 63)], 0, test_settings(4));
         while ceremony.stats(0).batches_done == 0 {
             assert_eq!(ceremony.stats(0).status, RUNNING);
             thread::sleep(Duration::from_millis(5));

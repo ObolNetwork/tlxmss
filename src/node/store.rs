@@ -14,6 +14,7 @@ use std::sync::{LazyLock, Mutex};
 use zeroize::Zeroizing;
 
 use crate::prawns::{ChainRow, Group, Key, Operator};
+use crate::ranges::{self, Ranges, Spans};
 use crate::wots::{Digest, LOG_LIFETIME, V};
 
 /// The folder of the signing setup.
@@ -202,9 +203,11 @@ pub fn read_pk(dir: &Path) -> Vec<u8> {
     fs::read(prawns(dir, "pk")).unwrap()
 }
 
-pub fn write_tree(dir: &Path, tree: &[u8]) {
+/// Writes the leaves of the key to the `ranges` file, then its tree.
+pub fn write_tree(dir: &Path, ranges: &Ranges, tree: &[u8]) {
     let file = tree_file(dir);
     create_folder(&file);
+    fs::write(prawns(dir, "ranges"), ranges.bytes()).unwrap();
     fs::write(file, tree).unwrap();
 }
 
@@ -305,17 +308,20 @@ fn link_new(dir: &Path, name: &str, path: &Path, message: &[u8]) -> bool {
     }
 }
 
-/// The file of a tree holds its Merkle levels from the leaves to the root, as `wots::levels` gives them. The rows of
-/// its chains and the commitments of its keys follow.
+/// The file of a tree holds its Merkle levels from the leaves to the root, as [`wots::Levels`] gives them: the nodes of
+/// the runs of [`Ranges::spans`], level by level. The rows of its chains and the commitments of its keys follow, in the
+/// order of [`Ranges::leaves`].
+///
+/// The `ranges` file beside it holds the leaves of the key ([`Ranges::bytes`]). A key share of the time before the
+/// ranges has no such file: its tree is the prefix of a power of two, whose count follows from the size of the file.
+///
+/// [`wots::Levels`]: crate::wots::Levels
 pub struct Tree {
     file: File,
-    /// The count of the keys of the tree, from the size of the file.
-    pub keys: usize,
-}
-
-/// The count of the nodes of the levels below `level` in a tree with `keys` keys.
-fn nodes_below(keys: usize, level: usize) -> usize {
-    (0..level).map(|level| (keys >> level).max(2)).sum()
+    pub ranges: Ranges,
+    spans: Spans,
+    /// The offset of the first node of each level.
+    levels: Vec<usize>,
 }
 
 impl Tree {
@@ -329,18 +335,55 @@ impl Tree {
     pub fn open(dir: &Path) -> Tree {
         let path = tree_file(dir);
         let file = File::open(&path).unwrap();
-        let size = |keys: usize| (Tree::rows_offset(keys) + (48 * V + 16) * keys) as u64;
         let length = file.metadata().unwrap().len();
-        let keys = (0..LOG_LIFETIME)
-            .map(|level| 1 << level)
-            .find(|&keys| size(keys) == length);
-        let keys = keys.unwrap_or_else(|| panic!("the file {} is not complete", path.display()));
-        Tree { file, keys }
+        let ranges = match fs::read(prawns(dir, "ranges")) {
+            Ok(bytes) => Ranges::parse(&bytes).unwrap_or_else(|error| panic!("{}: {error}", dir.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => (0..LOG_LIFETIME)
+                .map(|level| Ranges::prefix(1 << level).unwrap())
+                .find(|ranges| Tree::layout(ranges).2 == length)
+                .unwrap_or_else(|| panic!("the file {} is not complete", path.display())),
+            Err(error) => panic!("{}: {error}", dir.display()),
+        };
+        let (spans, levels, size) = Tree::layout(&ranges);
+        if size != length {
+            panic!("the file {} is not complete", path.display());
+        }
+        Tree {
+            file,
+            ranges,
+            spans,
+            levels,
+        }
     }
 
-    /// The offset of the rows in the file of a tree with `keys` keys, after its nodes and its root.
-    fn rows_offset(keys: usize) -> usize {
-        16 * (nodes_below(keys, LOG_LIFETIME) + 1)
+    /// The runs of the levels, the offset of each level and of the root, and the size of the file of the key `ranges`.
+    fn layout(ranges: &Ranges) -> (Spans, Vec<usize>, u64) {
+        let spans = ranges.spans();
+        let mut levels = Vec::with_capacity(spans.len());
+        let mut offset = 0;
+        for span in &spans {
+            levels.push(offset);
+            offset += 16 * ranges::count(span);
+        }
+        let size = offset as u64 + (48 * V as u64 + 16) * ranges.count();
+        (spans, levels, size)
+    }
+
+    /// The offset of the rows, after the nodes and the root.
+    fn rows_offset(&self) -> usize {
+        self.levels[LOG_LIFETIME] + 16
+    }
+
+    /// The count of the keys of the tree.
+    pub fn keys(&self) -> usize {
+        self.ranges.count() as usize
+    }
+
+    /// The row of `leaf`, which the key must cover.
+    fn row(&self, leaf: u32) -> usize {
+        self.ranges
+            .offset(leaf)
+            .unwrap_or_else(|| panic!("leaf {leaf} has no key"))
     }
 
     fn read(&self, offset: usize, length: usize) -> Vec<u8> {
@@ -350,24 +393,28 @@ impl Tree {
     }
 
     pub fn root(&self) -> Digest {
-        self.read(Tree::rows_offset(self.keys) - 16, 16).try_into().unwrap()
+        self.read(self.levels[LOG_LIFETIME], 16).try_into().unwrap()
     }
 
-    pub fn path(&self, leaf: usize) -> Vec<u8> {
+    pub fn path(&self, leaf: u32) -> Vec<u8> {
+        self.row(leaf);
         (0..LOG_LIFETIME)
-            .flat_map(|level| self.read(16 * (nodes_below(self.keys, level) + ((leaf >> level) ^ 1)), 16))
+            .flat_map(|level| {
+                let position = ranges::offset(&self.spans[level], (leaf >> level) ^ 1).unwrap();
+                self.read(self.levels[level] + 16 * position, 16)
+            })
             .collect()
     }
 
-    pub fn cpk(&self, leaf: usize) -> Vec<ChainRow> {
-        self.read(Tree::rows_offset(self.keys) + 48 * V * leaf, 48 * V)
+    pub fn cpk(&self, leaf: u32) -> Vec<ChainRow> {
+        self.read(self.rows_offset() + 48 * V * self.row(leaf), 48 * V)
             .chunks(48)
             .map(|row| digests(row).try_into().unwrap())
             .collect()
     }
 
-    pub fn commitment(&self, leaf: usize) -> Digest {
-        let offset = Tree::rows_offset(self.keys) + 48 * V * self.keys + 16 * leaf;
+    pub fn commitment(&self, leaf: u32) -> Digest {
+        let offset = self.rows_offset() + 48 * V * self.keys() + 16 * self.row(leaf);
         self.read(offset, 16).try_into().unwrap()
     }
 }
@@ -453,23 +500,38 @@ pub mod tests {
     fn the_file_of_a_tree_gives_the_root_and_the_path_the_rows_and_the_commitment_of_each_of_its_keys() {
         let dir = temp_dir();
         let rng = &mut StdRng::from_os_rng();
-        for keys in [1, 2, 8] {
+        let cases = [
+            vec![(0, 0)],
+            vec![(0, 1)],
+            vec![(0, 7)],
+            vec![(0, 7), ((1 << 24) + 100, (1 << 24) + 107), (1 << 30, (1 << 30) + 7)],
+            vec![(3, 5), (u32::MAX, u32::MAX)],
+        ];
+        for case in cases {
+            let ranges = Ranges::new(case).unwrap();
+            let keys = ranges.count() as usize;
             let mut random = |count: usize| -> Vec<Digest> { (0..count).map(|_| rng.random()).collect() };
             let (leaves, commitments) = (random(keys), random(keys));
-            let levels = wots::levels(&[9; 16], leaves);
+            let levels = wots::Levels::new(&[9; 16], &ranges, leaves);
             let cpk: Vec<ChainRow> = (0..V * keys).map(|_| rng.random()).collect();
-            write_tree(&dir, &Tree::bytes(&levels, &cpk, &commitments));
+            write_tree(&dir, &ranges, &Tree::bytes(&levels.nodes, &cpk, &commitments));
             let tree = Tree::open(&dir);
-            assert_eq!((tree.keys, tree.root()), (keys, levels[LOG_LIFETIME][0]));
-            for leaf in 0..keys {
-                assert_eq!(tree.path(leaf), wots::path(&levels, leaf));
-                assert_eq!(tree.cpk(leaf), cpk[V * leaf..V * (leaf + 1)]);
-                assert_eq!(tree.commitment(leaf), commitments[leaf]);
+            assert_eq!((&tree.ranges, tree.root()), (&ranges, levels.root()));
+            for (k, leaf) in ranges.leaves().enumerate() {
+                assert_eq!(tree.path(leaf), levels.path(leaf));
+                assert_eq!(tree.cpk(leaf), cpk[V * k..V * (k + 1)]);
+                assert_eq!(tree.commitment(leaf), commitments[k]);
+            }
+            // The file of a power-of-two prefix is that of the first keys, which also opens with no ranges file.
+            if let Some(count) = ranges.power_of_two_prefix() {
+                assert!(levels.nodes == wots::levels(&[9; 16], levels.nodes[0][..count as usize].to_vec()));
+                fs::remove_file(prawns(&dir, "ranges")).unwrap();
+                assert_eq!(Tree::open(&dir).ranges, ranges);
             }
         }
         // A file of another size is not complete.
         let bytes = fs::read(tree_file(&dir)).unwrap();
-        write_tree(&dir, &bytes[..bytes.len() - 1]);
+        fs::write(tree_file(&dir), &bytes[..bytes.len() - 1]).unwrap();
         assert!(panic::catch_unwind(|| Tree::open(&dir)).is_err());
     }
 }

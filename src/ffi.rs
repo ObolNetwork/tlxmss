@@ -155,7 +155,8 @@ pub unsafe extern "C" fn tlxmss_signer_free(signer: *mut TlxmssSigner) {
     }
 }
 
-/// The operator number, the threshold, the count of operators and of leaves, and the 32-byte public key.
+/// The operator number, the threshold, the count of operators and of leaves (of all ranges, [`tlxmss_signer_ranges`]),
+/// and the 32-byte public key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_info(
     signer: *const TlxmssSigner,
@@ -178,6 +179,51 @@ pub unsafe extern "C" fn tlxmss_signer_info(
             *operators = key.operators() as u32;
             *leaves = key.leaves() as u32;
             out(public_key, 32, "public_key")?.copy_from_slice(&key.public_key());
+            Ok(())
+        })
+    }
+}
+
+/// A range of leaves, inclusive, as `include/tlxmss.h` declares it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TlxmssRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+/// The ranges of leaves of the key, in canonical order: `*len` gets their count, at most 16, and `ranges` of `cap`
+/// entries gets them. [`BUFFER`] if `cap` is too small, with `*len` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_ranges(
+    signer: *const TlxmssSigner,
+    ranges: *mut TlxmssRange,
+    cap: usize,
+    len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let key = handle(signer)?.key();
+            if len.is_null() {
+                return Err(invalid("len is null"));
+            }
+            let held = key.ranges().as_slice();
+            *len = held.len();
+            if cap < held.len() {
+                return Err(Error(
+                    BUFFER,
+                    format!("the key has {} ranges, the buffer {cap}", held.len()),
+                ));
+            }
+            if ranges.is_null() {
+                return Err(invalid("ranges is null"));
+            }
+            let out = slice::from_raw_parts_mut(ranges, held.len());
+            for (out, &(first, last)) in out.iter_mut().zip(held) {
+                *out = TlxmssRange { first, last };
+            }
             Ok(())
         })
     }

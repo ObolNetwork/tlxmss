@@ -4,7 +4,7 @@
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
 > [!NOTE]
-> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over its first $2^k$ keys with public surrogates (Section 3.1), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates ([`dkg.md`](dkg.md) Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
 
 This note gives the signing protocol. It needs no MPC. It uses the threshold PRF of [BBDLN26](https://eprint.iacr.org/2026/2142) and the outputs of the key generation in [`dkg.md`](dkg.md).
 

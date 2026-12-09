@@ -13,6 +13,7 @@ use tlxmss::dkg::{BATCH_SIZE, Settings};
 use tlxmss::keystore::{Kdf, Keystore};
 use tlxmss::node::serve::{KeySource, Session};
 use tlxmss::node::{net, serve};
+use tlxmss::ranges::Ranges;
 use tlxmss::signer::{self, KeyShare};
 use tlxmss::wots;
 use tokio::net::TcpStream;
@@ -119,15 +120,23 @@ enum Command {
         #[arg(long, value_enum, default_value_t = KdfName::Scrypt, help = "The key derivation of the keystore")]
         kdf: KdfName,
     },
-    #[command(about = "Generates the key and its tree of the first keys, and prints the public key")]
+    #[command(about = "Generates the key and its tree of the given leaves, and prints the public key")]
     Dkg {
         #[arg(long, help = "The admin host:port of an operator")]
         admin: String,
         #[arg(
             long,
+            required_unless_present = "range",
+            conflicts_with = "range",
             help = "The count of the first keys of the tree of height 32 that the ceremony generates, a power of two up to 2^31"
         )]
-        leaves: u32,
+        leaves: Option<u32>,
+        #[arg(
+            long,
+            value_parser = parse_range,
+            help = "A range FIRST-LAST of leaves of the key, inclusive; repeat for several ranges (at most 16, 2^31 leaves in all)"
+        )]
+        range: Vec<(u32, u32)>,
         #[arg(
             long,
             default_value_t = 0,
@@ -264,11 +273,17 @@ async fn main() {
         Command::Dkg {
             admin,
             leaves,
+            range,
             vrf_slots,
             threshold,
         } => {
+            let ranges = match leaves {
+                Some(leaves) if !leaves.is_power_of_two() => Err(format!("the leaves {leaves} are not a power of two")),
+                Some(leaves) => Ranges::prefix(leaves),
+                None => Ranges::new(range),
+            };
             let session = Session::Keygen {
-                leaves,
+                ranges: ranges.unwrap_or_else(fail),
                 vrf_slots,
                 threshold,
             };
@@ -342,6 +357,13 @@ impl FromStr for Hex {
     fn from_str(text: &str) -> Result<Hex, hex::FromHexError> {
         hex::decode(text.strip_prefix("0x").unwrap_or(text)).map(Hex)
     }
+}
+
+/// A range `FIRST-LAST` of leaves, inclusive.
+fn parse_range(text: &str) -> Result<(u32, u32), String> {
+    let (first, last) = text.split_once('-').ok_or("a range is FIRST-LAST")?;
+    let number = |text: &str| text.trim().parse::<u32>().map_err(|error| format!("{text}: {error}"));
+    Ok((number(first)?, number(last)?))
 }
 
 fn parse_batch_size(text: &str) -> Result<usize, String> {
