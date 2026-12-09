@@ -186,13 +186,18 @@ impl Region {
         }
     }
 
-    /// The state with the base raised to `floor` and the fence installed, `None` if it is already so.
+    /// The state with the base raised to `floor` and the fence installed, `None` if it is already so. A last
+    /// `(leaf, root)` below the floor is forgotten: the floor closes every leaf below it, a re-sign too.
     fn raise(&self, floor: u32) -> Option<Region> {
-        if floor <= self.base && !self.pending {
+        let below = self.last_signed.is_some_and(|(leaf, _)| leaf < floor);
+        if floor <= self.base && !self.pending && !below {
             return None;
         }
         let mut next = self.clone();
         next.pending = false;
+        if below {
+            next.last_signed = None;
+        }
         if floor > self.base {
             next.slide(u64::from(floor - self.base));
         }
@@ -443,8 +448,8 @@ impl LeafGuard {
         Ok(())
     }
 
-    /// Raises the base of the range of `floor` to `floor`, durably: the leaves below it are closed, as after a fresh
-    /// start from a floor. It never lowers a base. On a pending range it is the recovery fence: the range takes
+    /// Raises the base of the range of `floor` to `floor`, durably: the leaves below it are closed, the last signed
+    /// leaf too if it is below, as after a fresh start from a floor. It never lowers a base. On a pending range it is the recovery fence: the range takes
     /// both rounds again once it returns.
     pub fn raise_floor(&self, floor: u32) -> Result<(), String> {
         let mut region = self.region(floor)?.lock().unwrap();
@@ -818,6 +823,34 @@ mod tests {
         assert!(guard.acquire(A + 20, &[2; 32]).is_err());
         assert!(guard.check_open(A + 20).is_err());
         guard.acquire(A + 21, &[2; 32]).unwrap();
+    }
+
+    #[test]
+    fn a_fence_above_the_last_signed_leaf_of_a_restored_record_closes_it_in_both_rounds() {
+        let dir = provisioned();
+        let guard = open(&dir, Mode::Resume).unwrap();
+        guard.acquire(A + 20, &[1; 32]).unwrap();
+        drop(guard);
+        let snapshot = temp_dir();
+        for entry in std::fs::read_dir(&*dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), snapshot.join(entry.file_name())).unwrap();
+        }
+        let guard = open(&snapshot, Mode::Recover).unwrap();
+        assert_eq!(guard.state(A).unwrap().last_signed, Some((A + 20, [1; 32])));
+        guard.raise_floor(A + 21).unwrap();
+        assert_eq!(guard.state(A).unwrap().last_signed, None);
+        assert!(guard.check_open(A + 20).unwrap_err().contains("below the window"));
+        assert!(
+            guard
+                .acquire(A + 20, &[1; 32])
+                .unwrap_err()
+                .contains("below the window")
+        );
+        guard.acquire(A + 21, &[1; 32]).unwrap();
+        // A floor at or below the last signed leaf keeps it, so its identical re-sign stays allowed.
+        guard.raise_floor(A + 21).unwrap();
+        guard.acquire(A + 21, &[1; 32]).unwrap();
     }
 
     #[test]
