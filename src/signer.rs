@@ -36,7 +36,7 @@ pub(crate) enum PublicTree {
 
 /// The methods that take a leaf need one that the key covers, [`KeyShare::covers`].
 impl PublicTree {
-    fn ranges(&self) -> &Ranges {
+    pub(crate) fn ranges(&self) -> &Ranges {
         match self {
             PublicTree::File(tree) => &tree.ranges,
             PublicTree::Cache(cache) => &cache.ranges,

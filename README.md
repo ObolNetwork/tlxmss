@@ -157,6 +157,17 @@ match ticket.poll() {
 }
 ```
 
+A consensus-driven client drives the rounds itself with the stateless steps of [`src/steps.rs`](src/steps.rs) (C ABI: [`include/tlxmss.h`](include/tlxmss.h)). The two roles hold different data:
+
+- **`steps::Signer`** (`tlxmss_signer_open`): the key share, opened from the keystore with its password, and the leaf records. It makes the round-1 and round-2 parts.
+- **`steps::Combiner`** (`tlxmss_combiner_open`): public data only, from the public cache and the clear fields of a keystore (`pubkey`, `threshold`, `operators`, `leaves`, `cache_checksum`). It takes no password and never reads `crypto`, so a keystore with `crypto` removed works as well. It checks ρ against `c_e`, combines the parts of both rounds of any quorum and verifies the signature, with the same results as a signer's own combine. A DV client that sits between validator clients and their peers combines with it and holds no key material.
+
+```rust
+let combiner = Combiner::open(&public_json, &cache)?; // a keystore, or one without `crypto`
+let rho = combiner.combine_round1(leaf, &quorum, &round1_parts)?; // checked against c_e
+let signature = combiner.combine_round2(leaf, &root, &quorum, &rho, &round2_parts)?; // verified
+```
+
 ### Leaf layout of a distributed validator
 
 [`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically, under the id `dv-v1` (the numbers may change in a later version). Each leaf signs once, so all operators must use the same layout, parameters and inputs.

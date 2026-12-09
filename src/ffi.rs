@@ -13,9 +13,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
 
-use crate::steps::{Signer, StepError};
+use crate::steps::{Combiner, Public, Signer, StepError};
 
 pub mod dkg;
+use crate::ranges::Ranges;
 use crate::wots::{self, Digest};
 
 pub const OK: i32 = 0;
@@ -34,6 +35,9 @@ pub const PANIC: i32 = 6;
 
 /// The opaque handle of a [`Signer`].
 pub struct TlxmssSigner(Signer);
+
+/// The opaque handle of a [`Combiner`]: public data only, no key share.
+pub struct TlxmssCombiner(Combiner);
 
 struct Error(i32, String);
 
@@ -111,6 +115,13 @@ unsafe fn handle<'a>(signer: *const TlxmssSigner) -> Result<&'a Signer, Error> {
     match signer.is_null() {
         true => Err(invalid("the signer is null")),
         false => Ok(unsafe { &(*signer).0 }),
+    }
+}
+
+unsafe fn combiner<'a>(combiner: *const TlxmssCombiner) -> Result<&'a Combiner, Error> {
+    match combiner.is_null() {
+        true => Err(invalid("the combiner is null")),
+        false => Ok(unsafe { &(*combiner).0 }),
     }
 }
 
@@ -205,26 +216,7 @@ pub unsafe extern "C" fn tlxmss_signer_ranges(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let key = handle(signer)?.key();
-            if len.is_null() {
-                return Err(invalid("len is null"));
-            }
-            let held = key.ranges().as_slice();
-            *len = held.len();
-            if cap < held.len() {
-                return Err(Error(
-                    BUFFER,
-                    format!("the key has {} ranges, the buffer {cap}", held.len()),
-                ));
-            }
-            if ranges.is_null() {
-                return Err(invalid("ranges is null"));
-            }
-            let out = slice::from_raw_parts_mut(ranges, held.len());
-            for (out, &(first, last)) in out.iter_mut().zip(held) {
-                *out = TlxmssRange { first, last };
-            }
-            Ok(())
+            write_ranges(handle(signer)?.key().ranges(), ranges, cap, len)
         })
     }
 }
@@ -267,15 +259,7 @@ pub unsafe extern "C" fn tlxmss_combine_round1(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let signer = handle(signer)?;
-            let quorum = quorum(quorum_ids, quorum_len)?;
-            let shares: Vec<Digest> = bytes(shares, 16 * quorum.len(), "shares")?
-                .chunks(16)
-                .map(|share| share.try_into().unwrap())
-                .collect();
-            let value = signer.combine_round1(leaf, &quorum, &shares)?;
-            out(rho, 16, "rho")?.copy_from_slice(&value);
-            Ok(())
+            combine_round1(handle(signer)?.public(), leaf, quorum_ids, quorum_len, shares, rho)
         })
     }
 }
@@ -333,17 +317,226 @@ pub unsafe extern "C" fn tlxmss_combine_round2(
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            let signer = handle(signer)?;
-            let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
-            let quorum = quorum(quorum_ids, quorum_len)?;
-            let all = bytes(shares, share_len * quorum.len(), "shares")?;
-            let shares: Vec<&[u8]> = match share_len {
-                0 => vec![&[][..]; quorum.len()],
-                _ => all.chunks(share_len).collect(),
-            };
-            let value = signer.combine_round2(leaf, &root, &quorum, &rho, &shares)?;
-            out(signature, lean_xmss::SIG_SIZE, "signature")?.copy_from_slice(&value);
+            let public = handle(signer)?.public();
+            combine_round2(
+                public, leaf, root, quorum_ids, quorum_len, rho, shares, share_len, signature,
+            )
+        })
+    }
+}
+
+/// Writes `held` to `ranges` of `cap` entries, and their count to `*len`.
+unsafe fn write_ranges(held: &Ranges, ranges: *mut TlxmssRange, cap: usize, len: *mut usize) -> Result<(), Error> {
+    if len.is_null() {
+        return Err(invalid("len is null"));
+    }
+    let held = held.as_slice();
+    unsafe { *len = held.len() };
+    if cap < held.len() {
+        return Err(Error(
+            BUFFER,
+            format!("the key has {} ranges, the buffer {cap}", held.len()),
+        ));
+    }
+    if ranges.is_null() {
+        return Err(invalid("ranges is null"));
+    }
+    let out = unsafe { slice::from_raw_parts_mut(ranges, held.len()) };
+    for (out, &(first, last)) in out.iter_mut().zip(held) {
+        *out = TlxmssRange { first, last };
+    }
+    Ok(())
+}
+
+/// The body of [`tlxmss_combine_round1`] and [`tlxmss_combiner_combine_round1`].
+unsafe fn combine_round1(
+    public: Public,
+    leaf: u32,
+    quorum_ids: *const u32,
+    quorum_len: usize,
+    shares: *const u8,
+    rho: *mut u8,
+) -> Result<(), Error> {
+    unsafe {
+        let quorum = quorum(quorum_ids, quorum_len)?;
+        let shares: Vec<Digest> = bytes(shares, 16 * quorum.len(), "shares")?
+            .chunks(16)
+            .map(|share| share.try_into().unwrap())
+            .collect();
+        let value = public.combine_round1(leaf, &quorum, &shares)?;
+        out(rho, 16, "rho")?.copy_from_slice(&value);
+        Ok(())
+    }
+}
+
+/// The body of [`tlxmss_combine_round2`] and [`tlxmss_combiner_combine_round2`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn combine_round2(
+    public: Public,
+    leaf: u32,
+    root: *const u8,
+    quorum_ids: *const u32,
+    quorum_len: usize,
+    rho: *const u8,
+    shares: *const u8,
+    share_len: usize,
+    signature: *mut u8,
+) -> Result<(), Error> {
+    unsafe {
+        let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
+        let quorum = quorum(quorum_ids, quorum_len)?;
+        let all = bytes(shares, share_len * quorum.len(), "shares")?;
+        let shares: Vec<&[u8]> = match share_len {
+            0 => vec![&[][..]; quorum.len()],
+            _ => all.chunks(share_len).collect(),
+        };
+        let value = public.combine_round2(leaf, &root, &quorum, &rho, &shares)?;
+        out(signature, lean_xmss::SIG_SIZE, "signature")?.copy_from_slice(&value);
+        Ok(())
+    }
+}
+
+/// Loads a combiner from public data alone into `*out`: the clear fields of the keystore JSON at `public` (the keystore
+/// itself, whose `crypto` it never reads, or its public part without `crypto`) and the cache at `cache`. It takes no
+/// password and decrypts nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_open(
+    public: *const c_char,
+    cache: *const c_char,
+    out: *mut *mut TlxmssCombiner,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let (public, cache) = (text(public, "public")?, text(cache, "cache")?);
+            if out.is_null() {
+                return Err(invalid("out is null"));
+            }
+            let combiner = Combiner::open(Path::new(public), Path::new(cache)).map_err(|reason| Error(LOAD, reason))?;
+            *out = Box::into_raw(Box::new(TlxmssCombiner(combiner)));
             Ok(())
+        })
+    }
+}
+
+/// Frees a handle of [`tlxmss_combiner_open`]. A null handle is fine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_free(combiner: *mut TlxmssCombiner) {
+    if !combiner.is_null() {
+        drop(unsafe { Box::from_raw(combiner) });
+    }
+}
+
+/// The threshold, the count of operators and of leaves (of all ranges, [`tlxmss_combiner_ranges`]), and the 32-byte
+/// public key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_info(
+    combiner: *const TlxmssCombiner,
+    threshold: *mut u32,
+    operators: *mut u32,
+    leaves: *mut u32,
+    public_key: *mut u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let combiner = self::combiner(combiner)?;
+            if threshold.is_null() || operators.is_null() || leaves.is_null() {
+                return Err(invalid("an output is null"));
+            }
+            *threshold = combiner.threshold() as u32;
+            *operators = combiner.operators() as u32;
+            *leaves = combiner.ranges().count() as u32;
+            out(public_key, 32, "public_key")?.copy_from_slice(&combiner.public_key());
+            Ok(())
+        })
+    }
+}
+
+/// The ranges of leaves of the key, as [`tlxmss_signer_ranges`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_ranges(
+    combiner: *const TlxmssCombiner,
+    ranges: *mut TlxmssRange,
+    cap: usize,
+    len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            write_ranges(self::combiner(combiner)?.ranges(), ranges, cap, len)
+        })
+    }
+}
+
+/// [`OK`] if the 16-byte `rho` is the value of the commitment `c_e` of `leaf`, [`FAILED`] if not, [`REFUSED`] for a
+/// leaf with no key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_check_rho(
+    combiner: *const TlxmssCombiner,
+    leaf: u32,
+    rho: *const u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let combiner = self::combiner(combiner)?;
+            Ok(combiner.check_rho(leaf, &array::<16>(rho, "rho")?)?)
+        })
+    }
+}
+
+/// As [`tlxmss_combine_round1`], from public data.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_combine_round1(
+    combiner: *const TlxmssCombiner,
+    leaf: u32,
+    quorum_ids: *const u32,
+    quorum_len: usize,
+    shares: *const u8,
+    rho: *mut u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            combine_round1(
+                self::combiner(combiner)?.public(),
+                leaf,
+                quorum_ids,
+                quorum_len,
+                shares,
+                rho,
+            )
+        })
+    }
+}
+
+/// As [`tlxmss_combine_round2`], from public data.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_combine_round2(
+    combiner: *const TlxmssCombiner,
+    leaf: u32,
+    root: *const u8,
+    quorum_ids: *const u32,
+    quorum_len: usize,
+    rho: *const u8,
+    shares: *const u8,
+    share_len: usize,
+    signature: *mut u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let public = self::combiner(combiner)?.public();
+            combine_round2(
+                public, leaf, root, quorum_ids, quorum_len, rho, shares, share_len, signature,
+            )
         })
     }
 }
@@ -368,4 +561,242 @@ pub unsafe extern "C" fn tlxmss_verify(
         i32::from(wots::verify(public_key, message, signature))
     })
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::ptr;
+
+    use crate::ffi::*;
+    use crate::steps::tests::{PASSWORD, dealt_shape, exported, with_crypto};
+
+    fn c(text: &str) -> CString {
+        CString::new(text).unwrap()
+    }
+
+    /// The combiner of the C ABI, from a public-only keystore (no `crypto`) and from one whose `crypto` is garbage,
+    /// with no password, gives the signature of the signers' own combine.
+    #[test]
+    fn the_combiner_of_the_c_abi_combines_from_public_data_alone() {
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let mut err = [0 as c_char; 256];
+        let signers: Vec<*mut TlxmssSigner> = files
+            .iter()
+            .zip(&dirs)
+            .map(|((keystore, cache), dir)| {
+                let mut signer = ptr::null_mut();
+                let records = dir.join("records");
+                let (keystore, cache, records) = (
+                    c(keystore.to_str().unwrap()),
+                    c(cache.to_str().unwrap()),
+                    c(records.to_str().unwrap()),
+                );
+                let password = c(PASSWORD);
+                let code = unsafe {
+                    tlxmss_signer_open(
+                        keystore.as_ptr(),
+                        password.as_ptr(),
+                        cache.as_ptr(),
+                        records.as_ptr(),
+                        &mut signer,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(code, OK);
+                signer
+            })
+            .collect();
+        let (keystore, cache) = &files[3];
+        let mut combiners = vec![];
+        for (k, crypto) in [None, Some("garbage".into())].into_iter().enumerate() {
+            let public = dirs[3].join(format!("public{k}.json"));
+            std::fs::write(&public, with_crypto(keystore, crypto)).unwrap();
+            let (public, cache) = (c(public.to_str().unwrap()), c(cache.to_str().unwrap()));
+            let mut combiner = ptr::null_mut();
+            let code = unsafe {
+                tlxmss_combiner_open(
+                    public.as_ptr(),
+                    cache.as_ptr(),
+                    &mut combiner,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(code, OK);
+            combiners.push(combiner);
+        }
+        let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; 32]);
+        let code = unsafe {
+            tlxmss_combiner_info(
+                combiners[0],
+                &mut t,
+                &mut n,
+                &mut leaves,
+                public_key.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!((code, t, n, leaves), (OK, 3, 4, 8));
+        let (mut ranges, mut len) = ([TlxmssRange { first: 9, last: 9 }; 16], 0);
+        let code = unsafe {
+            tlxmss_combiner_ranges(
+                combiners[0],
+                ranges.as_mut_ptr(),
+                16,
+                &mut len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!((code, len, ranges[0]), (OK, 1, TlxmssRange { first: 0, last: 7 }));
+
+        let (leaf, root, quorum, context) = (6u32, [0x42u8; 32], [0u32, 2, 3], [9u8; 32]);
+        let mut round1 = vec![];
+        for &j in &quorum {
+            let mut share = [0u8; 16];
+            let code = unsafe {
+                tlxmss_round1_share(
+                    signers[j as usize],
+                    leaf,
+                    quorum.as_ptr(),
+                    3,
+                    context.as_ptr(),
+                    share.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(code, OK);
+            round1.extend_from_slice(&share);
+        }
+        let mut rho = [0u8; 16];
+        let code = unsafe {
+            tlxmss_combine_round1(
+                signers[0],
+                leaf,
+                quorum.as_ptr(),
+                3,
+                round1.as_ptr(),
+                rho.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(code, OK);
+        let mut round2 = vec![];
+        let mut share_len = 0;
+        for &j in &quorum {
+            let mut share = [0u8; 1024];
+            let code = unsafe {
+                tlxmss_round2_shares(
+                    signers[j as usize],
+                    leaf,
+                    root.as_ptr(),
+                    quorum.as_ptr(),
+                    3,
+                    rho.as_ptr(),
+                    share.as_mut_ptr(),
+                    share.len(),
+                    &mut share_len,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(code, OK);
+            round2.extend_from_slice(&share[..share_len]);
+        }
+        let mut expected = [0u8; lean_xmss::SIG_SIZE];
+        let code = unsafe {
+            tlxmss_combine_round2(
+                signers[0],
+                leaf,
+                root.as_ptr(),
+                quorum.as_ptr(),
+                3,
+                rho.as_ptr(),
+                round2.as_ptr(),
+                share_len,
+                expected.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(code, OK);
+        for &combiner in &combiners {
+            let mut value = [0u8; 16];
+            let code = unsafe {
+                tlxmss_combiner_combine_round1(
+                    combiner,
+                    leaf,
+                    quorum.as_ptr(),
+                    3,
+                    round1.as_ptr(),
+                    value.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!((code, value), (OK, rho));
+            assert_eq!(
+                unsafe { tlxmss_combiner_check_rho(combiner, leaf, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
+                OK
+            );
+            let wrong = [0u8; 16];
+            assert_eq!(
+                unsafe { tlxmss_combiner_check_rho(combiner, leaf, wrong.as_ptr(), err.as_mut_ptr(), err.len()) },
+                FAILED
+            );
+            assert_eq!(
+                unsafe { tlxmss_combiner_check_rho(combiner, 8, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
+                REFUSED
+            );
+            let mut signature = [0u8; lean_xmss::SIG_SIZE];
+            let code = unsafe {
+                tlxmss_combiner_combine_round2(
+                    combiner,
+                    leaf,
+                    root.as_ptr(),
+                    quorum.as_ptr(),
+                    3,
+                    rho.as_ptr(),
+                    round2.as_ptr(),
+                    share_len,
+                    signature.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(code, OK);
+            assert_eq!(signature, expected);
+            assert_eq!(
+                unsafe { tlxmss_verify(public_key.as_ptr(), root.as_ptr(), signature.as_ptr(), signature.len()) },
+                1
+            );
+        }
+        // A cache that does not match is a load error.
+        let other = exported(&dealt_shape(4, 3));
+        let public = c(dirs[3].join("public0.json").to_str().unwrap());
+        let cache = c(other[0].1.to_str().unwrap());
+        let mut combiner = ptr::null_mut();
+        let code = unsafe {
+            tlxmss_combiner_open(
+                public.as_ptr(),
+                cache.as_ptr(),
+                &mut combiner,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!((code, combiner.is_null()), (LOAD, true));
+        for combiner in combiners {
+            unsafe { tlxmss_combiner_free(combiner) };
+        }
+        for signer in signers {
+            unsafe { tlxmss_signer_free(signer) };
+        }
+    }
 }
