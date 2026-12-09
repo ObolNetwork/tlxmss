@@ -231,6 +231,10 @@ async fn ceremony(
     let channels: Vec<Channel> = (0..chain_batches + committed.len().div_ceil(batch_size))
         .map(|_| party.network.channel())
         .collect();
+    let progress = party.network.progress.clone();
+    progress
+        .batches_total
+        .fetch_add(channels.len() as u64, Ordering::Relaxed);
     let (bytes, padding) = chain_batch_estimate(party);
     info!(
         "{tree}: {chain_batches} batches of {batch_size} chains and {} batches of {batch_size} keys, {concurrency} in flight, about {bytes} bytes of tuples and check vectors for each chain batch and {} bytes in flight, check padding {padding:.3}",
@@ -240,10 +244,16 @@ async fn ceremony(
     let mut batches: Vec<_> = stream::iter(channels.into_iter().enumerate())
         .map(|(b, mut channel)| {
             let (party, chains, committed) = (party.clone(), chains.clone(), committed.clone());
+            let progress = progress.clone();
+            let done = move |rounds: u64| {
+                progress.batches_done.fetch_add(1, Ordering::Relaxed);
+                progress.rounds.fetch_max(rounds, Ordering::Relaxed);
+            };
             tokio::spawn(async move {
                 if let Some(k) = b.checked_sub(chain_batches) {
                     let keys = &committed[k * batch_size..committed.len().min((k + 1) * batch_size)];
                     let (commitments, ands) = commitment_batch(&party, &mut channel, &public_parameter, keys).await?;
+                    done(channel.rounds);
                     return Ok((b, commitments, vec![], ands, channel.rounds));
                 }
                 let chains = &chains[b * batch_size..chains.len().min((b + 1) * batch_size)];
@@ -258,6 +268,7 @@ async fn ceremony(
                     Some(hash_public(&public_parameter, e, chain, step))
                 };
                 let (cpk, ands) = masked_batch(&party, &mut channel, addresses, public).await?;
+                done(channel.rounds);
                 Ok::<_, String>((b, vec![], cpk, ands, channel.rounds))
             })
         })
