@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
 
-use crate::steps::{Combiner, Public, Signer, StepError};
+use crate::steps::{Combiner, Pin, Public, Signer, StepError};
 
 pub mod dkg;
 use crate::ranges::Ranges;
@@ -201,6 +201,93 @@ pub unsafe extern "C" fn tlxmss_signer_info(
 pub struct TlxmssRange {
     pub first: u32,
     pub last: u32,
+}
+
+/// The fields of a key that the operator-signed cluster lock pins, as `include/tlxmss.h` declares it.
+#[repr(C)]
+pub struct TlxmssPin {
+    pub public_key: [u8; 32],
+    pub cache_sha256: [u8; 32],
+    pub threshold: u32,
+    pub operators: u32,
+    pub ranges: *const TlxmssRange,
+    pub range_count: usize,
+}
+
+/// The [`Pin`] of a non-null [`TlxmssPin`].
+unsafe fn pin(pin: *const TlxmssPin) -> Result<Pin, Error> {
+    if pin.is_null() {
+        return Err(invalid("pin is null"));
+    }
+    let pin = unsafe { &*pin };
+    if pin.ranges.is_null() || pin.range_count == 0 {
+        return Err(invalid("the pin has no ranges"));
+    }
+    let ranges = unsafe { slice::from_raw_parts(pin.ranges, pin.range_count) };
+    let ranges = Ranges::new(ranges.iter().map(|range| (range.first, range.last)).collect())
+        .map_err(|reason| invalid(&format!("the pinned ranges: {reason}")))?;
+    Ok(Pin {
+        public_key: pin.public_key,
+        cache_checksum: pin.cache_sha256,
+        threshold: pin.threshold as usize,
+        operators: pin.operators as usize,
+        ranges,
+    })
+}
+
+/// [`tlxmss_signer_open`] that first checks the clear fields of the keystore against `pin`, the fields of the key in
+/// the operator-signed cluster lock, and refuses ([`LOAD`]) a keystore or cache that differs in any of them.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tlxmss_signer_open_pinned(
+    keystore: *const c_char,
+    password: *const c_char,
+    cache: *const c_char,
+    records: *const c_char,
+    expected: *const TlxmssPin,
+    out: *mut *mut TlxmssSigner,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let (keystore, password) = (text(keystore, "keystore")?, text(password, "password")?);
+            let (cache, records) = (text(cache, "cache")?, text(records, "records")?);
+            let expected = pin(expected)?;
+            if out.is_null() {
+                return Err(invalid("out is null"));
+            }
+            let signer = Signer::open_pinned(
+                Path::new(keystore),
+                password,
+                Path::new(cache),
+                Path::new(records),
+                Some(&expected),
+            )
+            .map_err(|reason| Error(LOAD, reason))?;
+            *out = Box::into_raw(Box::new(TlxmssSigner(signer)));
+            Ok(())
+        })
+    }
+}
+
+/// Raises the floor of the leaf guard of the range of `floor`: the leaves of that range below `floor` are closed,
+/// durably, as for a fresh start. It never lowers a floor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_raise_floor(
+    signer: *const TlxmssSigner,
+    floor: u32,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            handle(signer)?
+                .guard()
+                .raise_floor(floor)
+                .map_err(|reason| Error(REFUSED, reason))
+        })
+    }
 }
 
 /// The ranges of leaves of the key, in canonical order: `*len` gets their count, at most 16, and `ranges` of `cap`
@@ -398,11 +485,13 @@ unsafe fn combine_round2(
 
 /// Loads a combiner from public data alone into `*out`: the clear fields of the keystore JSON at `public` (the keystore
 /// itself, whose `crypto` it never reads, or its public part without `crypto`) and the cache at `cache`. It takes no
-/// password and decrypts nothing.
+/// password and decrypts nothing. The clear fields must equal `expected`, the pin of the key in the operator-signed
+/// cluster lock, so the cache must hash to the pinned checksum ([`LOAD`] otherwise). There is no unpinned open.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tlxmss_combiner_open(
+pub unsafe extern "C" fn tlxmss_combiner_open_pinned(
     public: *const c_char,
     cache: *const c_char,
+    expected: *const TlxmssPin,
     out: *mut *mut TlxmssCombiner,
     err: *mut c_char,
     err_len: usize,
@@ -410,17 +499,19 @@ pub unsafe extern "C" fn tlxmss_combiner_open(
     unsafe {
         call(err, err_len, || {
             let (public, cache) = (text(public, "public")?, text(cache, "cache")?);
+            let expected = pin(expected)?;
             if out.is_null() {
                 return Err(invalid("out is null"));
             }
-            let combiner = Combiner::open(Path::new(public), Path::new(cache)).map_err(|reason| Error(LOAD, reason))?;
+            let combiner = Combiner::open_pinned(Path::new(public), Path::new(cache), &expected)
+                .map_err(|reason| Error(LOAD, reason))?;
             *out = Box::into_raw(Box::new(TlxmssCombiner(combiner)));
             Ok(())
         })
     }
 }
 
-/// Frees a handle of [`tlxmss_combiner_open`]. A null handle is fine.
+/// Frees a handle of [`tlxmss_combiner_open_pinned`]. A null handle is fine.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combiner_free(combiner: *mut TlxmssCombiner) {
     if !combiner.is_null() {
@@ -610,6 +701,16 @@ mod tests {
             })
             .collect();
         let (keystore, cache) = &files[3];
+        let held = crate::keystore::Keystore::read(keystore).unwrap().public().unwrap();
+        let held_ranges = [TlxmssRange { first: 0, last: 7 }];
+        let lock_pin = TlxmssPin {
+            public_key: held.pubkey,
+            cache_sha256: held.cache_checksum,
+            threshold: 3,
+            operators: 4,
+            ranges: held_ranges.as_ptr(),
+            range_count: 1,
+        };
         let mut combiners = vec![];
         for (k, crypto) in [None, Some("garbage".into())].into_iter().enumerate() {
             let public = dirs[3].join(format!("public{k}.json"));
@@ -617,9 +718,10 @@ mod tests {
             let (public, cache) = (c(public.to_str().unwrap()), c(cache.to_str().unwrap()));
             let mut combiner = ptr::null_mut();
             let code = unsafe {
-                tlxmss_combiner_open(
+                tlxmss_combiner_open_pinned(
                     public.as_ptr(),
                     cache.as_ptr(),
+                    &lock_pin,
                     &mut combiner,
                     err.as_mut_ptr(),
                     err.len(),
@@ -628,6 +730,52 @@ mod tests {
             assert_eq!(code, OK);
             combiners.push(combiner);
         }
+        // A pin that differs from the keystore in one field, or no pin, is refused.
+        let (public, cache_c) = (c(keystore.to_str().unwrap()), c(cache.to_str().unwrap()));
+        let wrong = TlxmssPin {
+            threshold: 2,
+            ..lock_pin
+        };
+        let mut refused = ptr::null_mut();
+        for (pin, want) in [(&wrong as *const TlxmssPin, LOAD), (ptr::null(), INVALID)] {
+            let code = unsafe {
+                tlxmss_combiner_open_pinned(
+                    public.as_ptr(),
+                    cache_c.as_ptr(),
+                    pin,
+                    &mut refused,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(code, want);
+            assert!(refused.is_null());
+        }
+        // The pinned signer opens with the right pin, and refuses a wrong one.
+        let (password, records) = (c(PASSWORD), c(dirs[3].join("pinned").to_str().unwrap()));
+        let mut pinned = ptr::null_mut();
+        for (pin, want) in [(&wrong as *const TlxmssPin, LOAD), (&lock_pin as *const TlxmssPin, OK)] {
+            let code = unsafe {
+                tlxmss_signer_open_pinned(
+                    public.as_ptr(),
+                    password.as_ptr(),
+                    cache_c.as_ptr(),
+                    records.as_ptr(),
+                    pin,
+                    &mut pinned,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(code, want);
+        }
+        // A raised floor closes the leaves below it.
+        assert_eq!(
+            unsafe { tlxmss_signer_raise_floor(pinned, 5, err.as_mut_ptr(), err.len()) },
+            OK
+        );
+        assert_eq!(unsafe { pinned.as_ref() }.unwrap().0.guard().state(4).unwrap().base, 5);
+        unsafe { tlxmss_signer_free(pinned) };
         let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; 32]);
         let code = unsafe {
             tlxmss_combiner_info(
@@ -783,9 +931,10 @@ mod tests {
         let cache = c(other[0].1.to_str().unwrap());
         let mut combiner = ptr::null_mut();
         let code = unsafe {
-            tlxmss_combiner_open(
+            tlxmss_combiner_open_pinned(
                 public.as_ptr(),
                 cache.as_ptr(),
+                &lock_pin,
                 &mut combiner,
                 err.as_mut_ptr(),
                 err.len(),

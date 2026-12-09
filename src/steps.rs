@@ -8,11 +8,13 @@
 //! - [`Signer::combine_round1`] checks the combined value against the commitment `c_e` of the key.
 //! - Round 2 opens the chain values for the codeword of `(ρ_e, m)`, with the masks of [`crate::prawns::eval`] bound to
 //!   `m`, as the networked signer does. So both give the same signature for the same `(e, m)`.
-//! - [`Signer::round2_shares`] first records `(e, m)` durably under `acknowledgement{e}`, the record of
-//!   [`crate::node::serve`], and refuses another message at a leaf that holds one. A records directory that the
-//!   networked signer shares keeps one root for each leaf across both. The record of a `(leaf, root)` is written and
-//!   synced once: round 2 for another quorum of the same `(leaf, root)`, as a client that tries several quorums runs
-//!   it, finds it durable and does no I/O.
+//! - [`Signer::round2_shares`] first records `(e, m)` durably in the leaf guard of its range ([`crate::guard`]): a
+//!   constant-size record per range of a base, a window of 64 leaves above it and the last `(leaf, root)`. It refuses
+//!   another message at a used leaf and any leaf below the window. A guard is written and synced once for a
+//!   `(leaf, root)`: round 2 for another quorum of the same `(leaf, root)`, as a client that tries several quorums runs
+//!   it, finds it in the window and does no I/O. The guard imports the `acknowledgement{e}` records of the networked
+//!   signer ([`crate::node::serve`]) of a directory once, when it has no guard of the range yet; after that the two
+//!   keep separate records, so do not run both on one directory.
 //! - The steps hold no state of a signing, except a cache of the randomizer searches.
 //! - Combining needs no secret: [`Combiner`] checks `ρ_e`, combines both rounds and verifies the signature from the
 //!   public cache and the clear fields of a keystore alone (the group public key, `t`, `n` and the leaves). It never
@@ -28,9 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::cache::Cache;
+use crate::guard::LeafGuard;
 use crate::keystore::Keystore;
 use crate::node::serve;
-use crate::node::store::record;
 use crate::prawns::{self, MASK, MASK_ROUND1};
 use crate::ranges::Ranges;
 use crate::signer::{KeyShare, PublicTree, Signature};
@@ -198,6 +200,47 @@ impl Public<'_> {
     }
 }
 
+/// The fields of a key that the operators agreed and signed at the ceremony, as a DV client's cluster lock pins them:
+/// the group public key, the SHA-256 of the public cache, the shape and the leaves. A keystore's own `cache_checksum`
+/// only shows that the keystore and the cache came together; a pin from the signed lock shows that they are the ones
+/// the operators agreed. [`Combiner::open_pinned`] and [`Signer::open_pinned`] refuse a keystore or a cache that differs
+/// from it in any field, before they read the cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub public_key: [u8; 32],
+    pub cache_checksum: [u8; 32],
+    pub threshold: usize,
+    pub operators: usize,
+    pub ranges: Ranges,
+}
+
+impl Pin {
+    /// Fails unless the clear fields of a keystore are the pinned ones.
+    fn check(
+        &self,
+        public_key: &[u8; 32],
+        cache_checksum: &[u8; 32],
+        threshold: u32,
+        operators: u32,
+        ranges: &Ranges,
+    ) -> Result<(), String> {
+        let differs = |field: &str| Err(format!("the keystore {field} differs from the pinned one"));
+        if *public_key != self.public_key {
+            return differs("pubkey");
+        }
+        if *cache_checksum != self.cache_checksum {
+            return differs("cache_checksum");
+        }
+        if (threshold as usize, operators as usize) != (self.threshold, self.operators) {
+            return differs("shape");
+        }
+        if *ranges != self.ranges {
+            return differs("leaves");
+        }
+        Ok(())
+    }
+}
+
 /// The combining of a key from public data alone: the clear fields of its keystore and its public cache. It checks
 /// `ρ_e`, combines the parts of both rounds of any quorum and verifies the signature, as [`Signer`] does, and holds no
 /// key share.
@@ -220,9 +263,30 @@ impl Combiner {
         Combiner::from_json(&json, cache)
     }
 
+    /// [`Combiner::open`] that first checks the clear fields of the keystore against `pin`, the fields of the key in
+    /// the operator-signed cluster lock: so the cache must hash to the pinned checksum, whatever the keystore says.
+    pub fn open_pinned(public: &Path, cache: &Path, pin: &Pin) -> Result<Combiner, String> {
+        let json = std::fs::read_to_string(public).map_err(|error| format!("{}: {error}", public.display()))?;
+        Combiner::from_json_pinned(&json, cache, Some(pin))
+    }
+
     /// [`Combiner::open`] with the JSON text in place of its path.
     pub fn from_json(json: &str, cache: &Path) -> Result<Combiner, String> {
+        Combiner::from_json_pinned(json, cache, None)
+    }
+
+    /// [`Combiner::open_pinned`] with the JSON text in place of its path, and the pin optional.
+    pub fn from_json_pinned(json: &str, cache: &Path, pin: Option<&Pin>) -> Result<Combiner, String> {
         let fields = Keystore::combine_fields(json)?;
+        if let Some(pin) = pin {
+            pin.check(
+                &fields.pubkey,
+                &fields.cache_checksum,
+                fields.threshold,
+                fields.operators,
+                &fields.leaves,
+            )?;
+        }
         let (n, t) = (fields.operators as usize, fields.threshold as usize);
         if !(1..=31).contains(&n) || !(1..=n).contains(&t) {
             return Err(format!("the keystore shape {t}-of-{n} is not in 1 <= t <= n <= 31"));
@@ -298,6 +362,7 @@ impl Combiner {
 pub struct Signer {
     key: KeyShare,
     records: PathBuf,
+    guard: LeafGuard,
     grinds: Grinds,
 }
 
@@ -305,21 +370,55 @@ impl Signer {
     /// The steps of `key`, with the leaf records in `records`, which it creates if necessary.
     pub fn new(key: KeyShare, records: &Path) -> Result<Signer, String> {
         serve::create_records(records).map_err(|error| format!("{}: {error}", records.display()))?;
+        let guard = LeafGuard::open(records, key.tree.ranges())?;
         Ok(Signer {
             key,
             records: records.to_path_buf(),
+            guard,
             grinds: Grinds::default(),
         })
     }
 
     /// The steps of the key share of a keystore with its cache, as `export` writes them.
     pub fn open(keystore: &Path, password: &str, cache: &Path, records: &Path) -> Result<Signer, String> {
+        Signer::open_pinned(keystore, password, cache, records, None)
+    }
+
+    /// [`Signer::open`] that first checks the clear fields of the keystore against `pin`, if any: the fields of the key
+    /// in the operator-signed cluster lock. A validator client imports a share with the pin of its lock.
+    pub fn open_pinned(
+        keystore: &Path,
+        password: &str,
+        cache: &Path,
+        records: &Path,
+        pin: Option<&Pin>,
+    ) -> Result<Signer, String> {
         let keystore = Keystore::read(keystore)?;
+        if let Some(pin) = pin {
+            let public = keystore.public()?;
+            pin.check(
+                &public.pubkey,
+                &public.cache_checksum,
+                public.threshold,
+                public.operators,
+                &public.leaves,
+            )?;
+        }
         Signer::new(KeyShare::from_keystore(&keystore, password, cache)?, records)
     }
 
     pub fn key(&self) -> &KeyShare {
         &self.key
+    }
+
+    /// The directory of the leaf records.
+    pub fn records(&self) -> &Path {
+        &self.records
+    }
+
+    /// The leaf guard of the records.
+    pub fn guard(&self) -> &LeafGuard {
+        &self.guard
     }
 
     pub(crate) fn public(&self) -> Public<'_> {
@@ -381,7 +480,7 @@ impl Signer {
         let quorum = self.member_quorum(quorum)?;
         let public = self.public();
         public.check_rho(leaf, rho)?;
-        record(&self.records, &format!("acknowledgement{leaf}"), root).map_err(StepError::Refused)?;
+        self.guard.acquire(leaf, root).map_err(StepError::Refused)?;
         let (_, digits) = public.grind(leaf, root, rho)?;
         let xs = Signer::round2_inputs(leaf, &digits);
         let (group, operator) = (&self.key.group, &self.key.operator);
@@ -611,9 +710,7 @@ pub(crate) mod tests {
                 .collect();
             signers[0].combine_round1(leaf, &quorum, &parts).unwrap()
         };
-        let refused = Err(StepError::Refused(format!(
-            "acknowledgement{leaf} holds another message or an incomplete record"
-        )));
+        let refused = Err(StepError::Refused(format!("leaf {leaf} holds another root")));
         assert_eq!(signers[0].round2_shares(leaf, &b, &quorum, &rho), refused);
         drop(signers);
         let again = steps(&dirs, "records");
@@ -628,7 +725,7 @@ pub(crate) mod tests {
             again[0].round2_shares(6, &b, &quorum, &wrong),
             Err(StepError::Failed(_))
         ));
-        assert!(!dirs[0].join("records/acknowledgement6").exists());
+        assert_eq!(again[0].guard().state(6).unwrap().root(6), None);
         assert_eq!(
             again[0].round2_shares(8, &b, &quorum, &rho),
             Err(StepError::Refused("leaf 8 has no key".into()))
@@ -645,6 +742,7 @@ pub(crate) mod tests {
 
     #[test]
     fn round_2_for_several_quorums_of_one_leaf_and_root_writes_and_syncs_the_record_once() {
+        use crate::guard::Region;
         use crate::node::store::io_counts;
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
@@ -656,12 +754,14 @@ pub(crate) mod tests {
                 .collect();
             signers[0].combine_round1(leaf, quorum, &parts).unwrap()
         };
-        let record = dirs[0].join("records/acknowledgement6");
         let before = io_counts::get();
         for quorum in [[0, 1, 2], [0, 2, 4], [0, 3, 4]] {
             assert!(signers[0].round2_shares(leaf, &root, &quorum, &rho(&quorum)).is_ok());
-            // The record is durable before the part leaves.
-            assert_eq!(std::fs::read(&record).unwrap(), root);
+            // The record is durable before the part leaves: a guard opened afresh from the directory holds it.
+            let state = Region::load(&dirs[0].join("records"), signers[0].key().tree.ranges(), leaf)
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.root(leaf), Some(root));
         }
         let after = io_counts::get();
         assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
@@ -780,6 +880,83 @@ pub(crate) mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
         value["leaves"] = serde_json::json!([{"first": 0, "last": 3}]);
         assert!(Combiner::from_json(&value.to_string(), cache).is_err());
+    }
+
+    /// The pin of a key as its signed lock holds it.
+    fn pin_of(keystore: &Path) -> Pin {
+        let public = Keystore::read(keystore).unwrap().public().unwrap();
+        Pin {
+            public_key: public.pubkey,
+            cache_checksum: public.cache_checksum,
+            threshold: public.threshold as usize,
+            operators: public.operators as usize,
+            ranges: public.leaves,
+        }
+    }
+
+    #[test]
+    fn a_pinned_open_refuses_a_replaced_cache_and_inconsistent_import_metadata() {
+        use sha2::{Digest as _, Sha256};
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let (keystore, cache) = &files[0];
+        let pin = pin_of(keystore);
+        assert!(Combiner::open_pinned(keystore, cache, &pin).is_ok());
+        let records = dirs[0].join("pinned-records");
+        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&pin)).is_ok());
+        // A cache with its commitments changed and a keystore whose checksum was rewritten to match: the pair is
+        // consistent, so only the pin catches it.
+        let replaced = dirs[0].join("replaced.ssz");
+        let mut bytes = std::fs::read(cache).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&replaced, &bytes).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
+        json["cache_checksum"] = hex::encode(Sha256::digest(&bytes)).into();
+        let rewritten = dirs[0].join("rewritten.json");
+        std::fs::write(&rewritten, json.to_string()).unwrap();
+        assert!(
+            Combiner::open(&rewritten, &replaced).is_ok(),
+            "the unpinned combiner takes the consistent pair"
+        );
+        let refused = Combiner::open_pinned(&rewritten, &replaced, &pin)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(refused, "the keystore cache_checksum differs from the pinned one");
+        // The keystore and cache of another key, a consistent pair too.
+        let other_dirs = dealt_shape(4, 3);
+        let other = exported(&other_dirs);
+        assert!(Combiner::open(&other[0].0, &other[0].1).is_ok());
+        assert!(Combiner::open_pinned(&other[0].0, &other[0].1, &pin).is_err());
+        assert!(Signer::open_pinned(&other[0].0, PASSWORD, &other[0].1, &records, Some(&pin)).is_err());
+        // Import metadata that differs from the lock in one field.
+        let mut wrong = pin.clone();
+        wrong.threshold = 2;
+        assert!(
+            Combiner::open_pinned(keystore, cache, &wrong)
+                .err()
+                .unwrap()
+                .contains("shape")
+        );
+        let mut wrong = pin.clone();
+        wrong.ranges = Ranges::prefix(4).unwrap();
+        assert!(
+            Combiner::open_pinned(keystore, cache, &wrong)
+                .err()
+                .unwrap()
+                .contains("leaves")
+        );
+        let mut wrong = pin.clone();
+        wrong.public_key[0] ^= 1;
+        assert!(
+            Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong))
+                .err()
+                .unwrap()
+                .contains("pubkey")
+        );
+        let mut wrong = pin;
+        wrong.cache_checksum[0] ^= 1;
+        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong)).is_err());
     }
 
     #[test]

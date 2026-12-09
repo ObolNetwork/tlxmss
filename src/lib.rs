@@ -7,6 +7,7 @@ pub mod cache;
 mod dealer;
 pub mod dkg;
 pub mod ffi;
+pub mod guard;
 pub mod keystore;
 pub mod layout;
 pub mod node;
