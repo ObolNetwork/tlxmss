@@ -47,6 +47,7 @@ extern "C" {
 #define TLXMSS_LOAD 4    /* the keystore or the cache does not load */
 #define TLXMSS_BUFFER 5  /* the output buffer is too small */
 #define TLXMSS_PANIC 6   /* a panic in the library, as an I/O error on the records */
+#define TLXMSS_ERASURE 7 /* temporary ceremony secrets could not be wiped (see the DKG section) */
 
 /* How tlxmss_signer_open and tlxmss_signer_open_pinned open the leaf records. There is no default: 0 is TLXMSS_INVALID.
  *   PROVISION: the first open after the ceremony. Makes the records directory if needed and a fresh record for every
@@ -215,8 +216,20 @@ int tlxmss_verify(const uint8_t public_key[32], const uint8_t message[32], const
  *   - `session` (>= 1) is the same at all operators and new for each ceremony on one transport, so the tags of two
  *     ceremonies never meet.
  *   - tlxmss_dkg_poll / tlxmss_dkg_wait return TLXMSS_OK with status RUNNING or DONE, or the error of a failed ceremony
- *     (TLXMSS_FAILED, or TLXMSS_PANIC for a panic, as an I/O error on `out_dir`) with status ABORTED.
- *   - `out_dir` holds the unencrypted key share; tlxmss_dkg_export writes the keystore and the public cache from it.
+ *     (TLXMSS_FAILED, or TLXMSS_PANIC for a panic, as an I/O error on `staging_dir`) with status ABORTED. TLXMSS_ERASURE
+ *     with status ABORTED means the key is complete in `staging_dir` (tlxmss_dkg_export works) but erasing its MPC
+ *     keys failed: the caller decides whether to export and destroy the staging storage, or to wipe it and abandon.
+ *
+ * The staging directory. `staging_dir` holds the key share, the VRF seed and the MPC keys UNENCRYPTED while the
+ * ceremony runs and until it is wiped. It is a required argument with no default, and it must be:
+ *   - on storage in RAM (tmpfs) or under encryption whose key goes with the storage, never on a disk that is backed up,
+ *     snapshotted or reused: an overwrite cannot reach copies that a copy-on-write file system, a snapshot or a flash
+ *     device keeps;
+ *   - apart from `output_dir`, where the keystore and the cache go and which the operator keeps and backs up: neither
+ *     may be the other or inside it, after symbolic links resolve (TLXMSS_INVALID otherwise). tlxmss_dkg_export checks
+ *     the folders of its keystore and cache the same way.
+ * After tlxmss_dkg_export (or on abandoning a failed ceremony), and after tlxmss_dkg_free, call
+ * tlxmss_dkg_cleanup_staging and act on its result: it is the only step that removes the plaintext.
  */
 
 #define TLXMSS_DKG_RUNNING 0
@@ -259,15 +272,17 @@ typedef struct TlxmssDkgStats {
 int tlxmss_dkg_check_shape(uint32_t n, uint32_t t, char *err, size_t err_len);
 
 /* `ranges` holds `range_count` ranges: sorted, disjoint (adjacent ones merge), at most 16, at most 2^31 leaves in all.
- * The cost of the ceremony is per leaf, wherever the leaves are. `settings` may be null. `out_dir` must hold no key. */
+ * The cost of the ceremony is per leaf, wherever the leaves are. `settings` may be null. `staging_dir` must hold no
+ * key and be apart from `output_dir` (see "The staging directory"); it is made (mode 0700) if missing. */
 int tlxmss_dkg_new_ranges(uint32_t id, uint32_t n, uint32_t t, const TlxmssRange *ranges, size_t range_count,
-                          uint32_t vrf_slots, uint32_t session, const char *out_dir, const TlxmssDkgSettings *settings,
-                          tlxmss_send_cb send_cb, void *cb_ctx, TlxmssDkg **out, char *err, size_t err_len);
+                          uint32_t vrf_slots, uint32_t session, const char *staging_dir, const char *output_dir,
+                          const TlxmssDkgSettings *settings, tlxmss_send_cb send_cb, void *cb_ctx, TlxmssDkg **out,
+                          char *err, size_t err_len);
 
 /* The key of the first `leaves` leaves, a power of two: tlxmss_dkg_new_ranges with the range [0, leaves - 1]. */
 int tlxmss_dkg_new(uint32_t id, uint32_t n, uint32_t t, uint32_t leaves, uint32_t vrf_slots, uint32_t session,
-                   const char *out_dir, const TlxmssDkgSettings *settings, tlxmss_send_cb send_cb, void *cb_ctx,
-                   TlxmssDkg **out, char *err, size_t err_len);
+                   const char *staging_dir, const char *output_dir, const TlxmssDkgSettings *settings,
+                   tlxmss_send_cb send_cb, void *cb_ctx, TlxmssDkg **out, char *err, size_t err_len);
 
 int tlxmss_dkg_deliver(const TlxmssDkg *dkg, uint32_t peer, uint64_t tag, const uint64_t *words, size_t words_len,
                        char *err, size_t err_len);
@@ -283,10 +298,17 @@ int tlxmss_dkg_stats(const TlxmssDkg *dkg, TlxmssDkgStats *stats, char *err, siz
 /* Stops the ceremony if it runs and frees the handle. A null handle is fine. */
 void tlxmss_dkg_free(TlxmssDkg *dkg);
 
-/* Writes the keystore (scheme "tlxmss") and the public cache of the key share in `dir`, as `tlxmss export`. The
- * 32-byte public key goes to `public_key` if it is not null. */
-int tlxmss_dkg_export(const char *dir, const char *password, uint32_t kdf, uint32_t kdf_param, const char *keystore,
-                      const char *cache, uint8_t *public_key, char *err, size_t err_len);
+/* Writes the keystore (scheme "tlxmss") and the public cache of the key share in the staging directory `dir`, as
+ * `tlxmss export`. The 32-byte public key goes to `public_key` if it is not null. The folders of `keystore` and `cache`
+ * must be apart from `dir` (TLXMSS_INVALID otherwise). The password is a byte buffer, as for tlxmss_signer_open. */
+int tlxmss_dkg_export(const char *dir, const uint8_t *password, size_t password_len, uint32_t kdf, uint32_t kdf_param,
+                      const char *keystore, const char *cache, uint8_t *public_key, char *err, size_t err_len);
+
+/* Wipes the staging directory after tlxmss_dkg_free: each file of the key share is overwritten with zeros, synced and
+ * removed, and the directory is left empty and synced. TLXMSS_OK once all is wiped, or if the directory does not
+ * exist; TLXMSS_ERASURE with every failure (files that may still hold secrets) otherwise; TLXMSS_INVALID, touching
+ * nothing, for a directory that holds anything a ceremony does not write. Safe to call again. */
+int tlxmss_dkg_cleanup_staging(const char *staging_dir, char *err, size_t err_len);
 
 #ifdef __cplusplus
 }

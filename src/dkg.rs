@@ -22,7 +22,7 @@
 //!   of each subtree with no keys. No proof covers a tree with fewer keys.
 
 use std::array::from_fn;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -673,7 +673,12 @@ fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: 
 /// - Nothing signs during the ceremony, so a failed or repeated ceremony needs no lock: only the tree of a unanimous
 ///   vote reaches the disk, with the public key.
 /// - After the vote it erases the MPC keys of a group whose MPC has its own sharing, so a later coalition finds only
-///   the signing seeds and the pair keys (`doc/dkg.md`, Section 4.2).
+///   the signing seeds and the pair keys (`doc/dkg.md`, Section 4.2). If that erasure fails, it returns an error that
+///   starts with [`ERASURE`], with the key on disk.
+/// - `dir` is the staging directory of the ceremony: it holds the key share and the VRF seed unencrypted, and the MPC
+///   keys until the vote. Keep it on storage in RAM (tmpfs) or under encryption, apart from the output and its backups
+///   ([`check_staging`]), and wipe it with [`store::cleanup_staging`] once the keystore is written or the ceremony is
+///   abandoned.
 pub async fn keygen(
     dir: &Path,
     network: &Arc<Network>,
@@ -738,8 +743,62 @@ pub async fn keygen(
         store::write_vrf_root(dir, vrf_slots, &vrf_root);
     }
     store::write_pk(dir, &pk);
-    store::erase_mpc_keys(dir);
+    store::erase_mpc_keys(dir).map_err(|error| format!("{ERASURE}: {error}"))?;
     Ok([pk, vrf_root.map_or(vec![], |r| r.to_vec())].concat())
+}
+
+/// The start of the error of [`keygen`] when the key is complete and on disk, but the erasure of its MPC keys failed.
+/// The caller decides: export the key and destroy the staging storage, or wipe it and abandon the key.
+pub const ERASURE: &str = "the key is complete, but erasing its MPC keys failed";
+
+/// The canonical form of `path`: its nearest ancestor that exists, canonical, with the rest of `path` after it.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut rest = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        match existing.canonicalize() {
+            Ok(canonical) => return Ok(rest.iter().rev().fold(canonical, |path, name| path.join(name))),
+            Err(_) => {
+                rest.push(
+                    existing
+                        .file_name()
+                        .ok_or_else(|| format!("{} does not resolve", path.display()))?,
+                );
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| format!("{} does not resolve", path.display()))?;
+            }
+        }
+    }
+}
+
+/// Fails unless the staging directory of a ceremony and the output directory are apart: neither is the other or
+/// inside it. The staging directory holds the unencrypted key share, the VRF seed and the MPC keys while the ceremony
+/// runs and until [`store::cleanup_staging`]; the output directory holds what the operator keeps and backs up.
+pub fn check_staging(staging: &Path, output: &Path) -> Result<(), String> {
+    let (inner, outer) = (resolve(staging)?, resolve(output)?);
+    if inner == outer {
+        return Err(format!(
+            "the staging directory {} is the output directory",
+            staging.display()
+        ));
+    }
+    if inner.starts_with(&outer) {
+        return Err(format!(
+            "the staging directory {} is inside the output directory {}",
+            staging.display(),
+            output.display()
+        ));
+    }
+    if outer.starts_with(&inner) {
+        return Err(format!(
+            "the output {} is inside the staging directory {}",
+            output.display(),
+            staging.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
