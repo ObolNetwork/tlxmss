@@ -35,6 +35,7 @@ use crate::dkg::{self, Settings};
 use crate::node::net::{self, Network};
 use crate::node::store::{self, record};
 use crate::prawns::{self, Group, Operator};
+use crate::ranges::{MAX_RANGES, Ranges};
 use crate::signer::KeyShare;
 use crate::wots::{self, MAX_KEYS, Message};
 
@@ -113,7 +114,8 @@ pub fn check_ack_quorum(n: usize, t: usize, q: Option<usize>) -> Result<usize, S
 
 pub enum Session {
     Keygen {
-        leaves: u32,
+        /// The leaves of the key.
+        ranges: Ranges,
         /// The VRF tree covers slots `0..vrf_slots`; none at 0.
         vrf_slots: u32,
         /// The threshold of the new key, else the setting of each operator.
@@ -138,20 +140,28 @@ impl Session {
         }
     }
 
+    /// The bytes of the session: a kind byte, a 32-bit number and the rest.
+    ///
+    /// - A key ceremony of a power-of-two prefix has the kind 0 and the count of its leaves, as before the ranges. Any
+    ///   other has the kind 1, the count `r` of its ranges, and after the VRF slots the `r` ranges of
+    ///   [`Ranges::bytes`].
+    /// - A threshold follows as one byte, so a session without one keeps its bytes.
     pub fn bytes(&self) -> Vec<u8> {
         let (kind, number, message) = match self {
             Session::Keygen {
-                leaves,
+                ranges,
                 vrf_slots,
                 threshold,
             } => {
-                // A threshold follows as one byte, so a session without one keeps its bytes.
                 let threshold = threshold.map(|t| t as u8);
-                (
-                    0,
-                    *leaves,
-                    [&vrf_slots.to_le_bytes()[..], threshold.as_slice()].concat(),
-                )
+                let vrf_slots = &vrf_slots.to_le_bytes()[..];
+                match ranges.power_of_two_prefix() {
+                    Some(leaves) => (0, leaves, [vrf_slots, threshold.as_slice()].concat()),
+                    None => {
+                        let count = ranges.as_slice().len() as u32;
+                        (1, count, [vrf_slots, &ranges.bytes(), threshold.as_slice()].concat())
+                    }
+                }
             }
             Session::Sign { leaf, quorum, message } => (2, *leaf, [members(quorum), message.clone()].concat()),
             Session::Acknowledge { leaf, message } => (3, *leaf, message.clone()),
@@ -164,10 +174,22 @@ impl Session {
         let number = u32::from_le_bytes(bytes.get(1..5).ok_or_else(malformed)?.try_into().unwrap());
         Ok(match bytes[0] {
             0 => Session::Keygen {
-                leaves: number,
+                ranges: match number.is_power_of_two() {
+                    true => Ranges::prefix(number)?,
+                    false => return Err(format!("the leaves must be a power of two up to {MAX_KEYS}")),
+                },
                 vrf_slots: bytes.get(5..9).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())),
                 threshold: bytes.get(9).map(|&t| t as usize),
             },
+            1 => {
+                let ranges = (number as usize).checked_mul(8).filter(|&size| size <= 8 * MAX_RANGES);
+                let end = ranges.ok_or_else(malformed)? + 9;
+                Session::Keygen {
+                    ranges: Ranges::parse(bytes.get(9..end).ok_or_else(malformed)?)?,
+                    vrf_slots: u32::from_le_bytes(bytes.get(5..9).ok_or_else(malformed)?.try_into().unwrap()),
+                    threshold: bytes.get(end).map(|&t| t as usize),
+                }
+            }
             2 => {
                 let (quorum, message) = parse_members(&bytes[5..]).ok_or_else(malformed)?;
                 Session::Sign {
@@ -333,9 +355,6 @@ impl Server {
         match *request {
             Session::Keygen { .. } if key.is_some() => Err("the key exists".into()),
             Session::Keygen { .. } if self.keygen.is_none() => Err("this operator has no key directory".into()),
-            Session::Keygen { leaves, .. } if !leaves.is_power_of_two() || leaves > MAX_KEYS => {
-                Err(format!("the leaves must be a power of two up to {MAX_KEYS}"))
-            }
             Session::Keygen { vrf_slots, .. } if vrf_slots > 1 << lean_vrf::VRF_TREE_DEPTH => {
                 Err(format!("the VRF slots must be at most 2^{}", lean_vrf::VRF_TREE_DEPTH))
             }
@@ -343,13 +362,13 @@ impl Server {
                 Err(self.keygen_threshold(threshold).unwrap_err())
             }
             Session::Keygen {
-                leaves,
+                ref ranges,
                 vrf_slots,
                 threshold,
             } => {
                 ack_quorum(self.network.n, self.keygen_threshold(threshold)?, self.ack_quorum)?;
                 Ok(Session::Keygen {
-                    leaves,
+                    ranges: ranges.clone(),
                     vrf_slots,
                     threshold,
                 })
@@ -364,7 +383,7 @@ impl Server {
                 if message.len() != 32 {
                     return Err("the message must be 32 bytes".into());
                 }
-                if leaf as usize >= key.leaves() {
+                if !key.covers(leaf) {
                     return Err(format!("leaf {leaf} has no key"));
                 }
                 let (n, t) = (self.network.n, key.threshold());
@@ -415,7 +434,7 @@ impl Server {
         let network = self.network.session(session_id);
         match session {
             Session::Keygen {
-                leaves,
+                ranges,
                 vrf_slots,
                 threshold,
             } => {
@@ -434,7 +453,7 @@ impl Server {
                     return Err("the key exists".into());
                 }
                 let rng = &mut StdRng::from_os_rng();
-                let reply = dkg::keygen(dir, &network, *leaves, *vrf_slots, settings, rng).await?;
+                let reply = dkg::keygen(dir, &network, ranges, *vrf_slots, settings, rng).await?;
                 *self.key.write().unwrap() = Some(Arc::new(KeyShare::from_prawns(dir)?));
                 Ok(reply)
             }
@@ -447,7 +466,12 @@ impl Server {
             }
             Session::Acknowledge { leaf, message } => {
                 let q = self.quorum_of_acks()?;
-                let acknowledgers = acknowledgers(&self.records, &network, *leaf, message, q).await?;
+                // An operator with a key refuses a leaf that it does not cover, with an empty acknowledgement.
+                let key = self.key.read().unwrap().clone();
+                let refusal = key
+                    .filter(|key| !key.covers(*leaf))
+                    .map(|_| format!("leaf {leaf} has no key"));
+                let acknowledgers = acknowledgers_unless(&self.records, &network, *leaf, message, q, refusal).await?;
                 Ok(acknowledgers.iter().map(|&j| j as u8).collect())
             }
         }
@@ -588,11 +612,10 @@ pub async fn sign(
 ) -> Outcome {
     certified(records, leaf, message)?;
     let message: &Message = message.try_into().map_err(|_| "the message must be 32 bytes")?;
-    let index = leaf as usize;
-    if index >= key.leaves() {
+    if !key.covers(leaf) {
         return Err(format!("leaf {leaf} has no key"));
     }
-    let (cpk, commitment, path) = (key.tree.cpk(index), key.tree.commitment(index), key.tree.path(index));
+    let (cpk, commitment, path) = (key.tree.cpk(leaf), key.tree.commitment(leaf), key.tree.path(leaf));
     let mut channel = network.channel_among(quorum);
     let wots = prawns::sign(
         &mut channel,
@@ -634,9 +657,22 @@ pub async fn acknowledgers(
     message: &[u8],
     q: usize,
 ) -> Result<Vec<usize>, String> {
+    acknowledgers_unless(dir, network, leaf, message, q, None).await
+}
+
+/// As [`acknowledgers`], with an empty acknowledgement and no record if `refusal` has a reason.
+async fn acknowledgers_unless(
+    dir: &Path,
+    network: &Arc<Network>,
+    leaf: u32,
+    message: &[u8],
+    q: usize,
+    refusal: Option<String>,
+) -> Result<Vec<usize>, String> {
     let (n, id) = (network.n, network.id);
-    let own = match message.len() {
-        32 => record(dir, &format!("acknowledgement{leaf}"), message),
+    let own = match (refusal, message.len()) {
+        (Some(reason), _) => Err(reason),
+        (None, 32) => record(dir, &format!("acknowledgement{leaf}"), message),
         _ => Err("the message must be 32 bytes".into()),
     };
     // An operator that refuses still sends an empty acknowledgement, so the others can count the rest, and then stops.
@@ -886,7 +922,7 @@ mod tests {
                 sign(4),
                 sign(1 << 16),
                 Session::Keygen {
-                    leaves: 1,
+                    ranges: Ranges::prefix(1).unwrap(),
                     vrf_slots: 0,
                     threshold: None,
                 },
@@ -930,7 +966,7 @@ mod tests {
                 .run(
                     1,
                     &Session::Keygen {
-                        leaves: 8,
+                        ranges: Ranges::prefix(8).unwrap(),
                         vrf_slots: 64,
                         threshold: None,
                     },
@@ -1017,22 +1053,14 @@ mod tests {
                 quorum: quorum.clone(),
                 message: message.to_vec(),
             };
-            let no_key = [
-                sign(0),
-                Session::Keygen {
-                    leaves: 3,
-                    vrf_slots: 0,
-                    threshold: None,
-                },
-            ]
-            .map(|request| server.session(&request).err().unwrap());
+            let no_key = [sign(0)].map(|request| server.session(&request).err().unwrap());
             let acknowledge = Session::Acknowledge {
                 leaf: 0,
                 message: message.to_vec(),
             };
             // Two first requests at one operator run one after the other, so the second finds the key.
             let keygen = Session::Keygen {
-                leaves: 4,
+                ranges: Ranges::prefix(4).unwrap(),
                 vrf_slots: 0,
                 threshold: None,
             };
@@ -1047,11 +1075,7 @@ mod tests {
             let refused = [sign(4), keygen].map(|request| server.session(&request).err().unwrap());
             (no_key, verifies, refused)
         });
-        let no_key = [
-            "no key, run dkg first",
-            "the leaves must be a power of two up to 2147483648",
-        ]
-        .map(String::from);
+        let no_key = ["no key, run dkg first"].map(String::from);
         let refused = ["leaf 4 has no key", "the key exists"].map(String::from);
         let expected = [Some(true), Some(true), None].map(|verifies| (no_key.clone(), verifies, refused.clone()));
         assert_eq!(outcomes, expected);
@@ -1063,7 +1087,7 @@ mod tests {
         let outcomes = memory_group(&Group::with_shape(4, 3), async |network, _| {
             let server = server(&dirs[network.id], network);
             let request = |threshold| Session::Keygen {
-                leaves: 4,
+                ranges: Ranges::prefix(4).unwrap(),
                 vrf_slots: 0,
                 threshold,
             };
@@ -1086,7 +1110,7 @@ mod tests {
         let (quorum, message) = (vec![0, 2], vec![3; 32]);
         let sessions = [
             Session::Keygen {
-                leaves: 4096,
+                ranges: Ranges::prefix(4096).unwrap(),
                 vrf_slots: 0,
                 threshold: None,
             },
@@ -1097,9 +1121,19 @@ mod tests {
             },
             Session::Acknowledge { leaf: 9, message },
             Session::Keygen {
-                leaves: 8,
+                ranges: Ranges::prefix(8).unwrap(),
                 vrf_slots: 2,
                 threshold: Some(3),
+            },
+            Session::Keygen {
+                ranges: Ranges::new(vec![(0, 7), (1 << 30, (1 << 30) + 1)]).unwrap(),
+                vrf_slots: 2,
+                threshold: Some(3),
+            },
+            Session::Keygen {
+                ranges: Ranges::prefix(3).unwrap(),
+                vrf_slots: 0,
+                threshold: None,
             },
         ];
         let bytes = [
@@ -1107,11 +1141,25 @@ mod tests {
             [&[2, 9, 0, 0, 0, 2, 0, 2][..], &[3; 32]].concat(),
             [&[3, 9, 0, 0, 0][..], &[3; 32]].concat(),
             vec![0, 8, 0, 0, 0, 2, 0, 0, 0, 3],
+            vec![
+                1, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 64, 3,
+            ],
+            vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
         ];
         for (session, bytes) in sessions.iter().zip(bytes) {
             assert_eq!(session.bytes(), bytes);
             assert_eq!(Session::parse(&bytes).unwrap().bytes(), bytes);
         }
+        // A prefix that is not a power of two under the kind 0, ranges that are not canonical, or a short list.
+        assert!(Session::parse(&[0, 3, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(
+            Session::parse(&[
+                1, 2, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
+            ])
+            .is_err()
+        );
+        assert!(Session::parse(&[1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]).is_err());
+        assert!(Session::parse(&[1, 255, 255, 255, 255, 0, 0, 0, 0]).is_err());
     }
 
     #[test]

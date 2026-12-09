@@ -7,7 +7,11 @@
 //!   and the pair keys) and then the VRF seed of 32 bytes, if the key has one. It is longer than the 32-byte account
 //!   seed of ERC-8519, and its length depends on `t` and `n`. It never holds the MPC keys of a ceremony.
 //! - The clear fields name the key: the group public key, the threshold, the count of operators, the operator number,
-//!   the VRF root and its slot count, the count of keys of the tree, and the SHA-256 of the public cache.
+//!   the VRF root and its slot count, the leaves of the key, and the SHA-256 of the public cache.
+//! - `leaves` is the list of the ranges of leaves of the key, `[{"first": 0, "last": 7}, ...]`, in canonical form
+//!   ([`Ranges`]). A keystore of the time before the ranges has the count of a prefix of a power of two there, such as
+//!   `"leaves": 16`; it reads as `[{"first": 0, "last": 15}]`, with the cache of that time. A new keystore always has
+//!   the list. The `version` stays 5, the version of ERC-8519: the type of `leaves` tells the two apart.
 //! - The checksum covers only the ciphertext. A loader checks the clear fields against the secret (threshold, operator
 //!   number, `P`) and against the cache (the root and the checksum of the cache), as [`crate::signer::KeyShare`] does.
 
@@ -26,6 +30,7 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::prawns::Operator;
+use crate::ranges::Ranges;
 
 /// The keystore version of ERC-8519.
 pub const VERSION: u64 = 5;
@@ -71,10 +76,44 @@ pub struct Keystore {
     pub vrf_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrf_slots: Option<u32>,
-    /// The count of keys of the tree, a power of two.
-    pub leaves: u32,
+    /// The leaves of the key.
+    pub leaves: Leaves,
     /// The SHA-256 of the public cache in hex.
     pub cache_checksum: String,
+}
+
+/// The `leaves` of a keystore: its ranges, or the count of a prefix in a keystore of the time before the ranges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Leaves {
+    Count(u32),
+    Ranges(Vec<LeafRange>),
+}
+
+/// A range of leaves of a keystore, inclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeafRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl Leaves {
+    fn of(ranges: &Ranges) -> Leaves {
+        let ranges = ranges.as_slice().iter();
+        Leaves::Ranges(ranges.map(|&(first, last)| LeafRange { first, last }).collect())
+    }
+
+    /// The ranges, which must be canonical, or the prefix of a count that must be a power of two.
+    pub fn ranges(&self) -> Result<Ranges, String> {
+        match self {
+            Leaves::Count(count) if count.is_power_of_two() => Ranges::prefix(*count),
+            Leaves::Count(count) => Err(format!("the keystore leaves {count} are not a power of two")),
+            Leaves::Ranges(ranges) => {
+                let ranges = ranges.iter().map(|range| (range.first, range.last)).collect();
+                Ranges::canonical(ranges).map_err(|error| format!("the keystore leaves: {error}"))
+            }
+        }
+    }
 }
 
 /// The secret of a keystore, zeroed on drop. Its `Debug` shows only its lengths.
@@ -126,7 +165,7 @@ pub struct Public {
     pub index: u32,
     /// The slot count and the root of the VRF tree.
     pub vrf: Option<(u32, [u8; 32])>,
-    pub leaves: u32,
+    pub leaves: Ranges,
     pub cache_checksum: [u8; 32],
 }
 
@@ -293,7 +332,7 @@ impl Keystore {
             index: public.index,
             vrf_root: public.vrf.map(|(_, root)| hex::encode(root)),
             vrf_slots: public.vrf.map(|(slots, _)| slots),
-            leaves: public.leaves,
+            leaves: Leaves::of(&public.leaves),
             cache_checksum: hex::encode(public.cache_checksum),
         }
     }
@@ -344,7 +383,7 @@ impl Keystore {
             operators: self.operators,
             index: self.index,
             vrf,
-            leaves: self.leaves,
+            leaves: self.leaves.ranges()?,
             cache_checksum: hex_bytes(&self.cache_checksum, "cache_checksum")?,
         })
     }
@@ -412,7 +451,7 @@ mod tests {
             operators: 3,
             index: 1,
             vrf: Some((64, [4; 32])),
-            leaves: 8,
+            leaves: Ranges::new(vec![(0, 7), (1 << 30, (1 << 30) + 7)]).unwrap(),
             cache_checksum: [5; 32],
         }
     }
@@ -489,6 +528,30 @@ mod tests {
             changed.decrypt("a password"),
             Err("the keystore version 4 is not 5".into())
         );
+    }
+
+    /// The leaves are a list of ranges; the count of a power-of-two prefix, as before the ranges, reads as that prefix.
+    #[test]
+    fn the_leaves_are_a_list_of_ranges_and_a_count_of_the_earlier_format_reads_as_its_prefix() {
+        let keystore = Keystore::new(&secret(None), &Public { vrf: None, ..public() }, "a password", FAST);
+        let value = serde_json::to_value(&keystore).unwrap();
+        let ranges = json!([{"first": 0, "last": 7}, {"first": 1 << 30, "last": (1 << 30) + 7}]);
+        assert_eq!(value["leaves"], ranges);
+        let with = |leaves: Value| {
+            let mut value = value.clone();
+            value["leaves"] = leaves;
+            Keystore::parse(&value.to_string())
+                .and_then(|keystore| keystore.public())
+                .map(|public| public.leaves)
+        };
+        assert_eq!(with(json!(16)), Ranges::prefix(16));
+        assert_eq!(
+            with(json!(12)),
+            Err("the keystore leaves 12 are not a power of two".into())
+        );
+        assert!(with(json!([{"first": 8, "last": 9}, {"first": 0, "last": 3}])).is_err());
+        assert!(with(json!([])).is_err());
+        assert!(with(json!("16")).is_err());
     }
 
     #[test]

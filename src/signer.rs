@@ -23,6 +23,7 @@ use crate::node::net::Network;
 use crate::node::serve::{self, Server, Session};
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Operator};
+use crate::ranges::Ranges;
 use crate::wots::Digest;
 
 /// The public rows, commitments and Merkle nodes of the keys, which all operators hold alike.
@@ -33,29 +34,30 @@ pub(crate) enum PublicTree {
     Cache(Cache),
 }
 
+/// The methods that take a leaf need one that the key covers, [`KeyShare::covers`].
 impl PublicTree {
-    fn keys(&self) -> usize {
+    fn ranges(&self) -> &Ranges {
         match self {
-            PublicTree::File(tree) => tree.keys,
-            PublicTree::Cache(cache) => cache.keys,
+            PublicTree::File(tree) => &tree.ranges,
+            PublicTree::Cache(cache) => &cache.ranges,
         }
     }
 
-    pub(crate) fn cpk(&self, leaf: usize) -> Vec<ChainRow> {
+    pub(crate) fn cpk(&self, leaf: u32) -> Vec<ChainRow> {
         match self {
             PublicTree::File(tree) => tree.cpk(leaf),
             PublicTree::Cache(cache) => cache.cpk(leaf),
         }
     }
 
-    pub(crate) fn commitment(&self, leaf: usize) -> Digest {
+    pub(crate) fn commitment(&self, leaf: u32) -> Digest {
         match self {
             PublicTree::File(tree) => tree.commitment(leaf),
             PublicTree::Cache(cache) => cache.commitment(leaf),
         }
     }
 
-    pub(crate) fn path(&self, leaf: usize) -> Vec<u8> {
+    pub(crate) fn path(&self, leaf: u32) -> Vec<u8> {
         match self {
             PublicTree::File(tree) => tree.path(leaf),
             PublicTree::Cache(cache) => cache.path(leaf),
@@ -125,10 +127,10 @@ impl KeyShare {
             (None, _) => {}
         }
         let cache = Cache::open(cache, &public.pubkey, &public.cache_checksum)?;
-        if cache.keys != public.leaves as usize {
+        if cache.ranges != public.leaves {
             return Err(format!(
-                "the cache has {} keys, the keystore {}",
-                cache.keys, public.leaves
+                "the cache has the leaves {}, the keystore {}",
+                cache.ranges, public.leaves
             ));
         }
         Ok(KeyShare {
@@ -158,9 +160,20 @@ impl KeyShare {
         self.group.n
     }
 
-    /// The count of keys of the tree: the leaves `0..leaves()` can sign.
+    /// The count of keys of the tree, the leaves of [`KeyShare::ranges`].
     pub fn leaves(&self) -> usize {
-        self.tree.keys()
+        self.tree.ranges().count() as usize
+    }
+
+    /// The leaves that can sign.
+    pub fn ranges(&self) -> &Ranges {
+        self.tree.ranges()
+    }
+
+    /// Whether the key has a one-time key at `leaf`. Every other leaf of the tree is a public surrogate, which cannot
+    /// sign.
+    pub fn covers(&self, leaf: u32) -> bool {
+        self.tree.ranges().contains(leaf)
     }
 
     /// The VRF seed that all operators know, if the key has one.
@@ -183,7 +196,7 @@ pub fn export(dir: &Path, password: &str, kdf: Kdf, keystore: &Path, cache: &Pat
         operators: key.group.n as u32,
         index: key.operator.id as u32,
         vrf: store::read_vrf_root(dir),
-        leaves: key.leaves() as u32,
+        leaves: key.ranges().clone(),
         cache_checksum,
     };
     let secret = Secret {
@@ -391,6 +404,7 @@ mod tests {
 
     use crate::dealer;
     use crate::dkg::{self, tests::settings};
+    use crate::keystore::Leaves;
     use crate::node::net;
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::signer::*;
@@ -403,11 +417,11 @@ mod tests {
 
     /// A DKG of 8 keys with 64 VRF slots at `t`-of-`(2t - 1)`, over the in-memory transport. It returns the public key.
     fn dkg(t: usize, dirs: &[TempDir]) -> [u8; 32] {
-        dkg_shape(2 * t - 1, None, 8, dirs)
+        dkg_shape(2 * t - 1, None, &Ranges::prefix(8).unwrap(), dirs)
     }
 
-    /// A DKG of `leaves` keys with 64 VRF slots at `n` operators with the threshold `threshold` of the request.
-    fn dkg_shape(n: usize, threshold: Option<usize>, leaves: u32, dirs: &[TempDir]) -> [u8; 32] {
+    /// A DKG of the leaves `ranges` with 64 VRF slots at `n` operators with the threshold `threshold` of the request.
+    fn dkg_shape(n: usize, threshold: Option<usize>, ranges: &Ranges, dirs: &[TempDir]) -> [u8; 32] {
         let networks = net::memory(n);
         let keys: Vec<Vec<u8>> = thread::scope(|s| {
             let handles: Vec<_> = networks
@@ -418,7 +432,7 @@ mod tests {
                         let keygen = (dir.to_path_buf(), settings(dkg::BATCH_SIZE));
                         let server = Server::new(network, None, dir.to_path_buf(), Some(keygen), TIMEOUT, None);
                         let keygen = Session::Keygen {
-                            leaves,
+                            ranges: ranges.clone(),
                             vrf_slots: 64,
                             threshold,
                         };
@@ -489,6 +503,83 @@ mod tests {
         }
     }
 
+    /// A DKG of three ranges of 8 leaves at `n` operators and threshold `t`, an export and a reload of each share from
+    /// its keystore and cache: the quorums sign at a leaf of each range, and a leaf in a gap or past the ranges is
+    /// refused.
+    fn a_dkg_of_several_ranges_signs_in_each_range_and_refuses_the_gaps(n: usize, t: usize, quorums: &[&[usize]]) {
+        let ranges = crate::cache::tests::three_ranges();
+        let dirs = temp_dirs(n);
+        let threshold = (n != 2 * t - 1).then_some(t);
+        let public_key = dkg_shape(n, threshold, &ranges, &dirs);
+        let keys = export_and_load(&dirs);
+        for (key, dir) in keys.iter().zip(&dirs) {
+            assert_eq!(
+                (key.public_key(), key.ranges(), key.leaves()),
+                (public_key, &ranges, 24)
+            );
+            let keystore = Keystore::read(&dir.join("keystore.json")).unwrap();
+            assert_eq!(keystore.public().unwrap().leaves, ranges);
+        }
+        let signers = signers(keys, &dirs, TIMEOUT);
+        let leaves = [3, (1 << 24) + 107, 1 << 30];
+        for (leaf, quorum) in leaves.into_iter().zip(quorums.iter().cycle()) {
+            let root = [leaf as u8 ^ 0x77; 32];
+            let signature = signers[quorum[0]]
+                .submit_with_quorum(leaf, root, quorum)
+                .wait()
+                .unwrap();
+            assert_eq!(signature[..4], leaf.to_le_bytes());
+            assert!(verifies(&public_key, &root, &signature));
+            assert!(!verifies(&public_key, &[0; 32], &signature));
+        }
+        for gap in [
+            8,
+            (1 << 24) + 99,
+            (1 << 24) + 108,
+            (1 << 30) - 1,
+            (1 << 30) + 8,
+            u32::MAX,
+        ] {
+            let refused = signers[0].sign(gap, [1; 32]).unwrap_err();
+            assert_eq!(refused, SignError::Refused(format!("leaf {gap} has no key")));
+        }
+    }
+
+    #[test]
+    fn a_dkg_of_several_ranges_at_2_of_3_signs_in_each_range_and_refuses_the_gaps() {
+        a_dkg_of_several_ranges_signs_in_each_range_and_refuses_the_gaps(3, 2, &[&[0, 1], &[1, 2], &[0, 2]]);
+    }
+
+    #[test]
+    fn a_dkg_of_several_ranges_at_3_of_4_signs_in_each_range_and_refuses_the_gaps() {
+        a_dkg_of_several_ranges_signs_in_each_range_and_refuses_the_gaps(4, 3, &[&[0, 1, 2], &[1, 2, 3], &[0, 2, 3]]);
+    }
+
+    /// The keystores and caches of the charon spike, written before the ranges with `"leaves": 16` and the 40-byte
+    /// cache header, still load as the prefix of 16 leaves.
+    #[test]
+    fn the_keystores_and_caches_of_the_charon_spike_from_before_the_ranges_load_as_a_prefix() {
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/charon-spike/testdata");
+        for (dir, n) in [(testdata.clone(), 3), (testdata.join("3of4"), 4)] {
+            let pubkey = std::fs::read_to_string(dir.join("pubkey.hex")).unwrap();
+            for id in [0, n - 1] {
+                let keystore = Keystore::read(&dir.join(format!("keystore-{id}.json"))).unwrap();
+                assert_eq!(keystore.leaves, crate::keystore::Leaves::Count(16));
+                let key = KeyShare::from_keystore(&keystore, "pqspike", &dir.join("cache.ssz")).unwrap();
+                assert_eq!(
+                    (key.id(), key.operators(), key.ranges()),
+                    (id, n, &Ranges::prefix(16).unwrap())
+                );
+                assert_eq!(hex::encode(key.public_key()), pubkey.trim());
+                // The path of a leaf folds to the root of the public key, as the cache rebuilt it.
+                let PublicTree::Cache(cache) = &key.tree else {
+                    unreachable!()
+                };
+                assert_eq!(cache.path(15).len(), 16 * 32);
+            }
+        }
+    }
+
     #[test]
     fn a_dkg_at_3_of_5_exports_and_signs_with_two_quorums() {
         let dirs = temp_dirs(5);
@@ -503,7 +594,7 @@ mod tests {
     #[test]
     fn after_a_dkg_at_3_of_4_and_an_export_each_of_the_four_quorums_signs_at_several_leaves_with_one_signature() {
         let dirs = temp_dirs(4);
-        let public_key = dkg_shape(4, Some(3), 16, &dirs);
+        let public_key = dkg_shape(4, Some(3), &Ranges::prefix(16).unwrap(), &dirs);
         for (id, dir) in dirs.iter().enumerate() {
             let key = KeyShare::from_prawns(dir).unwrap();
             assert_eq!(
@@ -612,7 +703,14 @@ mod tests {
     fn dealt_shape(n: usize, t: usize, dirs: &[TempDir]) -> Vec<KeyShare> {
         let (group, rng) = (crate::prawns::Group::shape(n, t).unwrap(), &mut StdRng::from_os_rng());
         let (all_seeds, k_ij) = dealer::secrets(&group, rng);
-        dealer::deal(dirs, &group, rand::Rng::random(rng), &all_seeds, &k_ij, 8);
+        dealer::deal(
+            dirs,
+            &group,
+            rand::Rng::random(rng),
+            &all_seeds,
+            &k_ij,
+            &crate::ranges::Ranges::prefix(8).unwrap(),
+        );
         dirs.iter().map(|dir| KeyShare::from_prawns(dir).unwrap()).collect()
     }
 
@@ -798,8 +896,8 @@ mod tests {
         let another = Some("the cache is of another key".to_string());
         assert_eq!(load(&|k| k.pubkey.replace_range(..2, "00")), another);
         assert_eq!(
-            load(&|k| k.leaves = 16),
-            Some("the cache has 8 keys, the keystore 16".into())
+            load(&|k| k.leaves = Leaves::Count(16)),
+            Some("the cache has the leaves [0, 7], the keystore [0, 15]".into())
         );
         let no_seed = Some("the keystore has a vrf_root and no VRF seed".to_string());
         assert_eq!(

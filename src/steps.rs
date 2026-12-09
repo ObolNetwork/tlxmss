@@ -108,9 +108,10 @@ impl Signer {
         Ok(sorted)
     }
 
-    fn leaf(&self, leaf: u32) -> Result<usize, StepError> {
-        match (leaf as usize) < self.key.leaves() {
-            true => Ok(leaf as usize),
+    /// The leaf, if the key covers it: a leaf in a gap between its ranges, or past them, has no key.
+    fn leaf(&self, leaf: u32) -> Result<u32, StepError> {
+        match self.key.covers(leaf) {
+            true => Ok(leaf),
             false => Err(StepError::Refused(format!("leaf {leaf} has no key"))),
         }
     }
@@ -204,7 +205,6 @@ impl Signer {
             return Err(StepError::Invalid("one share for each quorum member".into()));
         }
         self.check_rho(leaf, rho)?;
-        let index = leaf as usize;
         let (randomizer, digits) = self.grind(leaf, root, rho)?;
         let count = digits.iter().filter(|&&digit| digit < 3).count();
         if let Some(k) = shares.iter().position(|share| share.len() != 16 * count) {
@@ -215,7 +215,7 @@ impl Signer {
                 16 * count
             )));
         }
-        let cpk = self.key.tree.cpk(index);
+        let cpk = self.key.tree.cpk(leaf);
         let mut opened = (0..count).map(|k| {
             shares.iter().fold([0; 16], |value, share| {
                 xor(value, share[16 * k..16 * k + 16].try_into().unwrap())
@@ -234,7 +234,7 @@ impl Signer {
             &leaf.to_le_bytes()[..],
             &randomizer,
             &sigma.concat(),
-            &self.key.tree.path(index),
+            &self.key.tree.path(leaf),
         ]
         .concat();
         match wots::verify(&self.key.public_key(), root, &signature) {
@@ -256,6 +256,7 @@ mod tests {
     use crate::node::net;
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::prawns::Group;
+    use crate::ranges::Ranges;
     use crate::signer::{KeyShare, ThresholdSigner};
     use crate::steps::*;
 
@@ -268,7 +269,14 @@ mod tests {
     fn dealt_shape(n: usize, t: usize) -> Vec<TempDir> {
         let (dirs, group, rng) = (temp_dirs(n), Group::shape(n, t).unwrap(), &mut StdRng::from_os_rng());
         let (all_seeds, k_ij) = dealer::secrets(&group, rng);
-        dealer::deal(&dirs, &group, rng.random(), &all_seeds, &k_ij, 8);
+        dealer::deal(
+            &dirs,
+            &group,
+            rng.random(),
+            &all_seeds,
+            &k_ij,
+            &Ranges::prefix(8).unwrap(),
+        );
         dirs
     }
 
