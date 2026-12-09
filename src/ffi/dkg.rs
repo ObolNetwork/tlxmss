@@ -485,7 +485,7 @@ pub unsafe extern "C" fn tlxmss_dkg_peer_gone(
     }
 }
 
-/// Writes the outcome so far to `*result`. It returns [`OK`] while the ceremony runs and once it is done, and the error
+/// Writes the outcome so far to `*result`. It returns [`OK`](crate::ffi::OK) while the ceremony runs and once it is done, and the error
 /// of the ceremony, [`FAILED`] or [`PANIC`] with its reason, once it failed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_dkg_poll(
@@ -640,7 +640,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
 }
 
 /// Wipes the staging directory of a ceremony after [`tlxmss_dkg_free`]: it overwrites each file of the key share with
-/// zeros, syncs and removes it, and leaves the directory empty ([`store::cleanup_staging`]). [`OK`] once all is wiped
+/// zeros, syncs and removes it, and leaves the directory empty ([`store::cleanup_staging`]). [`OK`](crate::ffi::OK) once all is wiped
 /// or the directory does not exist; [`ERASURE`] with every failure otherwise, as a file that may still hold secrets;
 /// [`INVALID`] for a directory that holds anything a ceremony does not write, which it leaves untouched. The overwrite
 /// cannot reach copies that a copy-on-write file system, a snapshot or a flash device keeps: the storage requirement
@@ -1262,13 +1262,19 @@ mod tests {
         fs::remove_file(staging.join("notes")).unwrap();
         // A folder that cannot be changed: the files stay, and the cleanup says which.
         let prawns = staging.join("prawns");
-        fs::set_permissions(&prawns, fs::Permissions::from_mode(0o500)).unwrap();
-        let (code, err) = cleanup(&staging);
-        fs::set_permissions(&prawns, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(code, ERASURE);
-        assert!(err.contains("Permission denied"), "{err}");
-        assert!(store::key_exists(&staging));
-        assert_eq!(cleanup(&staging), (OK, String::new()));
+        if !store::tests::root() {
+            fs::set_permissions(&prawns, fs::Permissions::from_mode(0o500)).unwrap();
+            let (code, err) = cleanup(&staging);
+            fs::set_permissions(&prawns, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(code, ERASURE);
+            assert!(err.contains("Permission denied"), "{err}");
+            assert!(store::key_exists(&staging));
+        }
+        // The staging directory through a link to its storage, as a tmpfs mount.
+        let link = ceremony.dirs[0].join("staging-link");
+        std::os::unix::fs::symlink(&staging, &link).unwrap();
+        assert_eq!(cleanup(&link), (OK, String::new()));
+        assert!(!store::key_exists(&staging));
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
         // Wiped already, or never made.
         assert_eq!(cleanup(&staging).0, OK);

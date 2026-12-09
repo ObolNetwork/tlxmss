@@ -199,7 +199,8 @@ pub fn try_sync_dir(dir: &Path) -> Result<(), String> {
 /// overwrite or remove may still hold secrets.
 pub fn cleanup_staging(dir: &Path) -> Result<(), Cleanup> {
     let failed = |error: std::io::Error| Cleanup::Failed(format!("{}: {error}", dir.display()));
-    let metadata = match fs::symlink_metadata(dir) {
+    // The directory itself may be a link to its storage, such as a tmpfs mount; nothing below it is followed.
+    let metadata = match fs::metadata(dir) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(failed(error)),
         Ok(metadata) => metadata,
@@ -581,9 +582,18 @@ pub mod tests {
 
     /// The erasure of the MPC keys overwrites them before it removes them, returns a failure instead of ignoring it,
     /// and takes a missing file as erased.
+    /// Whether the tests run as root, whom a read-only folder does not stop.
+    pub fn root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self").is_ok_and(|metadata| metadata.uid() == 0)
+    }
+
     #[test]
     fn the_erasure_of_the_mpc_keys_reports_a_failure() {
         use std::os::unix::fs::PermissionsExt;
+        if root() {
+            return;
+        }
         let dir = temp_dir();
         assert_eq!(erase_mpc_keys(&dir), Ok(()));
         write_mpc_keys(&dir, &[[7; 32], [8; 32]]);
