@@ -1,11 +1,22 @@
 /*
- * The C ABI of the tlxmss signing steps (src/ffi.rs, src/steps.rs). Hand-written: keep it in step with src/ffi.rs.
+ * The C ABI of the tlxmss signing steps (src/ffi.rs, src/steps.rs) and of a key ceremony over a host transport
+ * (src/ffi/dkg.rs). Hand-written: keep it in step with src/ffi.rs and src/ffi/dkg.rs.
  *
  * Link the static library of `cargo build --release` (target/release/libtlxmss.a) with -lm -ldl -lpthread.
  *
- * Each function but tlxmss_signer_free and tlxmss_verify returns TLXMSS_OK or an error code, and writes the error
+ * Each function but tlxmss_signer_free, tlxmss_combiner_free and tlxmss_verify returns TLXMSS_OK or an error code, and writes the error
  * text, NUL-terminated and cut to fit, to `err` of `err_len` bytes if `err` is not null. A handle is safe to use from
  * several threads at once.
+ *
+ * Handle lifetimes: tlxmss_signer_free and tlxmss_combiner_free are safe against calls in flight on other threads. A
+ * handle is a lock around its state: each call holds it shared, the free takes it exclusively, so the free waits for
+ * the calls in flight, then drops the state (for a signer: the key share and the lock of its records). The free leaves
+ * a small shell (a few dozen bytes) allocated and never reuses it, so a later call on the freed handle returns
+ * TLXMSS_INVALID ("the signer is freed") instead of touching freed memory, and a second free does nothing.
+ *
+ * Passwords are byte buffers (`password`, `password_len`), UTF-8 as ERC-2335 asks (TLXMSS_INVALID otherwise). The
+ * caller owns the buffer and wipes it after the call; the library reads it during the call only and keeps no copy
+ * past the call, other than in buffers it zeroes on drop. It need not be NUL-terminated.
  *
  * The flow of a signing at `leaf` of the 32-byte `root` with a quorum J of t operators:
  *   round 1: each member of J sends tlxmss_round1_share(leaf, J, context); release it only once `root` is fixed at
@@ -13,6 +24,11 @@
  *   rho     = tlxmss_combine_round1(leaf, J, the parts in the order of J), checked against the commitment c_e;
  *   round 2: each member of J sends tlxmss_round2_shares(leaf, root, J, rho), which first records root at leaf;
  *   sig     = tlxmss_combine_round2(leaf, root, J, rho, the parts in the order of J), 1,556 bytes, verified.
+ *
+ * Combining needs no secret. A host that only combines, such as a DV client next to the validator clients that hold the
+ * shares, opens a TlxmssCombiner (tlxmss_combiner_open_pinned) from the public cache and the clear fields of a keystore (or
+ * of its public part, the keystore without `crypto`): it takes no password, never reads `crypto`, and checks rho,
+ * combines both rounds and verifies exactly as a signer does, with the same results.
  */
 #ifndef TLXMSS_H
 #define TLXMSS_H
@@ -31,19 +47,94 @@ extern "C" {
 #define TLXMSS_LOAD 4    /* the keystore or the cache does not load */
 #define TLXMSS_BUFFER 5  /* the output buffer is too small */
 #define TLXMSS_PANIC 6   /* a panic in the library, as an I/O error on the records */
+#define TLXMSS_ERASURE 7 /* temporary ceremony secrets could not be wiped (see the DKG section) */
+
+/* How tlxmss_signer_open and tlxmss_signer_open_pinned open the leaf records. There is no default: 0 is TLXMSS_INVALID.
+ *   PROVISION: the first open after the ceremony. Makes the records directory if needed and a fresh record for every
+ *              range; refuses (TLXMSS_LOAD) a directory that holds any record.
+ *   RESUME:    every later open. Needs the record of every range, bound to this share; refuses (TLXMSS_LOAD) a missing
+ *              directory or record, a damaged or truncated record, a record of another public key, operator index or
+ *              range, and a record that still awaits its recovery fence. It never makes anything.
+ *   RECOVER:   the records are lost or may be stale (a wipe, a restore from backup, a move to a new host). Keeps the
+ *              records of this share that exist, makes the missing ones, and marks every range pending, durably, before
+ *              it returns. A pending range refuses round 1 and round 2 (TLXMSS_REFUSED) until tlxmss_signer_raise_floor
+ *              installs its fence: for the attestation range the leaf of the startup epoch + 2, for a counter range the
+ *              leaf of its accepted recovery cursor. A RESUME of a pending record is refused, so a recovery that stops
+ *              before its fences is recovered again. A damaged or foreign record is refused here too: move it aside.
+ * A byte-identical restore of old records cannot be told from current ones by the files alone: any restore of the
+ * records goes through RECOVER. */
+#define TLXMSS_OPEN_PROVISION 1
+#define TLXMSS_OPEN_RESUME 2
+#define TLXMSS_OPEN_RECOVER 3
 
 #define TLXMSS_SIGNATURE_SIZE 1556
 #define TLXMSS_ROUND2_MAX 1024 /* 16 bytes for each of at most 64 chains */
 
 typedef struct TlxmssSigner TlxmssSigner;
 
-int tlxmss_signer_open(const char *keystore, const char *password, const char *cache, const char *records,
-                       TlxmssSigner **out, char *err, size_t err_len);
+/* A range of leaves of a key, inclusive. A key covers a few sorted, disjoint ranges (at most 16); every other leaf of
+ * the tree of height 32 is a public surrogate and cannot sign: the steps refuse it with TLXMSS_REFUSED. */
+typedef struct TlxmssRange {
+    uint32_t first;
+    uint32_t last;
+} TlxmssRange;
 
+/* The fields of a key that the operator-signed cluster lock pins: the group public key, the SHA-256 of the public
+ * cache, the shape and the leaf ranges (canonical or not). A keystore's own cache_checksum only shows that the keystore
+ * and the cache came together; the pin shows they are the ones the operators agreed at the ceremony. */
+typedef struct TlxmssPin {
+    uint8_t public_key[32];
+    uint8_t cache_sha256[32];
+    uint32_t threshold;
+    uint32_t operators;
+    const TlxmssRange *ranges;
+    size_t range_count;
+} TlxmssPin;
+
+/* Opens a key share without a pin: for ceremony tooling that checks its own output before a lock exists. A validator
+ * client imports with tlxmss_signer_open_pinned. `mode` is a TLXMSS_OPEN_*. */
+int tlxmss_signer_open(const char *keystore, const uint8_t *password, size_t password_len, const char *cache,
+                       const char *records, uint32_t mode, TlxmssSigner **out, char *err, size_t err_len);
+
+/* As tlxmss_signer_open, after checking the clear fields of the keystore against `expected` (not null): TLXMSS_LOAD if
+ * any differs.
+ *
+ * The leaf records in `records` are a leaf guard per range of the key (src/guard.rs): a base, a window of 64 leaves
+ * above it with the root of each used leaf, and the last (leaf, root), constant size, written and synced (file and
+ * directory) before tlxmss_round2_shares releases anything. Leaves of a range may complete out of order within the
+ * window; a leaf below the window, or a used leaf with another root, is TLXMSS_REFUSED; an identical re-sign is
+ * allowed. tlxmss_round1_share consults the same guard without I/O: it refuses a leaf below the window and a pending
+ * range. The header of each record carries the group public key, the operator index and the range, checked on every
+ * open.
+ *
+ * The signer owns the single-writer rule: it takes an exclusive lock on `records`/leafguard.lock before it reads or
+ * writes a record and holds it until tlxmss_signer_free, so a second handle on the directory, in this or another
+ * process, is TLXMSS_LOAD ("another signer holds the leaf records"). */
+int tlxmss_signer_open_pinned(const char *keystore, const uint8_t *password, size_t password_len, const char *cache,
+                              const char *records, uint32_t mode, const TlxmssPin *expected, TlxmssSigner **out,
+                              char *err, size_t err_len);
+
+/* Raises the base of the leaf guard of the range of `floor` to `floor`, durably (a fresh-start floor); it never lowers
+ * a base. On a range that awaits its recovery fence (TLXMSS_OPEN_RECOVER) it installs the fence in the same durable
+ * write: the range takes both rounds again, from `floor`. TLXMSS_REFUSED for a leaf with no key. */
+int tlxmss_signer_raise_floor(const TlxmssSigner *signer, uint32_t floor, char *err, size_t err_len);
+
+/* The guard state of the range of `leaf`: `*pending` 1 while it awaits its recovery fence, else 0; `*base` the lowest
+ * leaf that is not closed. TLXMSS_REFUSED for a leaf with no key. */
+int tlxmss_signer_guard_state(const TlxmssSigner *signer, uint32_t leaf, uint32_t *pending, uint32_t *base, char *err,
+                              size_t err_len);
+
+/* Waits for the calls in flight, then drops the key share and releases the records (see "Handle lifetimes"). */
 void tlxmss_signer_free(TlxmssSigner *signer);
 
+/* `leaves` is the count of the leaves of all ranges of the key; tlxmss_signer_ranges gives the ranges. */
 int tlxmss_signer_info(const TlxmssSigner *signer, uint32_t *id, uint32_t *threshold, uint32_t *operators,
                        uint32_t *leaves, uint8_t public_key[32], char *err, size_t err_len);
+
+/* The ranges of the key in canonical order into `ranges` of `cap` entries (16 always suffice); `*len` gets their count,
+ * also with TLXMSS_BUFFER when `cap` is too small. */
+int tlxmss_signer_ranges(const TlxmssSigner *signer, TlxmssRange *ranges, size_t cap, size_t *len, char *err,
+                         size_t err_len);
 
 int tlxmss_round1_share(const TlxmssSigner *signer, uint32_t leaf, const uint32_t *quorum, size_t quorum_len,
                         const uint8_t context[32], uint8_t share[16], char *err, size_t err_len);
@@ -61,9 +152,163 @@ int tlxmss_combine_round2(const TlxmssSigner *signer, uint32_t leaf, const uint8
                           size_t quorum_len, const uint8_t rho[16], const uint8_t *shares, size_t share_len,
                           uint8_t signature[TLXMSS_SIGNATURE_SIZE], char *err, size_t err_len);
 
+/*
+ * The combiner: public data only.
+ *
+ * `public` is the path of a keystore JSON or of its public part. Only the clear fields `version`, `scheme`, `pubkey`,
+ * `threshold`, `operators`, `leaves` and `cache_checksum` are read; `crypto` may be absent or anything, and `index` is
+ * not needed. They must equal `expected` (not null), the pin of the key in the operator-signed cluster lock. The SHA-256
+ * of `cache` must be the pinned checksum, its chain ends must give the root of `pubkey`, and its leaves must be
+ * `leaves` (TLXMSS_LOAD otherwise). Any operator's keystore of a key gives the same combiner. There is no unpinned
+ * combiner open.
+ */
+typedef struct TlxmssCombiner TlxmssCombiner;
+
+int tlxmss_combiner_open_pinned(const char *public_json, const char *cache, const TlxmssPin *expected,
+                                TlxmssCombiner **out, char *err, size_t err_len);
+
+/* As tlxmss_signer_free: waits for the calls in flight; a later call is TLXMSS_INVALID. */
+void tlxmss_combiner_free(TlxmssCombiner *combiner);
+
+/* As tlxmss_signer_info, without an operator number. */
+int tlxmss_combiner_info(const TlxmssCombiner *combiner, uint32_t *threshold, uint32_t *operators, uint32_t *leaves,
+                         uint8_t public_key[32], char *err, size_t err_len);
+
+/* As tlxmss_signer_ranges. */
+int tlxmss_combiner_ranges(const TlxmssCombiner *combiner, TlxmssRange *ranges, size_t cap, size_t *len, char *err,
+                           size_t err_len);
+
+/* TLXMSS_OK if `rho` is the value of the commitment c_e of `leaf`, TLXMSS_FAILED if not, TLXMSS_REFUSED for a leaf with
+ * no key. */
+int tlxmss_combiner_check_rho(const TlxmssCombiner *combiner, uint32_t leaf, const uint8_t rho[16], char *err,
+                              size_t err_len);
+
+/* As tlxmss_combine_round1. */
+int tlxmss_combiner_combine_round1(const TlxmssCombiner *combiner, uint32_t leaf, const uint32_t *quorum,
+                                   size_t quorum_len, const uint8_t *shares, uint8_t rho[16], char *err,
+                                   size_t err_len);
+
+/* As tlxmss_combine_round2: the same signature for the same parts, verified. */
+int tlxmss_combiner_combine_round2(const TlxmssCombiner *combiner, uint32_t leaf, const uint8_t root[32],
+                                   const uint32_t *quorum, size_t quorum_len, const uint8_t rho[16],
+                                   const uint8_t *shares, size_t share_len, uint8_t signature[TLXMSS_SIGNATURE_SIZE],
+                                   char *err, size_t err_len);
+
 /* 1 if the signature passes the leanVM verifier, else 0. */
 int tlxmss_verify(const uint8_t public_key[32], const uint8_t message[32], const uint8_t *signature,
                   size_t signature_len);
+
+/*
+ * A key ceremony (DKG) over a transport of the host (src/ffi/dkg.rs). Each operator of the cluster runs one handle;
+ * the ceremony is the one of `tlxmss serve` and `tlxmss dkg`, with the same session round, tags and vote.
+ *
+ *   - tlxmss_dkg_new_ranges starts the ceremony of operator `id` of `n` for a key of the leaves `ranges` on a runtime of
+ *     its own and returns at once. tlxmss_dkg_new is its convenience for the first `leaves` leaves, a power of two.
+ *     All operators must pass the same ranges; the session round aborts otherwise.
+ *   - Each frame to peer j goes out through `send_cb(cb_ctx, j, tag, words, words_len)`, from any thread of the
+ *     ceremony. `words` is valid only during the call: copy it. Return nonzero if the frame is taken, 0 once the peer is
+ *     gone. The callback may block for backpressure, but must not wait for this handle to make progress. It also runs
+ *     during tlxmss_dkg_free (abort frames of dropped channels), never after tlxmss_dkg_free returns.
+ *   - The host passes each frame from peer j, in the order j sent them, to tlxmss_dkg_deliver, and calls
+ *     tlxmss_dkg_peer_gone when the transport to j breaks: the frames delivered stay, later ones are dropped, no frame
+ *     goes to j, and the ceremony fails if it still needs j. A frame is a tag and its words; the host does not parse it.
+ *   - Frames can arrive before the host creates the handle; the host buffers them and delivers them afterwards.
+ *   - `session` (>= 1) is the same at all operators and new for each ceremony on one transport, so the tags of two
+ *     ceremonies never meet.
+ *   - tlxmss_dkg_poll / tlxmss_dkg_wait return TLXMSS_OK with status RUNNING or DONE, or the error of a failed ceremony
+ *     (TLXMSS_FAILED, or TLXMSS_PANIC for a panic, as an I/O error on `staging_dir`) with status ABORTED. TLXMSS_ERASURE
+ *     with status ABORTED means the key is complete in `staging_dir` (tlxmss_dkg_export works) but erasing its MPC
+ *     keys failed: the caller decides whether to export and destroy the staging storage, or to wipe it and abandon.
+ *
+ * The staging directory. `staging_dir` holds the key share, the VRF seed and the MPC keys UNENCRYPTED while the
+ * ceremony runs and until it is wiped. It is a required argument with no default, and it must be:
+ *   - on storage in RAM (tmpfs) or under encryption whose key goes with the storage, never on a disk that is backed up,
+ *     snapshotted or reused: an overwrite cannot reach copies that a copy-on-write file system, a snapshot or a flash
+ *     device keeps;
+ *   - apart from `output_dir`, where the keystore and the cache go and which the operator keeps and backs up: neither
+ *     may be the other or inside it, after symbolic links resolve (TLXMSS_INVALID otherwise). tlxmss_dkg_export checks
+ *     the folders of its keystore and cache the same way.
+ * After tlxmss_dkg_export (or on abandoning a failed ceremony), and after tlxmss_dkg_free, call
+ * tlxmss_dkg_cleanup_staging and act on its result: it is the only step that removes the plaintext.
+ */
+
+#define TLXMSS_DKG_RUNNING 0
+#define TLXMSS_DKG_DONE 1
+#define TLXMSS_DKG_ABORTED 2
+
+#define TLXMSS_KDF_SCRYPT 0 /* kdf_param: log2 N, default 18 (r = 8, p = 1) */
+#define TLXMSS_KDF_PBKDF2 1 /* kdf_param: c, default 262144 */
+
+typedef struct TlxmssDkg TlxmssDkg;
+
+typedef int (*tlxmss_send_cb)(void *ctx, uint32_t peer, uint64_t tag, const uint64_t *words, size_t words_len);
+
+/* A zero field takes its default. All operators must use the same batch_size and reshare. */
+typedef struct TlxmssDkgSettings {
+    uint32_t batch_size;      /* a multiple of 4, default 128 */
+    uint32_t concurrency;     /* batches in flight, default 2 x available parallelism */
+    uint32_t time_limit_secs; /* default 86400 */
+    uint32_t reshare;         /* 0 or 1: collector (default), 2: peer */
+    uint32_t threads;         /* runtime worker threads, default available parallelism */
+} TlxmssDkgSettings;
+
+typedef struct TlxmssDkgResult {
+    uint32_t status; /* TLXMSS_DKG_* */
+    uint32_t has_vrf_root;
+    uint8_t public_key[32];
+    uint8_t vrf_root[32];
+} TlxmssDkgResult;
+
+typedef struct TlxmssDkgStats {
+    uint64_t bytes_sent; /* bytes of frame words sent, headers excluded */
+    uint64_t rounds;     /* most rounds of a finished tree batch */
+    uint64_t batches_done;
+    uint64_t batches_total; /* 0 until the seed generation and the session round end */
+    uint64_t elapsed_ms;
+    uint32_t status; /* TLXMSS_DKG_* */
+} TlxmssDkgStats;
+
+/* TLXMSS_OK if the DKG supports t-of-n (2-of-3, 3-of-4, 3-of-5, ...), else TLXMSS_INVALID with the reason. */
+int tlxmss_dkg_check_shape(uint32_t n, uint32_t t, char *err, size_t err_len);
+
+/* `ranges` holds `range_count` ranges: sorted, disjoint (adjacent ones merge), at most 16, at most 2^31 leaves in all.
+ * The cost of the ceremony is per leaf, wherever the leaves are. `settings` may be null. `staging_dir` must hold no
+ * key and be apart from `output_dir` (see "The staging directory"); it is made (mode 0700) if missing. */
+int tlxmss_dkg_new_ranges(uint32_t id, uint32_t n, uint32_t t, const TlxmssRange *ranges, size_t range_count,
+                          uint32_t vrf_slots, uint32_t session, const char *staging_dir, const char *output_dir,
+                          const TlxmssDkgSettings *settings, tlxmss_send_cb send_cb, void *cb_ctx, TlxmssDkg **out,
+                          char *err, size_t err_len);
+
+/* The key of the first `leaves` leaves, a power of two: tlxmss_dkg_new_ranges with the range [0, leaves - 1]. */
+int tlxmss_dkg_new(uint32_t id, uint32_t n, uint32_t t, uint32_t leaves, uint32_t vrf_slots, uint32_t session,
+                   const char *staging_dir, const char *output_dir, const TlxmssDkgSettings *settings,
+                   tlxmss_send_cb send_cb, void *cb_ctx, TlxmssDkg **out, char *err, size_t err_len);
+
+int tlxmss_dkg_deliver(const TlxmssDkg *dkg, uint32_t peer, uint64_t tag, const uint64_t *words, size_t words_len,
+                       char *err, size_t err_len);
+
+int tlxmss_dkg_peer_gone(const TlxmssDkg *dkg, uint32_t peer, char *err, size_t err_len);
+
+int tlxmss_dkg_poll(const TlxmssDkg *dkg, TlxmssDkgResult *result, char *err, size_t err_len);
+
+int tlxmss_dkg_wait(const TlxmssDkg *dkg, uint64_t timeout_ms, TlxmssDkgResult *result, char *err, size_t err_len);
+
+int tlxmss_dkg_stats(const TlxmssDkg *dkg, TlxmssDkgStats *stats, char *err, size_t err_len);
+
+/* Stops the ceremony if it runs and frees the handle. A null handle is fine. */
+void tlxmss_dkg_free(TlxmssDkg *dkg);
+
+/* Writes the keystore (scheme "tlxmss") and the public cache of the key share in the staging directory `dir`, as
+ * `tlxmss export`. The 32-byte public key goes to `public_key` if it is not null. The folders of `keystore` and `cache`
+ * must be apart from `dir` (TLXMSS_INVALID otherwise). The password is a byte buffer, as for tlxmss_signer_open. */
+int tlxmss_dkg_export(const char *dir, const uint8_t *password, size_t password_len, uint32_t kdf, uint32_t kdf_param,
+                      const char *keystore, const char *cache, uint8_t *public_key, char *err, size_t err_len);
+
+/* Wipes the staging directory after tlxmss_dkg_free: each file of the key share is overwritten with zeros, synced and
+ * removed, and the directory is left empty and synced. TLXMSS_OK once all is wiped, or if the directory does not
+ * exist; TLXMSS_ERASURE with every failure (files that may still hold secrets) otherwise; TLXMSS_INVALID, touching
+ * nothing, for a directory that holds anything a ceremony does not write. Safe to call again. */
+int tlxmss_dkg_cleanup_staging(const char *staging_dir, char *err, size_t err_len);
 
 #ifdef __cplusplus
 }

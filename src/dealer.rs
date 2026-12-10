@@ -10,7 +10,8 @@ use rand::{CryptoRng, Rng};
 use crate::dkg::mpc::MpcGroup;
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Key, Operator, prf};
-use crate::wots::{self, Digest, LOG_LIFETIME, MAX_KEYS, V, prf_address, randomizer_address, xor};
+use crate::ranges::Ranges;
+use crate::wots::{self, Digest, MAX_KEYS, V, prf_address, randomizer_address, xor};
 
 /// The WOTS key generation for the one-time keys `keys`, in the clear from the seeds of all terms. It gives the
 /// leaves, the rows of `cpk` and the commitments that a ceremony opens.
@@ -43,25 +44,24 @@ pub fn keygen_wots(
     (leaves, cpk, commitments)
 }
 
-/// Writes the signing setup of operator `i` to `dirs[i]`, for the first `leaves` keys of the key with these secrets.
-/// The tree has the next power of two of `leaves` keys.
+/// Writes the signing setup of operator `i` to `dirs[i]`, for the leaves `ranges` of the key with these secrets.
 pub fn deal(
     dirs: &[impl AsRef<Path>],
     group: &Group,
     public_parameter: Digest,
     all_seeds: &[Key],
     k_ij: &[Vec<Key>],
-    leaves: u32,
+    ranges: &Ranges,
 ) {
-    assert!(dirs.len() == group.n && (1..=MAX_KEYS).contains(&leaves));
-    let keys: Vec<u32> = (0..leaves.next_power_of_two()).collect();
+    assert!(dirs.len() == group.n);
+    let keys: Vec<u32> = ranges.leaves().collect();
     let (leaves, cpk, commitments) = keygen_wots(all_seeds, public_parameter, &keys);
-    let levels = wots::levels(&public_parameter, leaves);
-    let pk = [levels[LOG_LIFETIME][0], public_parameter].concat();
-    let tree = Tree::bytes(&levels, &cpk, &commitments);
+    let levels = wots::Levels::new(&public_parameter, ranges, leaves);
+    let pk = [levels.root(), public_parameter].concat();
+    let tree = Tree::bytes(&levels.nodes, &cpk, &commitments);
     for (id, dir) in dirs.iter().enumerate() {
         operator(group, id, public_parameter, all_seeds, k_ij).write(dir.as_ref(), group);
-        store::write_tree(dir.as_ref(), &tree);
+        store::write_tree(dir.as_ref(), ranges, &tree);
         store::write_pk(dir.as_ref(), &pk);
     }
 }
@@ -69,10 +69,17 @@ pub fn deal(
 /// `KeyGen` of PRAWNS for a leanXMSS key of `n = dirs.len()` operators with the first `leaves` keys. The threshold is
 /// `t = (n + 1) / 2`, as in the DKG. It samples the secrets, writes the signing setup of each operator with `deal`, and
 /// drops the secrets.
+/// The tree has the next power of two of `leaves` keys.
 pub fn keygen(dirs: &[impl AsRef<Path>], leaves: u32, rng: &mut impl CryptoRng) {
+    assert!((1..=MAX_KEYS).contains(&leaves));
+    keygen_ranges(dirs, &Ranges::prefix(leaves.next_power_of_two()).unwrap(), rng)
+}
+
+/// As [`keygen`], for the leaves `ranges`.
+pub fn keygen_ranges(dirs: &[impl AsRef<Path>], ranges: &Ranges, rng: &mut impl CryptoRng) {
     let group = Group::new(dirs.len().div_ceil(2));
     let (all_seeds, k_ij) = secrets(&group, rng);
-    deal(dirs, &group, rng.random(), &all_seeds, &k_ij, leaves)
+    deal(dirs, &group, rng.random(), &all_seeds, &k_ij, ranges)
 }
 
 /// The key share of operator `id` from the seeds of all terms and the pair keys of each operator.
@@ -153,7 +160,7 @@ mod tests {
             })
         });
         assert_eq!(verifies, [true; 3]);
-        Tree::open(&dirs[0]).keys
+        Tree::open(&dirs[0]).keys()
     }
 
     #[test]

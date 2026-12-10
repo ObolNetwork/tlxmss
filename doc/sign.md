@@ -4,7 +4,7 @@
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
 > [!NOTE]
-> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over its first $2^k$ keys with public surrogates (Section 3.1), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates ([`dkg.md`](dkg.md) Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
 
 This note gives the signing protocol. It needs no MPC. It uses the threshold PRF of [BBDLN26](https://eprint.iacr.org/2026/2142) and the outputs of the key generation in [`dkg.md`](dkg.md).
 
@@ -233,6 +233,7 @@ The corruption is adaptive [BBDLN26, Def. 3.2](https://eprint.iacr.org/2026/2142
 - Each honest operator signs at most one message at a key, but two quorums can have different honest operators. With $`D = \{0\}`$ in a 2-of-3 committee, the quorums $`\{0, 1\}`$ and $`\{0, 2\}`$ can sign two messages at one key.
 - So the honest operators agree on $(e, m)$ before any of them sends a part, as in 3.1. The formal game has this agreement as the field `bound` of `Tsig.SignerState`.
 - The exchange of the proof of concept stops at $n - Q + 1$ silent operators, and at one when $Q = n$.
+- The record of an honest operator stops a second message only while it survives. A lost record, or one restored from a backup, would let the operator sign again at a used key, so the signer never opens missing records as a fresh start: it resumes only records of its own share (public key, operator index, range), and a recovered signer refuses both rounds at a range until the caller installs a fence above any key it may have used (`src/guard.rs`).
 
 ### 4.2 The formal claim
 
