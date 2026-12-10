@@ -76,9 +76,18 @@ type Signer struct {
 	PublicKey [32]byte
 }
 
-// OpenSigner loads a keystore with its public cache; records is the directory of the operator's leaf records.
-func OpenSigner(keystore, password, cache, records string) (*Signer, error) {
-	cs := []*C.char{C.CString(keystore), C.CString(password), C.CString(cache), C.CString(records)}
+// Open modes of the leaf records, as include/tlxmss.h defines them.
+const (
+	OpenProvision = C.TLXMSS_OPEN_PROVISION
+	OpenResume    = C.TLXMSS_OPEN_RESUME
+	OpenRecover   = C.TLXMSS_OPEN_RECOVER
+)
+
+// OpenSigner loads a keystore with its public cache; records is the directory of the operator's leaf records, opened
+// in mode (OpenProvision, OpenResume or OpenRecover). The library reads password during the call only; the caller
+// wipes it.
+func OpenSigner(keystore string, password []byte, cache, records string, mode uint32) (*Signer, error) {
+	cs := []*C.char{C.CString(keystore), C.CString(cache), C.CString(records)}
 	defer func() {
 		for _, c := range cs {
 			C.free(unsafe.Pointer(c))
@@ -88,9 +97,14 @@ func OpenSigner(keystore, password, cache, records string) (*Signer, error) {
 	var (
 		h   *C.TlxmssSigner
 		buf = make([]byte, errLen)
+		pw  *C.uint8_t
 	)
 
-	if code := C.tlxmss_signer_open(cs[0], cs[1], cs[2], cs[3], &h, cbuf(buf), errLen); code != 0 {
+	if len(password) > 0 {
+		pw = (*C.uint8_t)(unsafe.Pointer(&password[0]))
+	}
+
+	if code := C.tlxmss_signer_open(cs[0], pw, C.size_t(len(password)), cs[1], cs[2], C.uint32_t(mode), &h, cbuf(buf), errLen); code != 0 {
 		return nil, ffiError(code, buf)
 	}
 

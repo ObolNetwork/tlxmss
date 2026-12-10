@@ -14,6 +14,7 @@ use std::sync::{LazyLock, Mutex};
 use zeroize::Zeroizing;
 
 use crate::prawns::{ChainRow, Group, Key, Operator};
+use crate::ranges::{self, Ranges, Spans};
 use crate::wots::{Digest, LOG_LIFETIME, V};
 
 /// The folder of the signing setup.
@@ -145,16 +146,129 @@ pub fn read_mpc_keys(dir: &Path) -> Option<Zeroizing<Vec<Key>>> {
     Some(keys.into())
 }
 
-/// Erases the PRSS keys of the MPC terms: it overwrites the file with zeros, syncs it, and removes it.
-pub fn erase_mpc_keys(dir: &Path) {
+/// Erases the PRSS keys of the MPC terms: it overwrites the file with zeros, syncs it, removes it and syncs its folder.
+/// A missing file is erased already. A failure is returned, not ignored: the caller decides what to do with a key
+/// whose temporary secrets may remain.
+pub fn erase_mpc_keys(dir: &Path) -> Result<(), String> {
     let file = mpc_keys_file(dir);
-    if let Ok(length) = fs::metadata(&file).map(|metadata| metadata.len()) {
-        if let Ok(mut handle) = OpenOptions::new().write(true).open(&file) {
-            let _ = handle
-                .write_all(&vec![0; length as usize])
-                .and_then(|()| handle.sync_all());
+    match fs::symlink_metadata(&file) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", file.display())),
+        Ok(_) => {
+            wipe_file(&file)?;
+            try_sync_dir(file.parent().unwrap())
         }
-        fs::remove_file(file).unwrap();
+    }
+}
+
+/// Overwrites the regular file `file` with zeros, syncs it and removes it; a symbolic link is removed, never followed.
+///
+/// The overwrite reaches the blocks of the file only where the file system writes in place: a copy-on-write file
+/// system, a snapshot or the wear levelling of a flash device can keep the old bytes. Keep the files that it erases on
+/// storage in RAM (tmpfs) or under encryption whose key goes with the storage.
+pub fn wipe_file(file: &Path) -> Result<(), String> {
+    let at = |error: std::io::Error| format!("{}: {error}", file.display());
+    let metadata = fs::symlink_metadata(file).map_err(at)?;
+    if metadata.file_type().is_file() {
+        let mut handle = OpenOptions::new().write(true).open(file).map_err(at)?;
+        let zeros = vec![0; 1 << 20];
+        let mut left = metadata.len();
+        while left > 0 {
+            let chunk = left.min(zeros.len() as u64) as usize;
+            handle.write_all(&zeros[..chunk]).map_err(at)?;
+            left -= chunk as u64;
+        }
+        handle.sync_all().map_err(at)?;
+    }
+    fs::remove_file(file).map_err(at)
+}
+
+/// Syncs the directory `dir`, so that the removal of a name in it is durable.
+pub fn try_sync_dir(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("{}: {error}", dir.display()))
+}
+
+/// Wipes the staging directory of a ceremony: each file of its `prawns` folder is overwritten with zeros, synced and
+/// removed ([`wipe_file`]), its folders are removed, and the directory is synced. The directory itself stays, empty. A
+/// missing directory is wiped already.
+///
+/// It refuses a directory that holds anything but the `prawns` folder, before it touches anything: that is not a
+/// staging directory of the ceremony. It tries every file, and returns every failure: a file that it could not
+/// overwrite or remove may still hold secrets.
+pub fn cleanup_staging(dir: &Path) -> Result<(), Cleanup> {
+    let failed = |error: std::io::Error| Cleanup::Failed(format!("{}: {error}", dir.display()));
+    // The directory itself may be a link to its storage, such as a tmpfs mount; nothing below it is followed.
+    let metadata = match fs::metadata(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
+        Ok(metadata) => metadata,
+    };
+    if !metadata.file_type().is_dir() {
+        return Err(Cleanup::NotStaging(format!("{} is not a directory", dir.display())));
+    }
+    let entries: Vec<_> = fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|entry| entry.file_name())).collect())
+        .map_err(failed)?;
+    if let Some(other) = entries.iter().find(|name| *name != PRAWNS) {
+        return Err(Cleanup::NotStaging(format!(
+            "{} holds {}, which no ceremony writes: it is not a staging directory",
+            dir.display(),
+            other.to_string_lossy()
+        )));
+    }
+    let mut failures = Vec::new();
+    if !entries.is_empty() {
+        wipe_tree(&dir.join(PRAWNS), &mut failures);
+    }
+    if let Err(error) = try_sync_dir(dir) {
+        failures.push(error);
+    }
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(Cleanup::Failed(failures.join("; "))),
+    }
+}
+
+/// Why [`cleanup_staging`] did not wipe a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    /// The directory is not a staging directory of a ceremony: nothing was touched.
+    NotStaging(String),
+    /// Some files or folders could not be wiped, so they may still hold secrets.
+    Failed(String),
+}
+
+/// Wipes the files under `path` and removes its folders, without following symbolic links.
+fn wipe_tree(path: &Path, failures: &mut Vec<String>) {
+    let at = |error: std::io::Error| format!("{}: {error}", path.display());
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            match fs::read_dir(path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => wipe_tree(&entry.path(), failures),
+                            Err(error) => failures.push(at(error)),
+                        }
+                    }
+                }
+                Err(error) => failures.push(at(error)),
+            }
+            if let Err(error) = try_sync_dir(path) {
+                failures.push(error);
+            }
+            if let Err(error) = fs::remove_dir(path) {
+                failures.push(at(error));
+            }
+        }
+        Ok(_) => {
+            if let Err(error) = wipe_file(path) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(at(error)),
     }
 }
 
@@ -202,9 +316,11 @@ pub fn read_pk(dir: &Path) -> Vec<u8> {
     fs::read(prawns(dir, "pk")).unwrap()
 }
 
-pub fn write_tree(dir: &Path, tree: &[u8]) {
+/// Writes the leaves of the key to the `ranges` file, then its tree.
+pub fn write_tree(dir: &Path, ranges: &Ranges, tree: &[u8]) {
     let file = tree_file(dir);
     create_folder(&file);
+    fs::write(prawns(dir, "ranges"), ranges.bytes()).unwrap();
     fs::write(file, tree).unwrap();
 }
 
@@ -305,17 +421,20 @@ fn link_new(dir: &Path, name: &str, path: &Path, message: &[u8]) -> bool {
     }
 }
 
-/// The file of a tree holds its Merkle levels from the leaves to the root, as `wots::levels` gives them. The rows of
-/// its chains and the commitments of its keys follow.
+/// The file of a tree holds its Merkle levels from the leaves to the root, as [`wots::Levels`] gives them: the nodes of
+/// the runs of [`Ranges::spans`], level by level. The rows of its chains and the commitments of its keys follow, in the
+/// order of [`Ranges::leaves`].
+///
+/// The `ranges` file beside it holds the leaves of the key ([`Ranges::bytes`]). A key share of the time before the
+/// ranges has no such file: its tree is the prefix of a power of two, whose count follows from the size of the file.
+///
+/// [`wots::Levels`]: crate::wots::Levels
 pub struct Tree {
     file: File,
-    /// The count of the keys of the tree, from the size of the file.
-    pub keys: usize,
-}
-
-/// The count of the nodes of the levels below `level` in a tree with `keys` keys.
-fn nodes_below(keys: usize, level: usize) -> usize {
-    (0..level).map(|level| (keys >> level).max(2)).sum()
+    pub ranges: Ranges,
+    spans: Spans,
+    /// The offset of the first node of each level.
+    levels: Vec<usize>,
 }
 
 impl Tree {
@@ -329,18 +448,55 @@ impl Tree {
     pub fn open(dir: &Path) -> Tree {
         let path = tree_file(dir);
         let file = File::open(&path).unwrap();
-        let size = |keys: usize| (Tree::rows_offset(keys) + (48 * V + 16) * keys) as u64;
         let length = file.metadata().unwrap().len();
-        let keys = (0..LOG_LIFETIME)
-            .map(|level| 1 << level)
-            .find(|&keys| size(keys) == length);
-        let keys = keys.unwrap_or_else(|| panic!("the file {} is not complete", path.display()));
-        Tree { file, keys }
+        let ranges = match fs::read(prawns(dir, "ranges")) {
+            Ok(bytes) => Ranges::parse(&bytes).unwrap_or_else(|error| panic!("{}: {error}", dir.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => (0..LOG_LIFETIME)
+                .map(|level| Ranges::prefix(1 << level).unwrap())
+                .find(|ranges| Tree::layout(ranges).2 == length)
+                .unwrap_or_else(|| panic!("the file {} is not complete", path.display())),
+            Err(error) => panic!("{}: {error}", dir.display()),
+        };
+        let (spans, levels, size) = Tree::layout(&ranges);
+        if size != length {
+            panic!("the file {} is not complete", path.display());
+        }
+        Tree {
+            file,
+            ranges,
+            spans,
+            levels,
+        }
     }
 
-    /// The offset of the rows in the file of a tree with `keys` keys, after its nodes and its root.
-    fn rows_offset(keys: usize) -> usize {
-        16 * (nodes_below(keys, LOG_LIFETIME) + 1)
+    /// The runs of the levels, the offset of each level and of the root, and the size of the file of the key `ranges`.
+    fn layout(ranges: &Ranges) -> (Spans, Vec<usize>, u64) {
+        let spans = ranges.spans();
+        let mut levels = Vec::with_capacity(spans.len());
+        let mut offset = 0;
+        for span in &spans {
+            levels.push(offset);
+            offset += 16 * ranges::count(span);
+        }
+        let size = offset as u64 + (48 * V as u64 + 16) * ranges.count();
+        (spans, levels, size)
+    }
+
+    /// The offset of the rows, after the nodes and the root.
+    fn rows_offset(&self) -> usize {
+        self.levels[LOG_LIFETIME] + 16
+    }
+
+    /// The count of the keys of the tree.
+    pub fn keys(&self) -> usize {
+        self.ranges.count() as usize
+    }
+
+    /// The row of `leaf`, which the key must cover.
+    fn row(&self, leaf: u32) -> usize {
+        self.ranges
+            .offset(leaf)
+            .unwrap_or_else(|| panic!("leaf {leaf} has no key"))
     }
 
     fn read(&self, offset: usize, length: usize) -> Vec<u8> {
@@ -350,24 +506,28 @@ impl Tree {
     }
 
     pub fn root(&self) -> Digest {
-        self.read(Tree::rows_offset(self.keys) - 16, 16).try_into().unwrap()
+        self.read(self.levels[LOG_LIFETIME], 16).try_into().unwrap()
     }
 
-    pub fn path(&self, leaf: usize) -> Vec<u8> {
+    pub fn path(&self, leaf: u32) -> Vec<u8> {
+        self.row(leaf);
         (0..LOG_LIFETIME)
-            .flat_map(|level| self.read(16 * (nodes_below(self.keys, level) + ((leaf >> level) ^ 1)), 16))
+            .flat_map(|level| {
+                let position = ranges::offset(&self.spans[level], (leaf >> level) ^ 1).unwrap();
+                self.read(self.levels[level] + 16 * position, 16)
+            })
             .collect()
     }
 
-    pub fn cpk(&self, leaf: usize) -> Vec<ChainRow> {
-        self.read(Tree::rows_offset(self.keys) + 48 * V * leaf, 48 * V)
+    pub fn cpk(&self, leaf: u32) -> Vec<ChainRow> {
+        self.read(self.rows_offset() + 48 * V * self.row(leaf), 48 * V)
             .chunks(48)
             .map(|row| digests(row).try_into().unwrap())
             .collect()
     }
 
-    pub fn commitment(&self, leaf: usize) -> Digest {
-        let offset = Tree::rows_offset(self.keys) + 48 * V * self.keys + 16 * leaf;
+    pub fn commitment(&self, leaf: u32) -> Digest {
+        let offset = self.rows_offset() + 48 * V * self.keys() + 16 * self.row(leaf);
         self.read(offset, 16).try_into().unwrap()
     }
 }
@@ -420,6 +580,34 @@ pub mod tests {
         (0..count).map(|_| temp_dir()).collect()
     }
 
+    /// The erasure of the MPC keys overwrites them before it removes them, returns a failure instead of ignoring it,
+    /// and takes a missing file as erased.
+    /// Whether the tests run as root, whom a read-only folder does not stop.
+    pub fn root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self").is_ok_and(|metadata| metadata.uid() == 0)
+    }
+
+    #[test]
+    fn the_erasure_of_the_mpc_keys_reports_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        if root() {
+            return;
+        }
+        let dir = temp_dir();
+        assert_eq!(erase_mpc_keys(&dir), Ok(()));
+        write_mpc_keys(&dir, &[[7; 32], [8; 32]]);
+        let folder = dir.join(PRAWNS);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = erase_mpc_keys(&dir);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.unwrap_err().contains("Permission denied"));
+        // The overwrite ran before the removal failed.
+        assert_eq!(fs::read(mpc_keys_file(&dir)).unwrap(), vec![0; 64]);
+        assert_eq!(erase_mpc_keys(&dir), Ok(()));
+        assert!(read_mpc_keys(&dir).is_none());
+    }
+
     #[test]
     fn a_record_of_the_same_message_again_writes_nothing_and_another_message_is_refused() {
         use std::os::unix::fs::MetadataExt;
@@ -453,23 +641,38 @@ pub mod tests {
     fn the_file_of_a_tree_gives_the_root_and_the_path_the_rows_and_the_commitment_of_each_of_its_keys() {
         let dir = temp_dir();
         let rng = &mut StdRng::from_os_rng();
-        for keys in [1, 2, 8] {
+        let cases = [
+            vec![(0, 0)],
+            vec![(0, 1)],
+            vec![(0, 7)],
+            vec![(0, 7), ((1 << 24) + 100, (1 << 24) + 107), (1 << 30, (1 << 30) + 7)],
+            vec![(3, 5), (u32::MAX, u32::MAX)],
+        ];
+        for case in cases {
+            let ranges = Ranges::new(case).unwrap();
+            let keys = ranges.count() as usize;
             let mut random = |count: usize| -> Vec<Digest> { (0..count).map(|_| rng.random()).collect() };
             let (leaves, commitments) = (random(keys), random(keys));
-            let levels = wots::levels(&[9; 16], leaves);
+            let levels = wots::Levels::new(&[9; 16], &ranges, leaves);
             let cpk: Vec<ChainRow> = (0..V * keys).map(|_| rng.random()).collect();
-            write_tree(&dir, &Tree::bytes(&levels, &cpk, &commitments));
+            write_tree(&dir, &ranges, &Tree::bytes(&levels.nodes, &cpk, &commitments));
             let tree = Tree::open(&dir);
-            assert_eq!((tree.keys, tree.root()), (keys, levels[LOG_LIFETIME][0]));
-            for leaf in 0..keys {
-                assert_eq!(tree.path(leaf), wots::path(&levels, leaf));
-                assert_eq!(tree.cpk(leaf), cpk[V * leaf..V * (leaf + 1)]);
-                assert_eq!(tree.commitment(leaf), commitments[leaf]);
+            assert_eq!((&tree.ranges, tree.root()), (&ranges, levels.root()));
+            for (k, leaf) in ranges.leaves().enumerate() {
+                assert_eq!(tree.path(leaf), levels.path(leaf));
+                assert_eq!(tree.cpk(leaf), cpk[V * k..V * (k + 1)]);
+                assert_eq!(tree.commitment(leaf), commitments[k]);
+            }
+            // The file of a power-of-two prefix is that of the first keys, which also opens with no ranges file.
+            if let Some(count) = ranges.power_of_two_prefix() {
+                assert!(levels.nodes == wots::levels(&[9; 16], levels.nodes[0][..count as usize].to_vec()));
+                fs::remove_file(prawns(&dir, "ranges")).unwrap();
+                assert_eq!(Tree::open(&dir).ranges, ranges);
             }
         }
         // A file of another size is not complete.
         let bytes = fs::read(tree_file(&dir)).unwrap();
-        write_tree(&dir, &bytes[..bytes.len() - 1]);
+        fs::write(tree_file(&dir), &bytes[..bytes.len() - 1]).unwrap();
         assert!(panic::catch_unwind(|| Tree::open(&dir)).is_err());
     }
 }
