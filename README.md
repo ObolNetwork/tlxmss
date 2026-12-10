@@ -8,6 +8,9 @@ signature, which clients verify exactly as they verify a solo validator's.
 
 > [!WARNING]
 > Experimental proof of concept: no security audit, no complete security proof. Do not use it with real funds.
+> It is a research implementation. Production distributed validators may use Project Eleven's upcoming
+> [Strongpoint MPC](https://research.projecteleven.com/articles/introducing-strongpoint-mpc) library, which we're
+> exploring, or another implementation instead.
 
 ## TL;DR
 
