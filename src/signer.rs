@@ -213,6 +213,8 @@ pub(crate) fn export_parts(dir: &Path, layout: Option<&str>, cache: &Path) -> Re
     // A ceremony without a VRF tree still derives a VRF seed; the share holds it only when the key has the tree.
     let vrf_seed = key.vrf_seed.as_deref().filter(|_| public.vrf.is_some());
     let share = Share::of(&key.group, &key.operator, vrf_seed);
+    // The writer holds itself to the loader's checks of the share against the clear fields.
+    public.check_share(&share)?;
     Ok((public, share))
 }
 

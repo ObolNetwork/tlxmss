@@ -340,12 +340,20 @@ pub struct Public {
 
 impl Public {
     /// Loading, step 2: the decrypted share against the clear fields, in the ERC's order. tlxmss first checks the
-    /// shape of the clear fields, `1 <= t <= n <= MAX_OPERATORS` and `index < n`.
+    /// shape of the clear fields, `1 <= t <= n <= MAX_OPERATORS`, `index < n` and `C(n - 1, t - 1) <= MAX_TERMS`.
     pub fn check_share(&self, share: &Share) -> Result<(), String> {
         let (t, n, index) = (self.threshold as usize, self.operators as usize, self.index as usize);
         if !(1..=MAX_OPERATORS).contains(&n) || !(1..=n).contains(&t) || index >= n {
             return Err(format!(
                 "the keystore shape {t}-of-{n} with index {index} is not in 1 <= t <= n <= {MAX_OPERATORS}, index < n"
+            ));
+        }
+        let terms = binomial(n as u64 - 1, t as u64 - 1);
+        if terms > MAX_TERMS as u64 {
+            return Err(format!(
+                "the keystore shape {t}-of-{n} needs C({}, {}) = {terms} terms, more than MAX_TERMS",
+                n - 1,
+                t - 1
             ));
         }
         if (share.threshold as usize, share.operators as usize, share.index as usize) != (t, n, index) {
@@ -354,7 +362,6 @@ impl Public {
         if share.public_parameter != wots::pk_parameter(&self.pubkey) {
             return Err("the public parameter of the share is not the second half of pubkey".into());
         }
-        let terms = binomial(n as u64 - 1, t as u64 - 1);
         if share.term_seeds.len() as u64 != terms {
             return Err(format!(
                 "the share has {} term seeds, not C({}, {}) = {terms}",
@@ -1096,6 +1103,17 @@ mod tests {
             ..public.clone()
         };
         assert!(bad_shape.check_share(&share(None)).unwrap_err().contains("index < n"));
+        let big = Public {
+            threshold: 16,
+            operators: 31,
+            index: 0,
+            ..public.clone()
+        };
+        assert!(
+            big.check_share(&share(None))
+                .unwrap_err()
+                .contains("more than MAX_TERMS")
+        );
         let bad_shape = Public { threshold: 4, ..public };
         assert!(bad_shape.check_share(&share(None)).unwrap_err().contains("t <= n"));
     }

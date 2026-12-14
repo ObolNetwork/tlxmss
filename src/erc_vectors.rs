@@ -1,4 +1,4 @@
-//! The test vectors of the threshold keystore ERC, in `vectors/erc/`: a 2-of-3 and a 3-of-4 key of 16 leaves over two
+//! The test vectors of the threshold keystore ERC, in `vectors/erc/`: a 2-of-3, a 3-of-4 and a 3-of-5 key of 16 leaves over two
 //! ranges, each with the keystores of all operators under scrypt and PBKDF2, the public cache and a signature at leaf
 //! 0. Every input derives from a labelled SHA-256, so the files do not depend on a random number generator:
 //! `cargo test erc_vectors` checks that they reproduce byte for byte, and `TLXMSS_WRITE_VECTORS=1 cargo test
@@ -179,6 +179,7 @@ fn root() -> PathBuf {
 fn the_erc_vectors_reproduce_byte_for_byte() {
     let mut files = key_vectors(3, 2, false);
     files.extend(key_vectors(4, 3, true));
+    files.extend(key_vectors(5, 3, false));
     let erc: Value = serde_json::from_str(ERC_SCHEMA_3DAB0A8A).unwrap();
     for (path, bytes) in &files {
         if path.ends_with(".json") && path.contains("keystore") {
@@ -207,7 +208,7 @@ fn the_erc_vectors_reproduce_byte_for_byte() {
     }
     // No stray file is left among the vectors.
     let mut held: Vec<String> = vec![];
-    for shape in ["2-of-3", "3-of-4"] {
+    for shape in ["2-of-3", "3-of-4", "3-of-5"] {
         for entry in fs::read_dir(root().join(shape)).unwrap() {
             held.push(format!("{shape}/{}", entry.unwrap().file_name().to_string_lossy()));
         }

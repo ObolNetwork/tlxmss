@@ -3,9 +3,10 @@
 Test vectors for the "Threshold Post-Quantum Validator Keystore" ERC (`ethereum/ERCs`, `ERCS/erc-0000.md`, written
 against commit `3dab0a8a`), made by tlxmss. They fill the ERC's "Test Cases" section.
 
-There are two keys, `2-of-3/` and `3-of-4/`. Each has 16 leaves over two ranges, `[{"first": 0, "last": 7},
-{"first": 16777216, "last": 16777223}]` (leaf 0 and `2^24`). The 3-of-4 key also has a VRF tree over slots `0..=15`,
-and the 2-of-3 key has none.
+There are three keys, `2-of-3/`, `3-of-4/` and `3-of-5/`. Each has 16 leaves over two ranges, `[{"first": 0, "last": 7},
+{"first": 16777216, "last": 16777223}]` (leaf 0 and `2^24`). The 3-of-4 key also has a VRF tree over slots `0..=15`;
+the others have none. At 3-of-5 the canonical (lexicographic) term order differs from an order by bit set, so a
+loader that orders the term seeds wrongly fails that vector.
 
 | File | Content |
 | --- | --- |
@@ -16,7 +17,7 @@ and the 2-of-3 key has none.
 
 - **Password.** The password is that of the ERC-8519 vectors, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, which ERC-2335 processing turns into
   `7465737470617373776f7264f09f9491`.
-- **KDF cost.** The KDF parameters are deliberately cheap, so that a test decrypts all 14 keystores in well under a
+- **KDF cost.** The KDF parameters are deliberately cheap, so that a test decrypts all 24 keystores in well under a
   second. They are not a recommendation. Real keystores use at least ERC-8519's `n = 2^18` or `c = 2^18`.
 - **Message.** The message is the ASCII `threshold leanXMSS ERC test vector!!`. The signature verifies with the
   unmodified leanXMSS verifier (`lean_xmss::verify` of leanVM `bindings-v0.23.0`) under `pubkey`.
@@ -24,7 +25,7 @@ and the 2-of-3 key has none.
 
 ## Inputs
 
-Every input is `SHA256("tlxmss-erc-vector/" ‖ label)`, with these labels, `{shape}` being `2-of-3` or `3-of-4`:
+Every input is `SHA256("tlxmss-erc-vector/" ‖ label)`, with these labels, `{shape}` being `2-of-3`, `3-of-4` or `3-of-5`:
 
 | Input | Label |
 | --- | --- |
