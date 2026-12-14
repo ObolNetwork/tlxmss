@@ -72,10 +72,12 @@
 //! in one pass over the file, the SHA-256 against `cache.sha256` and the root that the chain ends rebuild.
 
 use std::array::from_fn;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use sha2::{Digest as _, Sha256};
 
@@ -166,10 +168,10 @@ fn dense_tree(records: Vec<[u8; 32]>) -> (Vec<Vec<[u8; 32]>>, [u8; 32]) {
     let d = depth(records.len() as u64);
     let mut levels: Vec<Vec<[u8; 32]>> = Vec::with_capacity(d);
     let mut level = records;
-    for h in 0..d {
+    for zero in &zeros[..d] {
         let next: Vec<[u8; 32]> = level
             .chunks(2)
-            .map(|pair| hash_pair(&pair[0], pair.get(1).unwrap_or(&zeros[h])))
+            .map(|pair| hash_pair(&pair[0], pair.get(1).unwrap_or(zero)))
             .collect();
         levels.push(std::mem::replace(&mut level, next));
     }
@@ -677,6 +679,117 @@ impl Cache {
             branch,
         })
     }
+}
+
+/// The leaves whose proofs a [`Proved`] keeps at most, and the leaves it awaits a proof for: a bound on its memory.
+pub const PROVED_ENTRIES: usize = 4096;
+
+/// A bounded set of entries by leaf that forgets its oldest entry when full.
+#[derive(Default)]
+struct Bounded<T> {
+    entries: HashMap<u32, T>,
+    order: VecDeque<u32>,
+}
+
+impl<T> Bounded<T> {
+    fn get(&self, leaf: u32) -> Option<&T> {
+        self.entries.get(&leaf)
+    }
+
+    /// Inserts `value` at `leaf` unless it holds one, and returns the one it holds.
+    fn insert(&mut self, leaf: u32, value: T) -> &T {
+        if !self.entries.contains_key(&leaf) {
+            if self.order.len() >= PROVED_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(leaf);
+            self.entries.insert(leaf, value);
+        }
+        &self.entries[&leaf]
+    }
+}
+
+/// The public side of a signer that holds no cache: the header that the keystore's fields give, the pinned
+/// `hash_tree_root`, and the commitments whose proofs it verified. It has no rows and no Merkle levels, so it cannot
+/// combine round 2.
+///
+/// - A commitment is only ever taken from a proof that verifies against the pinned root, and once taken for a leaf it is
+///   never replaced: a second proof for that leaf must give the same commitment.
+/// - It takes a proof only for a leaf it asked for ([`Proved::solicit`]), which the signer does when it releases a
+///   round-1 part or meets a round 2 without a commitment. Another proof is public data that it refuses: it grants no
+///   authority, moves no record and takes no memory.
+/// - Both sets are bounded by [`PROVED_ENTRIES`] and forget their oldest leaf. A forgotten commitment is verified again
+///   from a new proof against the same root, so it cannot change.
+pub struct Proved {
+    pub ranges: Ranges,
+    header: Header,
+    root: [u8; 32],
+    commitments: Mutex<Bounded<Digest>>,
+    solicited: Mutex<Bounded<()>>,
+}
+
+impl Proved {
+    /// The proved side of the key `public_key` over `ranges` whose cache has the pinned `hash_tree_root` `root`.
+    pub fn new(public_key: &PublicKey, ranges: Ranges, root: [u8; 32]) -> Proved {
+        let header = Header {
+            ranges: ranges.clone(),
+            public_parameter: wots::pk_parameter(public_key),
+            root: wots::pk_root(public_key),
+        };
+        Proved {
+            ranges,
+            header,
+            root,
+            commitments: Mutex::default(),
+            solicited: Mutex::default(),
+        }
+    }
+
+    /// The pinned `hash_tree_root`.
+    pub fn root(&self) -> [u8; 32] {
+        self.root
+    }
+
+    /// The verified commitment of `leaf`, if it holds one.
+    pub fn commitment(&self, leaf: u32) -> Option<Digest> {
+        self.commitments.lock().unwrap().get(leaf).copied()
+    }
+
+    /// Marks `leaf` as one whose proof the signer asked for.
+    pub fn solicit(&self, leaf: u32) {
+        if self.ranges.contains(leaf) {
+            self.solicited.lock().unwrap().insert(leaf, ());
+        }
+    }
+
+    /// Verifies the proof of `leaf` and keeps its commitment. It refuses a leaf it did not ask for and holds no
+    /// commitment of, and fails a proof that does not verify; neither changes anything.
+    pub fn add(&self, leaf: u32, proof: &[u8]) -> Result<Digest, ProofError> {
+        if !self.ranges.contains(leaf) {
+            return Err(ProofError::Refused(format!("leaf {leaf} has no key")));
+        }
+        let held = self.commitment(leaf);
+        if held.is_none() && self.solicited.lock().unwrap().get(leaf).is_none() {
+            return Err(ProofError::Refused(format!("no proof was asked for leaf {leaf}")));
+        }
+        let commitment = verify_commitment(&self.header, &self.root, leaf, proof).map_err(ProofError::Failed)?;
+        let kept = *self.commitments.lock().unwrap().insert(leaf, commitment);
+        match kept == commitment {
+            true => Ok(kept),
+            false => Err(ProofError::Failed(format!("leaf {leaf} holds another commitment"))),
+        }
+    }
+}
+
+/// Why [`Proved::add`] did not take a proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofError {
+    /// A leaf with no key, or one it did not ask a proof for.
+    Refused(String),
+    /// A proof that does not verify against the pinned root.
+    Failed(String),
 }
 
 #[cfg(test)]

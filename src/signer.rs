@@ -17,8 +17,10 @@ use tokio::runtime::{self, Runtime};
 use tokio::time;
 use zeroize::Zeroizing;
 
-use crate::cache::{self, Cache};
-use crate::keystore::{Kdf, Keystore, Leaves, Public, Share, Vrf};
+use sha2::{Digest as _, Sha256};
+
+use crate::cache::{self, Cache, Proved};
+use crate::keystore::{CacheId, Kdf, Keystore, Leaves, Public, Share, Vrf};
 use crate::node::net::Network;
 use crate::node::serve::{self, Server, Session};
 use crate::node::store::{self, Tree};
@@ -32,6 +34,9 @@ pub(crate) enum PublicTree {
     File(Tree),
     /// The SSZ cache that a keystore names.
     Cache(Cache),
+    /// No cache: the commitments whose proofs verified against the pinned `hash_tree_root`. It has no rows and no
+    /// Merkle levels, so it signs but does not combine round 2.
+    Proved(Proved),
 }
 
 /// The methods that take a leaf need one that the key covers, [`KeyShare::covers`].
@@ -40,38 +45,91 @@ impl PublicTree {
         match self {
             PublicTree::File(tree) => &tree.ranges,
             PublicTree::Cache(cache) => &cache.ranges,
+            PublicTree::Proved(proved) => &proved.ranges,
         }
     }
 
+    /// Whether it holds the rows and the Merkle levels that combining round 2 needs.
+    pub(crate) fn has_rows(&self) -> bool {
+        !matches!(self, PublicTree::Proved(_))
+    }
+
+    /// The rows of a key; only a tree with rows ([`PublicTree::has_rows`]).
     pub(crate) fn cpk(&self, leaf: u32) -> Vec<ChainRow> {
         match self {
             PublicTree::File(tree) => tree.cpk(leaf),
             PublicTree::Cache(cache) => cache.cpk(leaf),
+            PublicTree::Proved(_) => panic!("a signer without a cache has no rows"),
         }
     }
 
-    pub(crate) fn commitment(&self, leaf: u32) -> Digest {
+    /// The commitment `c_e` of `leaf`: from the authenticated scan, or, without a cache, from a verified proof if one
+    /// was taken.
+    pub(crate) fn commitment(&self, leaf: u32) -> Option<Digest> {
         match self {
-            PublicTree::File(tree) => tree.commitment(leaf),
-            PublicTree::Cache(cache) => cache.commitment(leaf),
+            PublicTree::File(tree) => Some(tree.commitment(leaf)),
+            PublicTree::Cache(cache) => Some(cache.commitment(leaf)),
+            PublicTree::Proved(proved) => proved.commitment(leaf),
         }
     }
 
+    /// The authentication path of a key; only a tree with rows ([`PublicTree::has_rows`]).
     pub(crate) fn path(&self, leaf: u32) -> Vec<u8> {
         match self {
             PublicTree::File(tree) => tree.path(leaf),
             PublicTree::Cache(cache) => cache.path(leaf),
+            PublicTree::Proved(_) => panic!("a signer without a cache has no Merkle levels"),
         }
     }
 
-    /// The digest of the public data that a leaf guard binds its records to: the SHA-256 of the cache that the open
-    /// checked (the pinned one, for a pinned open), or of the commitments of the files of the ceremony.
-    pub(crate) fn digest(&self) -> [u8; 32] {
+    /// The SSZ `hash_tree_root` of the cache: computed by the open, or pinned. The files of the ceremony have none.
+    pub(crate) fn cache_root(&self) -> Option<[u8; 32]> {
         match self {
-            PublicTree::File(tree) => tree.commitments_sha256(),
-            PublicTree::Cache(cache) => cache.sha256(),
+            PublicTree::File(_) => None,
+            PublicTree::Cache(cache) => Some(cache.hash_tree_root()),
+            PublicTree::Proved(proved) => Some(proved.root()),
         }
     }
+}
+
+/// The domain of the signer-input digest, versioned.
+const SIGNER_INPUTS: &[u8] = b"tlxmss-signer-inputs-v0";
+
+/// The commitment scheme that a signer-input digest names: the SSZ `hash_tree_root` of the ERC's `Cache` with
+/// commitment proofs of [`crate::cache::CommitmentProof`], version 0.
+const PROOF_SCHEME: &[u8] = b"ssz-cache-commitment-v0";
+
+/// The digest of the inputs that fix what a signer opens at a leaf, which a leaf guard pins across every reopen: the
+/// commitment scheme and the cache's `hash_tree_root` (which fix every commitment), the cache's SHA-256 and size
+/// (its identity), the leaves and the layout name, and the version of the randomizer search. A signer that reads the
+/// cache and one that takes proofs give the same digest for the same key: both use the commitments of that root, so
+/// their records are interchangeable.
+pub(crate) fn signer_inputs(root: &[u8; 32], cache: &CacheId, ranges: &Ranges, layout: Option<&str>) -> [u8; 32] {
+    signer_inputs_with(root, cache, ranges, layout, wots::GRIND_VERSION)
+}
+
+/// [`signer_inputs`] under the search version `grind`.
+pub(crate) fn signer_inputs_with(
+    root: &[u8; 32],
+    cache: &CacheId,
+    ranges: &Ranges,
+    layout: Option<&str>,
+    grind: u32,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u32).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(SIGNER_INPUTS);
+    field(PROOF_SCHEME);
+    field(root);
+    field(&cache.sha256);
+    field(&cache.size.to_le_bytes());
+    field(&ranges.bytes());
+    field(layout.unwrap_or("").as_bytes());
+    field(&grind.to_le_bytes());
+    hash.finalize().into()
 }
 
 /// The signing setup of one operator: its secret share, the group public key and the public tree.
@@ -81,6 +139,9 @@ pub struct KeyShare {
     public_key: PublicKey,
     vrf_seed: Option<Zeroizing<[u8; 32]>>,
     pub(crate) tree: PublicTree,
+    /// The digest that the leaf guard binds its records to: [`signer_inputs`] for a keystore, the commitments of the
+    /// files of the ceremony for a `prawns` directory.
+    pub(crate) inputs: [u8; 32],
 }
 
 impl KeyShare {
@@ -96,12 +157,14 @@ impl KeyShare {
         if wots::pk_parameter(&public_key) != operator.public_parameter {
             return Err("the public key and the key share have different P".into());
         }
+        let tree = Tree::open(dir);
         Ok(KeyShare {
             group,
             operator,
             public_key,
             vrf_seed: store::try_read_vrf_seed(dir),
-            tree: PublicTree::File(Tree::open(dir)),
+            inputs: tree.commitments_sha256(),
+            tree: PublicTree::File(tree),
         })
     }
 
@@ -116,12 +179,27 @@ impl KeyShare {
     ///
     /// It refuses a shape that the DKG of tlxmss does not support.
     pub fn from_keystore(keystore: &Keystore, password: &str, cache: &Path) -> Result<KeyShare, String> {
+        KeyShare::from_keystore_rooted(keystore, password, cache, None)
+    }
+
+    /// [`KeyShare::from_keystore`], with the cache's `hash_tree_root` pinned from the signed lock, if any: the cache
+    /// must give it, whatever the keystore says.
+    pub(crate) fn from_keystore_rooted(
+        keystore: &Keystore,
+        password: &str,
+        cache: &Path,
+        root: Option<[u8; 32]>,
+    ) -> Result<KeyShare, String> {
         keystore.check_version_scheme()?;
         let public = keystore.public()?;
         let share = keystore.decrypt(password)?;
         public.check_share(&share)?;
         let leaves = public.leaves.ranges()?;
-        let cache = Cache::open(cache, &public.pubkey, &public.cache, &leaves)?;
+        let id = CacheId {
+            hash_tree_root: root.or(public.cache.hash_tree_root),
+            ..public.cache
+        };
+        let cache = Cache::open(cache, &public.pubkey, &id, &leaves)?;
         public.check_vrf(&share)?;
         let (group, operator) = share.operator()?;
         Ok(KeyShare {
@@ -129,7 +207,54 @@ impl KeyShare {
             operator,
             public_key: public.pubkey,
             vrf_seed: share.vrf_seed.map(Zeroizing::new),
+            inputs: signer_inputs(
+                &cache.hash_tree_root(),
+                &public.cache,
+                &leaves,
+                public.layout.as_deref(),
+            ),
             tree: PublicTree::Cache(cache),
+        })
+    }
+
+    /// The key share of a keystore without its cache, for a signer that takes each commitment with a proof against
+    /// `root`, the cache's `hash_tree_root` pinned from the operator-signed lock. It runs the ERC's Loading but for the
+    /// cache (steps 1 to 3 and the VRF root), and in place of the cache check it requires the keystore's
+    /// `cache.hash_tree_root` to be `root`: a keystore without it does not support proofs. That the cache of that root
+    /// holds the rows and the commitments of this key is what the ceremony's full check showed; a proof shows only that
+    /// a commitment is in it.
+    pub(crate) fn from_keystore_proved(
+        keystore: &Keystore,
+        password: &str,
+        root: [u8; 32],
+    ) -> Result<KeyShare, String> {
+        keystore.check_version_scheme()?;
+        let public = keystore.public()?;
+        match public.cache.hash_tree_root {
+            None => {
+                return Err(
+                    "the keystore has no cache.hash_tree_root, so this key does not support commitment proofs: \
+                     open it with its cache"
+                        .into(),
+                );
+            }
+            Some(held) if held != root => {
+                return Err("the keystore cache.hash_tree_root differs from the pinned one".into());
+            }
+            Some(_) => {}
+        }
+        let share = keystore.decrypt(password)?;
+        public.check_share(&share)?;
+        let leaves = public.leaves.ranges()?;
+        public.check_vrf(&share)?;
+        let (group, operator) = share.operator()?;
+        Ok(KeyShare {
+            group,
+            operator,
+            public_key: public.pubkey,
+            vrf_seed: share.vrf_seed.map(Zeroizing::new),
+            inputs: signer_inputs(&root, &public.cache, &leaves, public.layout.as_deref()),
+            tree: PublicTree::Proved(Proved::new(&public.pubkey, leaves, root)),
         })
     }
 

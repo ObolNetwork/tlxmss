@@ -615,7 +615,8 @@ pub async fn sign(
     if !key.covers(leaf) {
         return Err(format!("leaf {leaf} has no key"));
     }
-    let (cpk, commitment, path) = (key.tree.cpk(leaf), key.tree.commitment(leaf), key.tree.path(leaf));
+    let commitment = key.tree.commitment(leaf).expect("the networked signer holds the cache");
+    let (cpk, path) = (key.tree.cpk(leaf), key.tree.path(leaf));
     let mut channel = network.channel_among(quorum);
     let wots = prawns::sign(
         &mut channel,

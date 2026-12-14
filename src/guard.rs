@@ -22,7 +22,7 @@
 //!   not match, or whose header names another key, public data, search, operator or partition, refuses to open in
 //!   every [`Mode`]: it is never taken as a fresh start.
 //! - The header of a record binds it to one share and one view of its public data: the group public key, the digest of
-//!   the public data that the signer opened (the SHA-256 of the cache), the version of the randomizer search
+//!   the signer inputs (the cache's `hash_tree_root`, SHA-256 and size, the leaves and the layout), the version of the randomizer search
 //!   ([`crate::wots::GRIND_VERSION`]), the operator index and the partition. A record of another validator, of another
 //!   operator of the same validator, or kept under another cache or search refuses to open: a codeword is a function
 //!   of the commitment and of the search, so a record that holds a root is only sound under the ones it was made with.
@@ -100,8 +100,9 @@ pub struct Identity {
     pub public_key: PublicKey,
     /// The operator index.
     pub operator: u32,
-    /// The digest of the public data that the signer opened: the SHA-256 of the cache (the pinned one for a pinned
-    /// open), so every reopen must use the same commitments.
+    /// The digest of the signer inputs ([`crate::signer`]'s `signer_inputs`): the commitment scheme and the cache's
+    /// `hash_tree_root`, its SHA-256 and size, the leaves, the layout and the search version, so every reopen uses the
+    /// same commitments and the same search. A signer that reads the cache and one that takes proofs agree on it.
     pub public_data: [u8; 32],
     /// The version of the randomizer search, [`crate::wots::GRIND_VERSION`].
     pub grind: u32,
@@ -349,7 +350,7 @@ impl Region {
             return Err("the record is of another public key".into());
         }
         if body[PUBLIC_DATA_AT..GRIND_AT] != identity.public_data {
-            return Err("the record is of another cache: reopen with the pinned cache of the key".into());
+            return Err("the record is of another cache or other signer inputs: reopen with the pinned cache and keystore of the key".into());
         }
         if word(GRIND_AT) != identity.grind {
             return Err(format!(
