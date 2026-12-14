@@ -4,7 +4,7 @@
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
 > [!NOTE]
-> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates (Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM bindings-v0.23.0 (549c90a): one tree of height 32 over WOTS keys of 72 chains of 18-byte values, FIPS 205 compressed addresses in `Th`, a 36-byte public key and message and a 1,894-byte signature, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates (Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
 
 This note gives the MPC building blocks that the protocol uses, and a toy example for understanding.
 
@@ -841,16 +841,16 @@ A failed run of a tree is run again, with the same files and the same count of k
 
 A ceremony generates only the keys of the leaves that the key covers: a sorted list of disjoint inclusive ranges $[(f_1, l_1), \dots, (f_r, l_r)]$ of the tree of height 32, at most 16 ranges and $2^{31}$ leaves (`src/ranges.rs`). With `--leaves` $2^b$ it is the single prefix $[(0, 2^b - 1)]$; `--range FIRST-LAST`, repeated, gives other ranges, and `tlxmss_dkg_new_ranges` does so through the C ABI. The note has full trees.
 
-- **Surrogates.** A surrogate $`\mathrm{Th}(P,\ A_{\mathrm{sur}}(l, j),\ \varepsilon)`$ with the tweak kind 13, level $l$ and index $j$ takes the place of each subtree with no key of the ranges. It is a hash of $P$ alone, so it stays public: anyone with the public key and the ranges can recompute the whole tree from the chain ends. Level $l$ of the tree holds each node whose subtree has a key, and its sibling, a surrogate if the sibling's subtree has none. This includes level 0, beside the edge of a range that starts on an odd leaf or ends on an even one.
+- **Surrogates.** A surrogate $`\mathrm{Th}(P,\ A_{\mathrm{sur}}(l, j),\ \varepsilon)`$ with the address type 16 (`wots::ADRS_SURROGATE`; leanXMSS uses 0, 1, 2, 5, 8, 9 and leanSPHINCS 3, 4, 6, 7, 8), level $l$ and index $j$ takes the place of each subtree with no key of the ranges. It is a hash of $P$ alone, so it stays public: anyone with the public key and the ranges can recompute the whole tree from the chain ends. Level $l$ of the tree holds each node whose subtree has a key, and its sibling, a surrogate if the sibling's subtree has none. This includes level 0, beside the edge of a range that starts on an odd leaf or ends on an even one.
 - **Cost.** The MPC cost is per built leaf: the chain batches carry the chains of all ranges one after the other, so three ranges of 8 leaves cost what one range of 24 leaves costs. A range that is not aligned on a power of two adds at most one public surrogate at each of its two edges at each of the 32 levels, at most 64 hashes in the clear for each range, and no MPC.
 - **Binding.** The descriptor $D$ of the session round binds the ranges. A prefix of $2^b$ keeps the descriptor $[0, 2^b, \mathrm{reshare}, \mathrm{batch}]$ of the time before the ranges, so its ceremony, its tree and its public key are the same. Any other key has $[1, r, f_1, l_1, \dots, f_r, l_r, \mathrm{reshare}, \mathrm{batch}]$: operators with other ranges abort in the session round. The vote does not repeat the ranges; the root depends on them through the positions of the leaves and of the surrogates.
-- **Files.** The `prawns/ranges` file holds the ranges beside the tree, whose levels hold the nodes above level by level and whose rows follow range by range. A directory of the time before the ranges has no `ranges` file; its tree is a prefix of a power of two, read from the size of the file. The keystore and the SSZ cache carry the ranges too (README).
-- **Layout.** `src/layout.rs` places the leaves of a distributed validator, `dv-v1`: the proof of possession at leaf 0, reserved one-offs below $2^8$, the attestation of epoch $e$ at $2^{24} + (e - e_0)$ for the anchor epoch $e_0$, and four rare-duty classes (proposer, preferences, PTC, aggregate) with a counter region of $2^{16}$ each from $2^{30}$, planned or just in time. A key covers the one-offs, its attestation window and a prefix of the region of each of its classes.
+- **Files.** The `prawns/ranges` file holds the ranges beside the tree, whose levels hold the nodes above level by level and whose rows follow range by range. The keystore and the SSZ cache carry the ranges too (README). All files are of format v0, unversioned until a key runs on a public devnet.
+- **Layout.** `src/layout.rs` places the leaves of a distributed validator. `gasper-v0` (consensus-specs `pq`): the proof of possession at leaf 0 by convention, counted one-offs below $2^8$, the attestation of epoch $e$ at $2^{24} + (e - e_0)$ for the anchor epoch $e_0$, and four rare-duty classes (proposer, preferences, PTC, aggregate) with a counter region of $2^{16}$ each from $2^{30}$, planned or just in time. `orbit-v0` (`pq-orbit`): one-offs below $2^4$, no aggregate class, and per role: a core validator attests by epoch, an orbit validator from a planned attestation class from $2^{24}$. A key covers the one-offs, its attestation leaves and a prefix of the region of each of its classes.
 - The lock of bottom tree $b$ holds its count, so an operator refuses another count.
 
 ### 3.2 Rounds and bandwidth
 
-A batch of 128 chains has $L = 72$ AND layers and $m = 24$ halvings. Its check covers $`N = N_{\mathrm{and}} + N_{\mathrm{out}} \approx 1.4 \cdot 10^7`$ tuple bits, $`N_{\mathrm{and}} = 128 \cdot 3 \cdot 36{,}288`$ from the AND gates and $`N_{\mathrm{out}} = 128 \cdot 6 \cdot 64`$ from the $\mathsf{Rerand}$ of the six outputs.
+A batch of 128 chains has $L = 72$ AND layers and $m = 24$ halvings. Its check covers $`N = N_{\mathrm{and}} + N_{\mathrm{out}} \approx 1.4 \cdot 10^7`$ tuple bits, $`N_{\mathrm{and}} = 128 \cdot 3 \cdot 36{,}992`$ from the AND gates and $`N_{\mathrm{out}} = 128 \cdot 9 \cdot 64`$ from the $\mathsf{Rerand}$ of the nine output lanes. A chain step hashes `P || ADRSc || y`, 58 bytes: lanes 0 to 4 are public, the value `y` takes lanes 5 and 6 and the low 16 bits of lane 7, whose public part holds the first padding byte, and the output, truncated to 18 bytes by a public mask, is lanes 0 and 1 and the low 16 bits of lane 2. (At leanVM 2af6d8f a step was `P || A || y || LE128(chain)` with `y` in two lanes, $36{,}288$ gates.)
 
 | phase      | building blocks                                                                                                       | rounds                        |
 | ---------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
@@ -1100,8 +1100,16 @@ deviation aborts.
 
 ### 4.6 Traffic and time at 3-of-4
 
-The design note models 1,108,206 B per leaf per operator in collector mode: 1,094,310 B for the AND gates at 1.25 bits
-per AND per operator, 6,176 B for $\mathsf{Rerand}$, 3,088 B for $\mathsf{OpenRep}$ and 4,632 B for the corrections.
+At leanVM bindings-v0.23.0 ($N = 18$, $V = 72$), the model gives 1,277,696 B per leaf per operator in collector mode:
+1,254,260 B for the $72 \cdot 3 \cdot 36{,}992 + 36{,}992$ AND gates of a leaf at 1.25 bits per AND per operator, 10,416 B
+for $\mathsf{Rerand}$, 5,208 B for $\mathsf{OpenRep}$ (651 output lanes a leaf) and 7,812 B for the corrections. A run of
+`bench/run.py --t 3 --n 4 --leaves 256 --concurrency 4` measures 1,280,614 B per leaf on average (min 1,277,726, max
+1,283,502), 0.23% above the model and 1.153 times the run of the build at $N = 16$, $V = 64$ below, with the same
+rounds (199 / 101).
+
+At leanVM 2af6d8f ($N = 16$, $V = 64$) the design note modelled 1,108,206 B per leaf per operator in collector mode:
+1,094,310 B for the AND gates at 1.25 bits per AND per operator, 6,176 B for $\mathsf{Rerand}$, 3,088 B for
+$\mathsf{OpenRep}$ and 4,632 B for the corrections.
 
 One run of `bench/run.py --t 3 --n 4` at commit `1a1decb`, on one host of 12 vCPUs shared by the four operators and
 a fuzz job (load about 12), in collector mode with batches of 128 chains and 24 in flight, no link emulation:

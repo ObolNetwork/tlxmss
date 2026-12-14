@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Pre-registration demo: a dealerless 2-of-3 DKG, then the cluster signs a DV's one-off messages.
 
-Leaf layout (the DV leaf-allocation proposal):
-  leaf 0          EIP-8483 proof of possession (consensus-specs PR #5941); also emits the registration calldata
-  leaf 1          the validator preregistration (EIP-8205)
-  leaves 2..2+N   pre-signed voluntary exits
+Leaf layout (the one-offs of gasper-v0, src/layout.rs):
+  leaf 0          EIP-8483 proof of possession by convention (consensus-specs PR #5941); also emits the calldata
+  leaf 1          the validator preregistration (EIP-8205), the first counted one-off
+  leaves 2..2+N   pre-signed voluntary exits, the next one-offs
   later leaves    duties, by a counter
+
+leanXMSS signs 36 bytes: each 32-byte signing root is padded with 4 zero bytes, as compute_signing_root of the pq
+branch does.
 
 Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::verify`) and, if importable, with
 py-lean-pq's `xmss_verify`.
@@ -144,7 +147,7 @@ def main() -> None:
         seeds = {open(f"{d}/p{i}/prawns/vrf_seed", "rb").read() for i in range(3)}
         vrf_ok = len(seeds) == 1
         if py_lean_pq:
-            key = py_lean_pq.VrfKey.from_seed_pruned(seeds.pop(), 0, a.vrf_slots)
+            key = py_lean_pq.VrfKey.from_seed_pruned(seeds.pop(), 0, a.vrf_slots - 1)
             vrf_ok &= key.root() == vrf_root
             try:
                 py_lean_pq.vrf_verify(vrf_root, 7, key.proof(7))
@@ -160,7 +163,8 @@ def main() -> None:
         plan += [(2 + k, f"exit {k + 1} (provisional)", exit_root(pk)) for k in range(a.exits)]
 
         ok = vrf_ok
-        for leaf, what, msg in plan:
+        for leaf, what, root in plan:
+            msg = root + bytes(4)
             t0 = time.time()
             sig = bytes.fromhex(run([a.bin, "sign", "--admin", admin, "--leaf", str(leaf), "--msg", msg.hex()]))
             ms = (time.time() - t0) * 1000
@@ -172,15 +176,15 @@ def main() -> None:
                     py = True
                 except Exception:
                     py = False
-            ok &= cli and py is not False and len(sig) == 1556
+            ok &= cli and py is not False and len(sig) == 1894
             if leaf == 0:
-                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (1,668 B).
+                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 36 + 36 + 1,894 = 2,014 B; the deployed EIP-8483 contract of demo/eip8483 still takes the 1,668 B of the N = 16 parameters).
                 calldata = bls_pubkey + pk + vrf_root + sig
                 open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
 
         # A used leaf must refuse another message.
-        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 32], capture_output=True, text=True)
+        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 36], capture_output=True, text=True)
         refused = clash.returncode != 0 or "another message" in (clash.stdout + clash.stderr)
         print(f"second message at leaf 1 refused: {refused}")
         ok &= refused
