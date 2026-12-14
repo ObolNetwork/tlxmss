@@ -11,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::prawns::{ChainRow, Group, Key, Operator};
@@ -434,6 +435,8 @@ pub struct Tree {
     spans: Spans,
     /// The offset of the first node of each level.
     levels: Vec<usize>,
+    /// The commitment of each key, read once at the open: a later write to the file cannot change one.
+    commitments: Vec<Digest>,
 }
 
 impl Tree {
@@ -456,12 +459,16 @@ impl Tree {
         if size != length {
             panic!("the file {} is not complete", path.display());
         }
-        Tree {
+        let mut tree = Tree {
             file,
             ranges,
             spans,
             levels,
-        }
+            commitments: Vec::new(),
+        };
+        let at = tree.rows_offset() + ROW_SIZE * V * tree.keys();
+        tree.commitments = digests(&tree.read(at, N * tree.keys()));
+        tree
     }
 
     /// The runs of the levels, the offset of each level and of the root, and the size of the file of the key `ranges`.
@@ -521,9 +528,20 @@ impl Tree {
             .collect()
     }
 
+    /// The commitment of `leaf`, from memory.
     pub fn commitment(&self, leaf: u32) -> Digest {
-        let offset = self.rows_offset() + ROW_SIZE * V * self.keys() + N * self.row(leaf);
-        self.read(offset, N).try_into().unwrap()
+        self.commitments[self.row(leaf)]
+    }
+
+    /// The SHA-256 of the commitments of the keys, in the order of the leaves: what a leaf guard binds for a key opened
+    /// from the files of the ceremony, which have no checksum of their own.
+    pub fn commitments_sha256(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"tlxmss-tree-commitments-v0");
+        for commitment in &self.commitments {
+            hash.update(commitment);
+        }
+        hash.finalize().into()
     }
 }
 

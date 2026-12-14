@@ -283,14 +283,20 @@ pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<CacheI
     })
 }
 
-/// An open cache, with the Merkle levels that its chain ends give. It reads the rows of a key from the file when a
-/// signing needs them.
+/// An open cache, with the Merkle levels that its chain ends give and the commitments of its keys. It reads the rows of
+/// a key from the file when a signing needs them, but never a commitment: the commitments are those of the scan that
+/// checked the SHA-256, kept in memory, so a write to the file after the open (the open descriptor does not stop one)
+/// cannot admit another `ρ_e` for a leaf. 18 bytes per leaf: 282,384 bytes for 15,688 leaves.
 pub struct Cache {
     file: File,
     pub ranges: Ranges,
     /// The offset of the first key.
     keys_offset: usize,
     levels: wots::Levels,
+    /// The commitment of each key, in the order of the leaves, from the authenticated scan.
+    commitments: Vec<Digest>,
+    /// The SHA-256 of the file that the scan checked.
+    sha256: [u8; 32],
 }
 
 impl Cache {
@@ -342,6 +348,7 @@ impl Cache {
         }
         let leaf_indices: Vec<u32> = header.ranges.leaves().collect();
         let mut leaves = Vec::with_capacity(keys);
+        let mut commitments = Vec::with_capacity(keys);
         let mut block = vec![0; BLOCK.min(keys) * KEY_SIZE];
         for start in (0..keys).step_by(BLOCK) {
             let count = BLOCK.min(keys - start);
@@ -349,6 +356,11 @@ impl Cache {
             reader.read_exact(block).map_err(error)?;
             hash.update(&*block);
             let (block, indices) = (&*block, &leaf_indices[start..start + count]);
+            commitments.extend(
+                block
+                    .chunks(KEY_SIZE)
+                    .map(|key| -> Digest { key[ROW_SIZE * V..KEY_SIZE].try_into().unwrap() }),
+            );
             leaves.extend(parallel::map_collect(count, |k| {
                 let key = &block[k * KEY_SIZE..];
                 let end = |chain: usize| {
@@ -371,6 +383,8 @@ impl Cache {
             ranges: header.ranges,
             keys_offset,
             levels,
+            commitments,
+            sha256: id.sha256,
         })
     }
 
@@ -399,8 +413,18 @@ impl Cache {
         bytes.chunks(ROW_SIZE).map(row).collect()
     }
 
+    /// The commitment `c_e` of `leaf`, from memory.
     pub fn commitment(&self, leaf: u32) -> Digest {
-        self.read(self.key(leaf) + ROW_SIZE * V, N).try_into().unwrap()
+        let row = self
+            .ranges
+            .offset(leaf)
+            .unwrap_or_else(|| panic!("leaf {leaf} has no key"));
+        self.commitments[row]
+    }
+
+    /// The SHA-256 of the file, as the open checked it.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
     }
 
     pub fn path(&self, leaf: u32) -> Vec<u8> {
