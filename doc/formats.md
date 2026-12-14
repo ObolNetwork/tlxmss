@@ -26,7 +26,7 @@ version 5 ([`src/keystore.rs`](../src/keystore.rs)). Test vectors are in [`vecto
 | `leaves` | the ranges, `[{"first": 0, "last": 7}, ...]`, canonical (sorted, disjoint, adjacent ranges merged, at most 16) |
 | `layout` | optional: the name and version of the leaf layout, e.g. `"gasper-v0"`, when the export knows it |
 | `vrf` | optional: `{"root": hex of the 36-byte root, "slots": {"first": f, "last": l}}` of the VRF tree |
-| `cache` | `{"sha256": hex, "size": bytes}` of the public cache |
+| `cache` | `{"sha256": hex, "size": bytes, "hash_tree_root": hex}` of the public cache; `hash_tree_root` (the ERC's proposed field, 32 bytes) is optional on parse, written by every export, checked by a load when present, and required by a signer-only open |
 | `context` | optional: 32 bytes in hex; tlxmss writes none, and its signing binds no context (the PRAWNS masks are keyed by the pair keys) |
 
 The decrypted secret is the SSZ serialization of the ERC's `ThresholdShare`, with `MAX_TERMS = 2^16` and
@@ -61,6 +61,25 @@ A load ([`KeyShare::from_keystore`](../src/signer.rs)) runs the ERC's Loading ch
    rebuild;
 5. the VRF root recomputed from the seed over `vrf.slots`.
 
+In step 4 the same pass computes the cache's SSZ `hash_tree_root` (below), which must equal `cache.hash_tree_root` if
+the keystore has it, and the pinned root for a pinned open, whatever the keystore says.
+
+**Signer-only open** ([`Signer::open_proved`](../src/steps.rs), `tlxmss_signer_open_proved`). A signer that never holds
+the cache runs steps 1 to 3 and 5, and in place of step 4 requires a pin from the operator-signed lock and the
+keystore's `cache.hash_tree_root` equal to the pinned root; a keystore without the field does not support proofs, and
+the open says so. It delegates the rebuild of the key tree from the chain ends to the ceremony, where every operator
+validated the full cache and signed both digests. It then takes each commitment by proof:
+
+- round 1 needs no commitment, and marks the leaf as one whose proof the signer asks for;
+- round 2 without a verified commitment is `NoCommitment` (`TLXMSS_NO_COMMITMENT`), returned before the leaf record is
+  written, and marks the leaf as asked for; the caller adds the proof and retries;
+- a proof is taken only for an asked-for leaf that the guard does not close, verified against the pinned root, and its
+  commitment then stays fixed while the signer is open: a later proof must give the same value. An unsolicited proof
+  is refused and changes nothing (no record, no floor, no memory). At most 4,096 commitments and 4,096 asked-for leaves
+  are kept, oldest forgotten first; a forgotten commitment is verified again against the same root, so it cannot
+  change. Across a restart nothing per leaf is kept: the pinned root, bound in the records, fixes each commitment;
+- it does not combine round 2 (no rows, no Merkle levels). Combiners and the cache-holding open keep the full check.
+
 ## Public cache (SSZ)
 
 The SSZ serialization of `Cache` ([`src/cache.rs`](../src/cache.rs) has the byte offsets):
@@ -85,6 +104,22 @@ The keys start at byte `110 + 16 r`; the key of leaf `e` is at `110 + 16 r + 390
 `Cache` (`LeafRange`, `CacheHeader` and `CacheLeaf` there). A load runs step 4 above. All operators write the same
 bytes.
 
+**SSZ root.** `hash_tree_root(Cache)` with the ERC's list limit `2^32` (the serialization does not depend on the
+limit). For `L` keys and `d = ceil(log2 L)`: the key roots `SHA256(rows_root ‖ commitment padded to 32 bytes)` form a
+dense tree of depth `d` padded with zero subtrees; its top is hashed on the left with the zero-subtree roots of heights
+`d` to 31, `L` is mixed in, and the root is `SHA256(header_root ‖ list_root)`. The header is generalized index 2, the
+key at list position `k` (its position across the concatenated ranges, not its leaf index) is `6·2^32 + k`. The
+roots of the four ERC vector caches are in `vectors/erc/README.md`, and a test checks them. An open cache keeps the
+dense tree from height 1 up (32 bytes per leaf) to serve proofs without a scan.
+
+**Commitment proof.** `commitment (18) ‖ rows_root (32) ‖ d sibling roots (32 each, bottom-up)`, exactly `50 + 32 d`
+bytes: 530 for 16,952 leaves (devnet), 658 for 312,336 (three years), at most 1,074. A verifier computes `k` and `L`
+from the keystore's ranges and refuses a leaf they do not cover, recomputes the header root from trusted fields (the
+crate's scheme and parameter set, the ranges, the halves of `pubkey`), climbs from the key root with bit `i` of `k`
+choosing the side, adds the zero subtrees, mixes in `L`, hashes with the header root and compares with the pinned
+root. Any other length is refused. A proof shows that the commitment is in the cache of that root, not that the cache
+is right.
+
 ## Leaf records (leaf guard)
 
 One file `leafguard-{first}` per partition in the records directory, written whole to a temporary file, synced, renamed
@@ -95,7 +130,7 @@ and the directory synced; `leafguard.lock` holds the single-writer lock ([`src/g
 | 8 | magic `TLXMSSLG` |
 | 4 | version `0` |
 | 36 | group public key |
-| 32 | SHA-256 of the cache the signer opened (the pinned one for a pinned open) |
+| 32 | the signer-input digest, below |
 | 4 | version of the randomizer search (`wots::GRIND_VERSION`) |
 | 4, 4, 4 | operator index, first and last leaf of the partition |
 | 1 | state: 0 enabled, 1 pending (awaits its recovery fence), 2 exhausted |
@@ -107,8 +142,17 @@ and the directory synced; `leafguard.lock` holds the single-writer lock ([`src/g
 | 32 | SHA-256 of all of the above |
 
 2,490 bytes in all, one record per partition: the key's ranges split at the regions of the layouts
-(`layout::partitions`). A record of another key, cache, search version, operator or partition, a bad checksum or
-another size refuses to open. The
+(`layout::partitions`). A record of another key, signer inputs, search version, operator or partition, a bad checksum
+or another size refuses to open.
+
+The **signer-input digest** pins what fixes the codeword at each leaf across every reopen. For a keystore it is
+`SHA256` over the length-prefixed fields `"tlxmss-signer-inputs-v0"`, the commitment scheme
+`"ssz-cache-commitment-v0"`, the cache's `hash_tree_root` (the computed one, or the pinned one for a signer-only open),
+`cache.sha256`, `cache.size` (8 bytes LE), the canonical ranges, the keystore's `layout` (empty if none) and the
+randomizer search version (4 bytes LE). A signer that reads the cache and a signer-only one give the same digest for
+the same key, so either may reopen the other's records: both use the commitments of the same root. A change of any
+field, the search version among them, makes the records foreign, so no retry runs under a changed search. A key
+opened from the files of the ceremony binds the SHA-256 of its commitments instead. The
 networked signer (`tlxmss serve`) also keeps `acknowledgement{leaf}` and `certificate{leaf}` files of 36 bytes, the
 root; a recovery imports the acknowledgements.
 
