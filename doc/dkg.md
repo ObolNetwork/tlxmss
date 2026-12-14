@@ -996,7 +996,7 @@ The commit-reveal and echo of 3.1 run as before, with more parts.
   between two honest holders [arg, as for the seeds].
 - The vote of the seed generation also has $n$ and $t$, and so does the descriptor of the session round, so operators
   with other shapes abort.
-- The operator file and the keystore hold only $k_S$ and $K_{ij}$, with the header $[\mathtt{0x80} \mid t, i, n]$. The
+- The operator file (with the header $[\mathtt{0x80} \mid t, i, n]$) and the keystore (an SSZ `ThresholdShare` with `t`, `n` and `index`) hold only $k_S$ and $K_{ij}$. The
   MPC keys are ceremony state: a retry of the tree needs them, so they stay in `prawns/mpc_keys` until the unanimous
   vote on the tree, and then the operator overwrites and deletes the file. A coalition that corrupts an operator later
   finds only the signing seeds and the pair keys, and faces the bound $t - 1$ (design note, Section 1.2). An overwrite

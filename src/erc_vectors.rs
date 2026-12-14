@@ -112,11 +112,18 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
     }
     let cache = cache.unwrap();
 
-    // Load each operator's scrypt keystore with the cache, as a validator client would, and sign at leaf 0 with two
-    // quorums: the first and the last `t` operators. A signature depends only on the key, the leaf and the message.
+    // Load each keystore with the cache, as a validator client would; the PBKDF2 one only to check that it loads.
+    // Then sign at leaf 0 with the scrypt ones of two quorums: the first and the last `t` operators. A signature depends
+    // only on the key, the leaf and the message.
     let work = temp_dirs(1).pop().unwrap();
     let cache_path = work.join("cache.ssz");
     fs::write(&cache_path, &cache).unwrap();
+    for i in 0..n {
+        let keystore =
+            Keystore::parse(std::str::from_utf8(&files[&format!("{shape}/keystore-{i}-pbkdf2.json")]).unwrap());
+        let key = KeyShare::from_keystore(&keystore.unwrap(), PASSWORD, &cache_path).unwrap();
+        assert_eq!((key.id(), key.threshold(), key.operators()), (i, t, n));
+    }
     let signers: Vec<Signer> = (0..n)
         .map(|i| {
             let keystore = work.join(format!("keystore-{i}.json"));

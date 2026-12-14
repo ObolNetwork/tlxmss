@@ -714,6 +714,11 @@ impl Keystore {
         })
     }
 
+    /// Loading, step 1: the version and the scheme.
+    pub fn check_version_scheme(&self) -> Result<(), String> {
+        check_version_scheme(Some(self.version), Some(&self.scheme))
+    }
+
     /// The share, after the checks of the version and the scheme (step 1) and of the password. It does not check the
     /// share against the clear fields, which is step 2 ([`Public::check_share`]).
     pub fn decrypt(&self, password: &str) -> Result<Share, String> {

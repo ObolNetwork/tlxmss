@@ -107,6 +107,7 @@ impl KeyShare {
     ///
     /// It refuses a shape that the DKG of tlxmss does not support.
     pub fn from_keystore(keystore: &Keystore, password: &str, cache: &Path) -> Result<KeyShare, String> {
+        keystore.check_version_scheme()?;
         let public = keystore.public()?;
         let share = keystore.decrypt(password)?;
         public.check_share(&share)?;
@@ -865,6 +866,20 @@ mod tests {
             "Share { threshold: 2, operators: 3, index: 1, term_seeds: [2 redacted keys], pair_keys: [3 redacted keys], \
              vrf_seed: Some(\"[redacted]\") }"
         );
+    }
+
+    /// `export_layout` writes the layout into the keystore, and `export` none.
+    #[test]
+    fn an_export_writes_the_layout_it_is_given() {
+        let dirs = temp_dirs(3);
+        dealt(&dirs);
+        let (path, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
+        let keystore = export_layout(&dirs[0], PASSWORD, FAST, Some("gasper-v0"), &path, &cache).unwrap();
+        assert_eq!(Keystore::read(&path).unwrap().layout.as_deref(), Some("gasper-v0"));
+        assert!(KeyShare::from_keystore(&keystore, PASSWORD, &cache).is_ok());
+        let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
+        let keystore = export(&dirs[1], PASSWORD, FAST, &path, &cache).unwrap();
+        assert!(!keystore.to_json().contains("layout"));
     }
 
     /// Each refusal of the ERC's Loading section, in its order, for a dealt 2-of-3 key with a VRF tree over slots
