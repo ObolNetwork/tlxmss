@@ -9,23 +9,57 @@ All integers are little-endian unless marked otherwise. `N = 18`, `V = 72`, `r` 
 
 ## Keystore (JSON)
 
-The shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md), version 5
-([`src/keystore.rs`](../src/keystore.rs)).
+The keystore of the threshold keystore ERC (`ethereum/ERCs`, `ERCS/erc-0000.md`, "Threshold Post-Quantum Validator
+Keystore"), which has the shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md),
+version 5 ([`src/keystore.rs`](../src/keystore.rs)). Test vectors are in [`vectors/erc/`](../vectors/erc/README.md).
 
 | Field | Value |
 | --- | --- |
-| `version` | `5`, the ERC-8519 version |
-| `scheme` | `"leanxmss-threshold-prawns-v0"`; any other scheme is refused |
 | `crypto` | ERC-8519: `kdf` (`scrypt`, or `pbkdf2` with `hmac-sha256`; `dklen` 64), `cipher` (`aes-256-ctr` under `dk[0..32]`), `checksum` (`SHA256(dk[32..64] ‖ ciphertext)`) |
+| `description` | free text |
+| `scheme` | `"leanxmss-threshold-prawns-v0"`; any other scheme is refused |
 | `pubkey` | hex of the group public key `root ‖ P`, 36 bytes |
+| `path` | `""` |
+| `uuid` | a random UUID v4 |
+| `version` | `5`, the ERC-8519 version |
 | `threshold`, `operators`, `index` | `t`, `n` and the operator number |
-| `vrf_root`, `vrf_slots` | hex of the 36-byte root of the VRF tree over slots `0..vrf_slots`, if the key has one |
-| `leaves` | the ranges, `[{"first": 0, "last": 7}, ...]`, canonical (sorted, disjoint, at most 16) |
-| `cache_checksum` | hex of the SHA-256 of the public cache |
-| `description`, `path`, `uuid` | free text, empty, a random UUID v4 |
+| `leaves` | the ranges, `[{"first": 0, "last": 7}, ...]`, canonical (sorted, disjoint, adjacent ranges merged, at most 16) |
+| `layout` | optional: the name and version of the leaf layout, e.g. `"gasper-v0"`, when the export knows it |
+| `vrf` | optional: `{"root": hex of the 36-byte root, "slots": {"first": f, "last": l}}` of the VRF tree |
+| `cache` | `{"sha256": hex, "size": bytes}` of the public cache |
+| `context` | optional: 32 bytes in hex; tlxmss writes none, and its signing binds no context (the PRAWNS masks are keyed by the pair keys) |
 
-The decrypted secret is the operator file below, then the 32-byte VRF seed if the key has one: 180 + 32 bytes at
-2-of-3, 245 + 32 at 3-of-4. It never holds the MPC keys of a ceremony. A combiner reads only the clear fields.
+The decrypted secret is the SSZ serialization of the ERC's `ThresholdShare`, with `MAX_TERMS = 2^16` and
+`MAX_OPERATORS = 32`:
+
+```text
+class ThresholdShare(Container):
+    threshold: uint8
+    operators: uint8
+    index: uint8
+    public_parameter: Bytes18                # P
+    term_seeds: List[Bytes32, MAX_TERMS]     # k_T of each held term, in canonical term order
+    pair_keys: List[Bytes32, MAX_OPERATORS]  # k_{index,j}, zero at j = index
+    vrf_seed: List[Bytes32, 1]               # if the key has a VRF tree
+```
+
+That is 33 bytes (the three `uint8`, `P` and three offsets), then `C(n − 1, t − 1)` term seeds, `n` pair keys and the
+VRF seed: 193 + 32 bytes at 2-of-3, 257 + 32 at 3-of-4. A term is a set of `t − 1` operators; operator `i` holds every
+term without `i`, in the lexicographic order of the sorted member lists (the staging `operator` file below orders them
+by bit set, which differs from 3-of-5 on). The decoder takes only the canonical encoding. The secret never holds the
+MPC keys of a ceremony. A combiner reads only the clear fields.
+
+A load ([`KeyShare::from_keystore`](../src/signer.rs)) runs the ERC's Loading checks in its order:
+
+1. `version` and `scheme`, before the KDF;
+2. the share against the clear fields: `t`, `n`, `index` (and `1 ≤ t ≤ n`, `index < n`), `P` against the second half
+   of `pubkey`, `C(n − 1, t − 1)` term seeds, `n` pair keys with a zero at `index`, a VRF seed exactly when `vrf` is
+   there;
+3. `leaves`: 1 to 16 canonical ranges;
+4. the cache: its size against `cache.size`, then its header's scheme and parameter set, ranges against `leaves`, `P`
+   and root against `pubkey`, and in one pass its SHA-256 against `cache.sha256` and the root that the chain ends
+   rebuild;
+5. the VRF root recomputed from the seed over `vrf.slots`.
 
 ## Public cache (SSZ)
 
@@ -44,12 +78,12 @@ class Key(Container):             # 3,906 bytes
     commitment: Bytes18           # c_e = Th(P, ADRSc(17, e, 0, 0), F(A_rnd(e)))
 class Cache(Container):
     header: Header                # 102 + 16 r bytes
-    keys: List[Key, 2^31]         # range by range, in leaf order
+    keys: List[Key, 2^31]         # range by range, in leaf order; the ERC writes the limit 2^32
 ```
 
-The keys start at byte `110 + 16 r`; the key of leaf `e` is at `110 + 16 r + 3906 · offset(e)`. A load refuses
-another scheme or parameter set, checks the SHA-256 against the keystore, rebuilds the Merkle levels from the chain
-ends `y_3` and checks the root against `pubkey`. All operators write the same bytes.
+The keys start at byte `110 + 16 r`; the key of leaf `e` is at `110 + 16 r + 3906 · offset(e)`. This is the ERC's
+`Cache` (`LeafRange`, `CacheHeader` and `CacheLeaf` there). A load runs step 4 above. All operators write the same
+bytes.
 
 ## Leaf records (leaf guard)
 
@@ -80,7 +114,7 @@ after the export.
 
 | File | Content |
 | --- | --- |
-| `operator` | `[t, id]` at `n = 2t − 1`, else `[0x80 \| t, id, n]`; then `P` (18 bytes), the seeds of the held signing terms and the pair keys, 32 bytes each |
+| `operator` | DKG state, not the keystore secret: `[t, id]` at `n = 2t − 1`, else `[0x80 \| t, id, n]`; then `P` (18 bytes), the seeds of the held signing terms and the pair keys, 32 bytes each |
 | `mpc_keys` | the PRSS keys of the held MPC terms, 32 bytes each, at shapes whose MPC has its own sharing; erased after the vote |
 | `vrf_seed` | the 32-byte VRF seed |
 | `pk` | the 36-byte public key |

@@ -851,7 +851,7 @@ mod tests {
         let held_ranges = [TlxmssRange { first: 0, last: 7 }];
         let lock_pin = TlxmssPin {
             public_key: held.pubkey,
-            cache_sha256: held.cache_checksum,
+            cache_sha256: held.cache.sha256,
             threshold: 3,
             operators: 4,
             ranges: held_ranges.as_ptr(),
@@ -1252,7 +1252,7 @@ mod tests {
         let held_ranges = [TlxmssRange { first: 0, last: 7 }];
         let pin = TlxmssPin {
             public_key: held.pubkey,
-            cache_sha256: held.cache_checksum,
+            cache_sha256: held.cache.sha256,
             threshold: 3,
             operators: 4,
             ranges: held_ranges.as_ptr(),

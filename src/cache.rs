@@ -48,7 +48,13 @@
 //! ranges ([`Ranges::offset`]). The file leaves out the Merkle levels: [`Cache::open`] rebuilds them from the chain ends
 //! `y_3` with [`wots::Levels`] and checks the root against the public key.
 //!
-//! [`Cache::open`] refuses another scheme or parameter set.
+//! This is the `Cache` of the threshold keystore ERC (its `LeafRange`, `CacheHeader` and `CacheLeaf` are `Range`,
+//! `Header` and `Key` here). The ERC gives the list of leaves the limit `2^32`; it only enters a `hash_tree_root` of the
+//! whole cache, which nothing computes, and tlxmss builds at most `wots::MAX_KEYS = 2^31` leaves.
+//!
+//! [`Cache::open`] runs step 4 of the ERC's Loading: the size against the keystore's `cache.size`, the scheme and the
+//! parameter set of the header, its ranges against the keystore's `leaves`, its `P` and root against `pubkey`, and,
+//! in one pass over the file, the SHA-256 against `cache.sha256` and the root that the chain ends rebuild.
 
 use std::array::from_fn;
 use std::fs::{File, OpenOptions};
@@ -58,7 +64,7 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::keystore::SCHEME;
+use crate::keystore::{CacheId, SCHEME};
 use crate::node::store::{ROW_SIZE, Tree};
 use crate::prawns::ChainRow;
 use crate::ranges::{MAX_RANGES, Ranges};
@@ -239,8 +245,8 @@ pub fn keys_start(ranges: usize) -> usize {
     8 + header_size(ranges)
 }
 
-/// Writes the cache of the tree of the key `public_key` to the new file `path`, and returns its SHA-256.
-pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<[u8; 32], String> {
+/// Writes the cache of the tree of the key `public_key` to the new file `path`, and returns its SHA-256 and size.
+pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<CacheId, String> {
     let error = |error: std::io::Error| format!("{}: {error}", path.display());
     let header = Header {
         ranges: tree.ranges.clone(),
@@ -257,8 +263,10 @@ pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<[u8; 3
         .map_err(error)?;
     let mut writer = BufWriter::with_capacity(1 << 20, file);
     let mut hash = Sha256::new();
+    let mut size = 0u64;
     let mut write = |bytes: &[u8]| {
         hash.update(bytes);
+        size += bytes.len() as u64;
         writer.write_all(bytes)
     };
     let offsets = [8u32, keys_start(header.ranges.as_slice().len()) as u32].map(u32::to_le_bytes);
@@ -269,7 +277,10 @@ pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<[u8; 3
     }
     let file = writer.into_inner().map_err(|e| error(e.into_error()))?;
     file.sync_all().map_err(error)?;
-    Ok(hash.finalize().into())
+    Ok(CacheId {
+        sha256: hash.finalize().into(),
+        size,
+    })
 }
 
 /// An open cache, with the Merkle levels that its chain ends give. It reads the rows of a key from the file when a
@@ -283,12 +294,19 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Opens the cache of the key `public_key`. It reads the file once: its SHA-256 must be `checksum`, and the tree of
-    /// its chain ends must have the root of `public_key`.
-    pub fn open(path: &Path, public_key: &PublicKey, checksum: &[u8; 32]) -> Result<Cache, String> {
+    /// Opens the cache that a keystore names, step 4 of the ERC's Loading. It reads the file once: its size must be
+    /// `id.size` and its SHA-256 `id.sha256`, its header must have this crate's scheme and parameter set, the ranges
+    /// `leaves` and the `P` and root of `public_key`, and the tree of its chain ends must have that root.
+    pub fn open(path: &Path, public_key: &PublicKey, id: &CacheId, leaves: &Ranges) -> Result<Cache, String> {
         let error = |error: std::io::Error| format!("{}: {error}", path.display());
         let file = File::open(path).map_err(error)?;
         let length = file.metadata().map_err(error)?.len();
+        if length != id.size {
+            return Err(format!(
+                "the cache has {length} bytes, not the cache.size {} of the keystore",
+                id.size
+            ));
+        }
         let mut reader = BufReader::with_capacity(1 << 20, file.try_clone().map_err(error)?);
         let mut hash = Sha256::new();
         let mut first = [0; 8];
@@ -303,6 +321,12 @@ impl Cache {
         reader.read_exact(&mut bytes).map_err(|_| malformed())?;
         hash.update(&bytes);
         let header = Header::parse(&bytes)?;
+        if header.ranges != *leaves {
+            return Err(format!(
+                "the cache has the leaves {}, the keystore {leaves}",
+                header.ranges
+            ));
+        }
         if keys_offset != keys_start(header.ranges.as_slice().len()) {
             return Err(malformed());
         }
@@ -310,8 +334,11 @@ impl Cache {
         if length != (keys_offset + KEY_SIZE * keys) as u64 {
             return Err(format!("the cache of {keys} keys is not complete"));
         }
-        if header.root != wots::pk_root(public_key) || public_parameter != wots::pk_parameter(public_key) {
-            return Err("the cache is of another key".into());
+        if public_parameter != wots::pk_parameter(public_key) {
+            return Err("the public parameter of the cache is not the second half of pubkey".into());
+        }
+        if header.root != wots::pk_root(public_key) {
+            return Err("the root of the cache is not the first half of pubkey".into());
         }
         let leaf_indices: Vec<u32> = header.ranges.leaves().collect();
         let mut leaves = Vec::with_capacity(keys);
@@ -332,8 +359,8 @@ impl Cache {
                 wots::wots_pk(&public_parameter, indices[k], &from_fn(end))
             }));
         }
-        if <[u8; 32]>::from(hash.finalize()) != *checksum {
-            return Err("the SHA-256 of the cache is not the checksum of the keystore".into());
+        if <[u8; 32]>::from(hash.finalize()) != id.sha256 {
+            return Err("the SHA-256 of the cache is not the cache.sha256 of the keystore".into());
         }
         let levels = wots::Levels::new(&public_parameter, &header.ranges, leaves);
         if levels.root() != header.root {
@@ -454,8 +481,9 @@ pub mod tests {
         .unwrap()
     }
 
-    /// A dealt key of `ranges` with its cache. It returns the operator directories, the cache files and their checksums.
-    fn exported(caches: usize, ranges: &Ranges) -> (Vec<store::tests::TempDir>, Vec<(std::path::PathBuf, [u8; 32])>) {
+    /// A dealt key of `ranges` with its cache. It returns the operator directories, the cache files and their SHA-256
+    /// and size.
+    fn exported(caches: usize, ranges: &Ranges) -> (Vec<store::tests::TempDir>, Vec<(std::path::PathBuf, CacheId)>) {
         let dirs = temp_dirs(3 * caches);
         let caches = (0..caches)
             .map(|k| {
@@ -463,8 +491,8 @@ pub mod tests {
                 dealer::keygen_ranges(dirs, ranges, &mut StdRng::from_os_rng());
                 let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
                 let path = dirs[0].join("cache.ssz");
-                let checksum = export(&Tree::open(&dirs[0]), &pk, &path).unwrap();
-                (path, checksum)
+                let id = export(&Tree::open(&dirs[0]), &pk, &path).unwrap();
+                (path, id)
             })
             .collect();
         (dirs, caches)
@@ -474,13 +502,15 @@ pub mod tests {
     fn a_cache_gives_the_rows_the_commitment_and_the_path_of_the_tree_file() {
         for ranges in [Ranges::prefix(8).unwrap(), three_ranges()] {
             let (dirs, caches) = exported(1, &ranges);
-            let (path, checksum) = &caches[0];
+            let (path, id) = &caches[0];
             let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
             let r = ranges.as_slice().len();
             let size = keys_start(r) + ranges.count() as usize * KEY_SIZE;
             assert_eq!(keys_start(r), 110 + 16 * r);
-            assert_eq!(fs::metadata(path).unwrap().len(), size as u64);
-            let (cache, tree) = (Cache::open(path, &pk, checksum).unwrap(), Tree::open(&dirs[0]));
+            assert_eq!((fs::metadata(path).unwrap().len(), id.size), (size as u64, size as u64));
+            let sha: [u8; 32] = Sha256::digest(fs::read(path).unwrap()).into();
+            assert_eq!(id.sha256, sha);
+            let (cache, tree) = (Cache::open(path, &pk, id, &ranges).unwrap(), Tree::open(&dirs[0]));
             assert_eq!((&cache.ranges, cache.keys()), (&ranges, ranges.count() as usize));
             for leaf in ranges.leaves() {
                 assert_eq!(cache.cpk(leaf), tree.cpk(leaf));
@@ -492,41 +522,92 @@ pub mod tests {
         }
     }
 
+    /// Loading, step 4: each check of the cache. A changed file is opened both with the keystore's `cache` and with
+    /// the SHA-256 and size of the changed file, so that the checks after the hash are reached.
     #[test]
     fn a_cache_with_a_changed_byte_or_of_another_key_is_refused() {
-        let (dirs, caches) = exported(2, &three_ranges());
-        let (path, checksum) = &caches[0];
+        let ranges = three_ranges();
+        let (dirs, caches) = exported(2, &ranges);
+        let (path, id) = &caches[0];
         let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
         let bytes = fs::read(path).unwrap();
+        // Opens `changed` as the cache, then puts the original back.
+        let open_as = |changed: &[u8]| {
+            fs::write(path, changed).unwrap();
+            let own = CacheId {
+                sha256: Sha256::digest(changed).into(),
+                size: changed.len() as u64,
+            };
+            let errors = (
+                Cache::open(path, &pk, id, &ranges).err(),
+                Cache::open(path, &pk, &own, &ranges).err(),
+            );
+            fs::write(path, &bytes).unwrap();
+            errors
+        };
         let changed = |offset: usize| {
             let mut bytes = bytes.clone();
             bytes[offset] ^= 1;
-            fs::write(path, &bytes).unwrap();
-            let sha: [u8; 32] = Sha256::digest(&bytes).into();
-            (
-                Cache::open(path, &pk, checksum).err(),
-                Cache::open(path, &pk, &sha).err(),
-            )
+            open_as(&bytes)
         };
-        let checksum_error = Some("the SHA-256 of the cache is not the checksum of the keystore".to_string());
-        // A byte of a masked row, of a chain end and of a commitment of the key of row 5. With the checksum of the changed file, a
-        // changed chain end still fails the root, while the other rows and the commitment only fail a signing and its
-        // verification.
+        let sha_error = Some("the SHA-256 of the cache is not the cache.sha256 of the keystore".to_string());
+        // The size.
+        let size = Some(format!(
+            "the cache has {} bytes, not the cache.size {} of the keystore",
+            bytes.len(),
+            id.size + 1
+        ));
+        let bigger = CacheId {
+            size: id.size + 1,
+            ..*id
+        };
+        assert_eq!(Cache::open(path, &pk, &bigger, &ranges).err(), size);
+        let cut = open_as(&bytes[..bytes.len() - 1]);
+        assert!(cut.0.unwrap().contains("not the cache.size"));
+        assert_eq!(cut.1, Some("the cache of 24 keys is not complete".into()));
+        // The scheme and the parameter set of the header.
+        let (scheme_at, parameter_set_at) = (8 + HEADER_FIXED_SIZE, 8 + HEADER_FIXED_SIZE + SCHEME.len());
+        assert!(changed(scheme_at + 3).1.unwrap().contains("the cache scheme"));
+        assert!(
+            changed(parameter_set_at + 3)
+                .1
+                .unwrap()
+                .contains("the cache parameter set")
+        );
+        // The ranges of the header against the keystore's leaves.
+        let other_leaves = Ranges::new(vec![
+            (0, 7),
+            ((1 << 24) + 100, (1 << 24) + 107),
+            (1 << 29, (1 << 29) + 7),
+        ])
+        .unwrap();
+        assert_eq!(
+            Cache::open(path, &pk, id, &other_leaves).err(),
+            Some(format!(
+                "the cache has the leaves {ranges}, the keystore {other_leaves}"
+            ))
+        );
+        // P and the root of the header against pubkey.
+        assert_eq!(
+            changed(8 + 12 + 1).1,
+            Some("the public parameter of the cache is not the second half of pubkey".into())
+        );
+        assert_eq!(
+            changed(8 + 12 + N + 1).1,
+            Some("the root of the cache is not the first half of pubkey".into())
+        );
+        // A byte of a masked row, of a chain end and of a commitment of the key of row 5. With the SHA-256 of the
+        // changed file, a changed chain end still fails the root, while the other rows and the commitment only fail a
+        // signing and its verification.
         let key = keys_start(3) + 5 * KEY_SIZE;
         let root_error = Some("the chain ends of the cache do not give the root of the key".to_string());
-        assert_eq!(changed(key + 3), (checksum_error.clone(), None));
-        assert_eq!(
-            changed(key + ROW_SIZE * 9 + 2 * N + 4),
-            (checksum_error.clone(), root_error)
-        );
-        assert_eq!(changed(key + ROW_SIZE * V + 2), (checksum_error.clone(), None));
-        // The cache of another key, even with its own checksum.
-        let (other, other_checksum) = &caches[1];
-        let another = Some("the cache is of another key".to_string());
-        assert_eq!(Cache::open(other, &pk, other_checksum).err(), another);
-        // A cut file.
-        fs::write(path, &bytes[..bytes.len() - 1]).unwrap();
-        let cut = Some("the cache of 24 keys is not complete".to_string());
-        assert_eq!(Cache::open(path, &pk, checksum).err(), cut);
+        assert_eq!(changed(key + 3), (sha_error.clone(), None));
+        assert_eq!(changed(key + ROW_SIZE * 9 + 2 * N + 4), (sha_error.clone(), root_error));
+        assert_eq!(changed(key + ROW_SIZE * V + 2), (sha_error.clone(), None));
+        // The cache of another key over the same leaves, even with its own SHA-256 and size.
+        let (other, other_id) = &caches[1];
+        let another = Some("the public parameter of the cache is not the second half of pubkey".to_string());
+        assert_eq!(Cache::open(other, &pk, other_id, &ranges).err(), another);
+        assert!(Cache::open(path, &pk, id, &ranges).is_ok());
     }
 }

@@ -583,7 +583,8 @@ pub const KDF_PBKDF2: u32 = 1;
 /// Writes the key share of the staging directory `dir` of a finished ceremony to a keystore under `password`, and its
 /// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 36-byte
 /// public key to `public_key` if it is not null. The folders of `keystore` and `cache` must be apart from `dir`, as in
-/// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes.
+/// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes. The keystore has no
+/// `layout`; [`tlxmss_dkg_export_layout`] sets one.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tlxmss_dkg_export(
@@ -599,8 +600,46 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
     err_len: usize,
 ) -> i32 {
     unsafe {
+        tlxmss_dkg_export_layout(
+            dir,
+            password,
+            password_len,
+            kdf,
+            kdf_param,
+            std::ptr::null(),
+            keystore,
+            cache,
+            public_key,
+            err,
+            err_len,
+        )
+    }
+}
+
+/// As [`tlxmss_dkg_export`], with `layout` (null for none) as the keystore's `layout`: the name and version of the
+/// leaf layout the key was made for, such as `gasper-v0`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tlxmss_dkg_export_layout(
+    dir: *const c_char,
+    password: *const u8,
+    password_len: usize,
+    kdf: u32,
+    kdf_param: u32,
+    layout: *const c_char,
+    keystore: *const c_char,
+    cache: *const c_char,
+    public_key: *mut u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
         call(err, err_len, || {
             let (dir, password) = (text(dir, "dir")?, self::password(password, password_len)?);
+            let layout = match layout.is_null() {
+                true => None,
+                false => Some(text(layout, "layout")?),
+            };
             let (keystore, cache) = (text(keystore, "keystore")?, text(cache, "cache")?);
             for output in [keystore, cache] {
                 let folder = Path::new(output).parent().unwrap_or(Path::new("."));
@@ -629,8 +668,15 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
             if !store::key_exists(Path::new(dir)) {
                 return Err(Error(INVALID, format!("{dir} holds no key")));
             }
-            let written = signer::export(Path::new(dir), password, kdf, Path::new(keystore), Path::new(cache))
-                .map_err(|reason| Error(FAILED, reason))?;
+            let written = signer::export_layout(
+                Path::new(dir),
+                password,
+                kdf,
+                layout,
+                Path::new(keystore),
+                Path::new(cache),
+            )
+            .map_err(|reason| Error(FAILED, reason))?;
             if !public_key.is_null() {
                 let key = written.public().map_err(|reason| Error(FAILED, reason))?.pubkey;
                 out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&key);

@@ -119,6 +119,11 @@ enum Command {
         password_file: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = KdfName::Scrypt, help = "The key derivation of the keystore")]
         kdf: KdfName,
+        #[arg(
+            long,
+            help = "The name and version of the leaf layout the key was made for, as the keystore's layout (e.g. gasper-v0)"
+        )]
+        layout: Option<String>,
     },
     #[command(about = "Generates the key and its tree of the given leaves, and prints the public key")]
     Dkg {
@@ -263,14 +268,19 @@ async fn main() {
             cache,
             password_file,
             kdf,
+            layout,
         } => {
             let password = password(password_file.as_deref());
             let kdf = match kdf {
                 KdfName::Scrypt => Kdf::default(),
                 KdfName::Pbkdf2 => Kdf::Pbkdf2 { c: 262_144 },
             };
-            let keystore = signer::export(&sk, &password, kdf, &out, &cache).unwrap_or_else(fail);
-            eprintln!("cache_checksum {}", keystore.cache_checksum);
+            let keystore =
+                signer::export_layout(&sk, &password, kdf, layout.as_deref(), &out, &cache).unwrap_or_else(fail);
+            eprintln!(
+                "cache.sha256 {} cache.size {}",
+                keystore.cache.sha256, keystore.cache.size
+            );
             println!("{}", keystore.pubkey);
         }
         Command::Dkg {

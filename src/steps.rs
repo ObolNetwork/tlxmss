@@ -212,7 +212,7 @@ impl Public<'_> {
 }
 
 /// The fields of a key that the operators agreed and signed at the ceremony, as a DV client's cluster lock pins them:
-/// the group public key, the SHA-256 of the public cache, the shape and the leaves. A keystore's own `cache_checksum`
+/// the group public key, the SHA-256 of the public cache, the shape and the leaves. A keystore's own `cache.sha256`
 /// only shows that the keystore and the cache came together; a pin from the signed lock shows that they are the ones
 /// the operators agreed. [`Combiner::open_pinned`] and [`Signer::open_pinned`] refuse a keystore or a cache that differs
 /// from it in any field, before they read the cache.
@@ -240,7 +240,7 @@ impl Pin {
             return differs("pubkey");
         }
         if *cache_checksum != self.cache_checksum {
-            return differs("cache_checksum");
+            return differs("cache.sha256");
         }
         if (threshold as usize, operators as usize) != (self.threshold, self.operators) {
             return differs("shape");
@@ -266,9 +266,10 @@ pub struct Combiner {
 impl Combiner {
     /// The combiner of the key of the keystore JSON `public`, with its cache. `public` may be the keystore itself or
     /// its public part, the keystore without `crypto`: only the clear fields `version`, `scheme`, `pubkey`,
-    /// `threshold`, `operators`, `leaves` and `cache_checksum` are read, and `crypto` may be absent or anything. The
-    /// SHA-256 of the cache must be `cache_checksum`, its chain ends must give the root of `pubkey`, and its leaves
-    /// must be `leaves`, as [`KeyShare::from_keystore`] checks them.
+    /// `threshold`, `operators`, `leaves` and `cache` are read, and `crypto` may be absent or anything. It runs steps
+    /// 1, 3 and 4 of the ERC's Loading, as [`KeyShare::from_keystore`] does: the size and SHA-256 of the cache must be
+    /// those of `cache`, its header must have the ranges `leaves` and the halves of `pubkey`, and its chain ends must
+    /// give the root.
     pub fn open(public: &Path, cache: &Path) -> Result<Combiner, String> {
         let json = std::fs::read_to_string(public).map_err(|error| format!("{}: {error}", public.display()))?;
         Combiner::from_json(&json, cache)
@@ -292,7 +293,7 @@ impl Combiner {
         if let Some(pin) = pin {
             pin.check(
                 &fields.pubkey,
-                &fields.cache_checksum,
+                &fields.cache.sha256,
                 fields.threshold,
                 fields.operators,
                 &fields.leaves,
@@ -302,13 +303,7 @@ impl Combiner {
         if !(1..=31).contains(&n) || !(1..=n).contains(&t) {
             return Err(format!("the keystore shape {t}-of-{n} is not in 1 <= t <= n <= 31"));
         }
-        let cache = Cache::open(cache, &fields.pubkey, &fields.cache_checksum)?;
-        if cache.ranges != fields.leaves {
-            return Err(format!(
-                "the cache has the leaves {}, the keystore {}",
-                cache.ranges, fields.leaves
-            ));
-        }
+        let cache = Cache::open(cache, &fields.pubkey, &fields.cache, &fields.leaves)?;
         Ok(Combiner {
             public_key: fields.pubkey,
             threshold: t,
@@ -413,10 +408,10 @@ impl Signer {
             let public = keystore.public()?;
             pin.check(
                 &public.pubkey,
-                &public.cache_checksum,
+                &public.cache.sha256,
                 public.threshold,
                 public.operators,
-                &public.leaves,
+                &public.leaves.ranges()?,
             )?;
         }
         Signer::new(KeyShare::from_keystore(&keystore, password, cache)?, records, mode)
@@ -1030,10 +1025,10 @@ pub(crate) mod tests {
         let public = Keystore::read(keystore).unwrap().public().unwrap();
         Pin {
             public_key: public.pubkey,
-            cache_checksum: public.cache_checksum,
+            cache_checksum: public.cache.sha256,
             threshold: public.threshold as usize,
             operators: public.operators as usize,
-            ranges: public.leaves,
+            ranges: public.leaves.ranges().unwrap(),
         }
     }
 
@@ -1055,7 +1050,7 @@ pub(crate) mod tests {
         bytes[last] ^= 1;
         std::fs::write(&replaced, &bytes).unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
-        json["cache_checksum"] = hex::encode(Sha256::digest(&bytes)).into();
+        json["cache"]["sha256"] = hex::encode(Sha256::digest(&bytes)).into();
         let rewritten = dirs[0].join("rewritten.json");
         std::fs::write(&rewritten, json.to_string()).unwrap();
         assert!(
@@ -1065,7 +1060,7 @@ pub(crate) mod tests {
         let refused = Combiner::open_pinned(&rewritten, &replaced, &pin)
             .map(|_| ())
             .unwrap_err();
-        assert_eq!(refused, "the keystore cache_checksum differs from the pinned one");
+        assert_eq!(refused, "the keystore cache.sha256 differs from the pinned one");
         // The keystore and cache of another key, a consistent pair too.
         let other_dirs = dealt_shape(4, 3);
         let other = exported(&other_dirs);
