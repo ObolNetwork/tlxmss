@@ -665,6 +665,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
             keystore,
             cache,
             public_key,
+            std::ptr::null_mut(),
             err,
             err_len,
         )
@@ -672,7 +673,9 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
 }
 
 /// As [`tlxmss_dkg_export`], with `layout` (null for none) as the keystore's `layout`: the name and version of the
-/// leaf layout the key was made for, such as `gasper-v0`.
+/// leaf layout the key was made for, such as `gasper-v0`. It writes the SSZ `hash_tree_root` of the cache, which the
+/// keystore carries as `cache.hash_tree_root`, to `cache_root` (32 bytes) if it is not null: computed in the pass that
+/// wrote the cache and its SHA-256, from the same bytes.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tlxmss_dkg_export_layout(
@@ -685,6 +688,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
     keystore: *const c_char,
     cache: *const c_char,
     public_key: *mut u8,
+    cache_root: *mut u8,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
@@ -732,9 +736,13 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
                 Path::new(cache),
             )
             .map_err(|reason| Error(FAILED, reason))?;
+            let public = written.public().map_err(|reason| Error(FAILED, reason))?;
             if !public_key.is_null() {
-                let key = written.public().map_err(|reason| Error(FAILED, reason))?.pubkey;
-                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&key);
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&public.pubkey);
+            }
+            if !cache_root.is_null() {
+                let root = public.cache.hash_tree_root.expect("an export computes the cache root");
+                out(cache_root, 32, "cache_root")?.copy_from_slice(&root);
             }
             Ok(())
         })
