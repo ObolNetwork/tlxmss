@@ -272,7 +272,11 @@ pub unsafe extern "C" fn tlxmss_dkg_sizes(
             let ranges = slice::from_raw_parts(ranges, range_count);
             let ranges = Ranges::new(ranges.iter().map(|range| (range.first, range.last)).collect())
                 .map_err(|reason| invalid(&reason))?;
-            let batch = if batch_size == 0 { BATCH_SIZE as u64 } else { u64::from(batch_size) };
+            let batch = if batch_size == 0 {
+                BATCH_SIZE as u64
+            } else {
+                u64::from(batch_size)
+            };
             let leaves = ranges.count();
             *sizes = TlxmssDkgSizes {
                 leaves,
@@ -1410,7 +1414,10 @@ mod tests {
             }
         );
         let code = unsafe { tlxmss_dkg_sizes(ranges.as_ptr(), ranges.len(), 256, &mut sizes, null_mut(), 0) };
-        assert_eq!((code, sizes.chain_batches), (crate::ffi::OK, (72 * 16_952u64).div_ceil(256)));
+        assert_eq!(
+            (code, sizes.chain_batches),
+            (crate::ffi::OK, (72 * 16_952u64).div_ceil(256))
+        );
         // The default devnet orbit-v0 key: with 1 MiB of headroom it fits an empty 64 MiB mount by 179,010 bytes; the
         // gasper-v0 key above does not.
         let orbit = crate::layout::Layout::orbit_v0(0, crate::layout::Role::Core, DEVNET_LIFETIME_EPOCHS)

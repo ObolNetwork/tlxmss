@@ -1170,7 +1170,10 @@ pub(crate) mod tests {
             signer.grinds.0.lock().unwrap().clear();
         }
         // The commitment of the scan still decides: the other value is refused before any search or part.
-        assert!(matches!(signers[0].check_rho_for_test(leaf, &other), Err(StepError::Failed(_))));
+        assert!(matches!(
+            signers[0].check_rho_for_test(leaf, &other),
+            Err(StepError::Failed(_))
+        ));
         let refused = signers[0].round2_shares(leaf, &root, &quorum, &other);
         assert!(matches!(refused, Err(StepError::Failed(_))), "{refused:?}");
         let combiner = Combiner::open(&exported[3].0, &exported[3].1);
@@ -1198,9 +1201,15 @@ pub(crate) mod tests {
         let original = std::fs::read(cache).unwrap();
         let other: Digest = [0xcd; N];
         tamper_commitment(cache, &public_key, leaf, &other);
-        let error = Signer::open(keystore, PASSWORD, cache, &keystore.parent().unwrap().join("records"), Mode::Resume)
-            .err()
-            .unwrap();
+        let error = Signer::open(
+            keystore,
+            PASSWORD,
+            cache,
+            &keystore.parent().unwrap().join("records"),
+            Mode::Resume,
+        )
+        .err()
+        .unwrap();
         assert!(error.contains("SHA-256"), "{error}");
         // A keystore edited to name the changed cache opens unpinned, but its records were kept under the pinned
         // cache: the guard refuses them in every mode.
@@ -1232,7 +1241,11 @@ pub(crate) mod tests {
                 .map(|k| {
                     let signer = &signers[0];
                     let root = if k % 4 == 3 { other_root } else { root };
-                    scope.spawn(move || signer.round2_shares(leaf, &root, &quorum, &rho).map(|part| (root, part)))
+                    scope.spawn(move || {
+                        signer
+                            .round2_shares(leaf, &root, &quorum, &rho)
+                            .map(|part| (root, part))
+                    })
                 })
                 .collect();
             calls

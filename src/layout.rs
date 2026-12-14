@@ -857,7 +857,13 @@ mod tests {
         let prefix = |base: u32| (base, base + (1 << 10) - 1);
         assert_eq!(
             ranges.as_slice(),
-            [(0, 15), (a, a + 63), prefix(RARE_BASE), prefix(RareClass::Ptc.base()), prefix(o)]
+            [
+                (0, 15),
+                (a, a + 63),
+                prefix(RARE_BASE),
+                prefix(RareClass::Ptc.base()),
+                prefix(o)
+            ]
         );
         // The orbit of epochs 7 and 9, learned two epochs ahead in any order, with a PTC seat: one leaf each.
         let attest = |epoch: u64| duty(DutyKind::Attestation, 32 * epoch);
@@ -876,7 +882,11 @@ mod tests {
         assert!(sized.plan(&[0, 0, 0, 0, 1000], &[attest(20)]).is_err());
         assert!(sized.allocate(&counters, &[attest(10)]).is_err());
         assert!(orbit.with_class_leaves(RareClass::Attestation, 0).is_err());
-        assert!(orbit.with_class_leaves(RareClass::Attestation, CLASS_REGION + 1).is_err());
+        assert!(
+            orbit
+                .with_class_leaves(RareClass::Attestation, CLASS_REGION + 1)
+                .is_err()
+        );
         assert!(orbit.with_class_leaves(RareClass::Aggregate, 8).is_err());
         assert!(orbit.key_ranges(ANCHOR - 1, 10).is_err());
     }
@@ -896,7 +906,10 @@ mod tests {
         ] {
             assert_eq!(default_ptc_leaves(lifetime), leaves, "lifetime {lifetime}");
         }
-        assert_eq!(Layout::gasper_v0(ANCHOR, DEVNET_LIFETIME_EPOCHS).limit(RareClass::Ptc), 1_024);
+        assert_eq!(
+            Layout::gasper_v0(ANCHOR, DEVNET_LIFETIME_EPOCHS).limit(RareClass::Ptc),
+            1_024
+        );
     }
 
     /// The partitions of the ranges of a key follow the regions, whatever the canonical form merges, and the check
@@ -904,14 +917,23 @@ mod tests {
     #[test]
     fn partitions_split_merged_classes_and_the_key_check_refuses_ranges_that_do_not_fit_the_regions() {
         let full = Layout::orbit_v0(0, Role::Core, DEVNET_LIFETIME_EPOCHS)
-            .with_classes(CLASS_REGION, &[RareClass::Proposer, RareClass::Preferences, RareClass::Ptc])
+            .with_classes(
+                CLASS_REGION,
+                &[RareClass::Proposer, RareClass::Preferences, RareClass::Ptc],
+            )
             .unwrap();
         let ranges = full.key_ranges(0, DEVNET_LIFETIME_EPOCHS).unwrap();
         assert_eq!(ranges.as_slice().len(), 3);
         let class = |k: u32| (RARE_BASE + k * CLASS_REGION, RARE_BASE + (k + 1) * CLASS_REGION - 1);
         assert_eq!(
             partitions(&ranges),
-            [(0, 15), (ATTESTATION_BASE, ATTESTATION_BASE + 12_599), class(0), class(1), class(2)]
+            [
+                (0, 15),
+                (ATTESTATION_BASE, ATTESTATION_BASE + 12_599),
+                class(0),
+                class(1),
+                class(2)
+            ]
         );
         check_key_ranges(&ranges).unwrap();
         for layout in [

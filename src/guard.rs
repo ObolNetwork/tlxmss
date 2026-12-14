@@ -909,8 +909,18 @@ mod tests {
         // A resume opens the signer: the fenced partition signs, the pending one refuses both rounds.
         let guard = open(&dir, Mode::Resume).unwrap();
         guard.acquire(A + 1, &[1; MESSAGE_LEN]).unwrap();
-        assert!(guard.check_open(3).unwrap_err().contains("the range [0, 255] awaits its recovery fence"));
-        assert!(guard.acquire(3, &[1; MESSAGE_LEN]).unwrap_err().contains("awaits its recovery fence"));
+        assert!(
+            guard
+                .check_open(3)
+                .unwrap_err()
+                .contains("the range [0, 255] awaits its recovery fence")
+        );
+        assert!(
+            guard
+                .acquire(3, &[1; MESSAGE_LEN])
+                .unwrap_err()
+                .contains("awaits its recovery fence")
+        );
         assert!(guard.state(3).unwrap().pending());
         drop(guard);
         // A wipe after the recovery started is a fresh recovery, not a resume.
@@ -1018,7 +1028,12 @@ mod tests {
     /// Three adjacent full classes: one canonical range, three partitions.
     fn merged_classes() -> Ranges {
         use crate::layout::{CLASS_REGION, RARE_BASE};
-        Ranges::new(vec![(0, 15), (A, A + 12_599), (RARE_BASE, RARE_BASE + 3 * CLASS_REGION - 1)]).unwrap()
+        Ranges::new(vec![
+            (0, 15),
+            (A, A + 12_599),
+            (RARE_BASE, RARE_BASE + 3 * CLASS_REGION - 1),
+        ])
+        .unwrap()
     }
 
     #[test]
@@ -1074,7 +1089,13 @@ mod tests {
     fn records_kept_under_another_cache_or_search_are_refused() {
         let dir = provisioned();
         for (identity, reason) in [
-            (Identity { public_data: [1; 32], ..ME }, "another cache"),
+            (
+                Identity {
+                    public_data: [1; 32],
+                    ..ME
+                },
+                "another cache",
+            ),
             (Identity { grind: 1, ..ME }, "randomizer search version 0, not 1"),
         ] {
             for mode in [Mode::Resume, Mode::Recover] {

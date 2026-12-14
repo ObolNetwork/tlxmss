@@ -185,10 +185,29 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
     let (n, t) = (4usize, 3usize);
     let label = |rest: &str| labelled(&format!("{SPARSE}/{rest}"));
     let group = Group::shape(n, t).unwrap();
-    let members = |set: u32| (0..n).filter(|i| set >> i & 1 == 1).map(|i| i.to_string()).collect::<Vec<_>>();
-    let all_seeds: Vec<Key> = group.terms.iter().map(|&set| label(&format!("term/{}", members(set).join(",")))).collect();
+    let members = |set: u32| {
+        (0..n)
+            .filter(|i| set >> i & 1 == 1)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+    };
+    let all_seeds: Vec<Key> = group
+        .terms
+        .iter()
+        .map(|&set| label(&format!("term/{}", members(set).join(","))))
+        .collect();
     let k_ij: Vec<Vec<Key>> = (0..n)
-        .map(|i| (0..n).map(|j| if i == j { [0; 32] } else { label(&format!("pair/{},{}", i.min(j), i.max(j))) }).collect())
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    if i == j {
+                        [0; 32]
+                    } else {
+                        label(&format!("pair/{},{}", i.min(j), i.max(j)))
+                    }
+                })
+                .collect()
+        })
         .collect();
     let public_parameter: Digest = label("public-parameter")[..N].try_into().unwrap();
     let dirs = temp_dirs(n);
@@ -206,14 +225,24 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
         let cache_path = dir.join("cache.ssz");
         let (mut public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
         // The store keeps a prefix of slots; this key's tree starts at slot 5.
-        public.vrf = Some(crate::keystore::Vrf { root: vrf_root, slots: SPARSE_VRF });
+        public.vrf = Some(crate::keystore::Vrf {
+            root: vrf_root,
+            slots: SPARSE_VRF,
+        });
         let bytes = fs::read(&cache_path).unwrap();
         assert!(cache.as_ref().is_none_or(|c| *c == bytes));
         cache = Some(bytes);
         let at = |part: &str| label(&format!("operator/{i}/scrypt/{part}"));
-        let fixed = Fixed { salt: at("salt"), iv: at("iv")[..16].try_into().unwrap(), uuid: at("uuid")[..16].try_into().unwrap() };
+        let fixed = Fixed {
+            salt: at("salt"),
+            iv: at("iv")[..16].try_into().unwrap(),
+            uuid: at("uuid")[..16].try_into().unwrap(),
+        };
         let keystore = Keystore::new_with(&share, &public, PASSWORD, SCRYPT, &fixed);
-        files.insert(format!("{SPARSE}/keystore-{i}-scrypt.json"), (keystore.to_json() + "\n").into_bytes());
+        files.insert(
+            format!("{SPARSE}/keystore-{i}-scrypt.json"),
+            (keystore.to_json() + "\n").into_bytes(),
+        );
     }
     let cache = cache.unwrap();
     let work = temp_dirs(1).pop().unwrap();
@@ -229,11 +258,19 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
         .collect();
     let sign = |quorum: &[usize]| {
         let context = [0; ROUND1_CONTEXT_LEN];
-        let round1: Vec<Digest> = quorum.iter().map(|&j| signers[j].round1_share(SPARSE_LEAF, quorum, &context).unwrap()).collect();
+        let round1: Vec<Digest> = quorum
+            .iter()
+            .map(|&j| signers[j].round1_share(SPARSE_LEAF, quorum, &context).unwrap())
+            .collect();
         let rho = signers[quorum[0]].combine_round1(SPARSE_LEAF, quorum, &round1).unwrap();
-        let round2: Vec<Vec<u8>> = quorum.iter().map(|&j| signers[j].round2_shares(SPARSE_LEAF, MESSAGE, quorum, &rho).unwrap()).collect();
+        let round2: Vec<Vec<u8>> = quorum
+            .iter()
+            .map(|&j| signers[j].round2_shares(SPARSE_LEAF, MESSAGE, quorum, &rho).unwrap())
+            .collect();
         let round2: Vec<&[u8]> = round2.iter().map(Vec::as_slice).collect();
-        signers[quorum[0]].combine_round2(SPARSE_LEAF, MESSAGE, quorum, &rho, &round2).unwrap()
+        signers[quorum[0]]
+            .combine_round2(SPARSE_LEAF, MESSAGE, quorum, &rho, &round2)
+            .unwrap()
     };
     let signature = sign(&[0, 1, 2]);
     assert_eq!(signature, sign(&[1, 2, 3]));
@@ -244,17 +281,32 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
         &::lean_xmss::LeanXmssSignature::from_bytes(&signature),
     ));
     let sig = json!({"pubkey": hex::encode(pubkey), "leaf": SPARSE_LEAF, "message": hex::encode(MESSAGE), "signature": hex::encode(signature)});
-    files.insert(format!("{SPARSE}/signature.json"), (serde_json::to_string_pretty(&sig).unwrap() + "\n").into_bytes());
+    files.insert(
+        format!("{SPARSE}/signature.json"),
+        (serde_json::to_string_pretty(&sig).unwrap() + "\n").into_bytes(),
+    );
     // The surrogates that the tree of this key uses at levels 0 to 3, and the VRF proofs of the first and last slot.
     let pp = wots::pk_parameter(&pubkey);
     let mut surrogates = vec![];
     let levels = wots::Levels::new(&pp, &sparse_ranges(), {
         // Rebuild from the cache, as a loader does, to list where surrogates sit.
-        let c = crate::cache::Cache::open(&cache_path, &pubkey, &crate::keystore::CacheId { sha256: Sha256::digest(&cache).into(), size: cache.len() as u64 }, &sparse_ranges()).unwrap();
-        sparse_ranges().leaves().map(|e| {
-            let ends: [Digest; wots::V] = std::array::from_fn(|k| c.cpk(e)[k][2]);
-            wots::wots_pk(&pp, e, &ends)
-        }).collect()
+        let c = crate::cache::Cache::open(
+            &cache_path,
+            &pubkey,
+            &crate::keystore::CacheId {
+                sha256: Sha256::digest(&cache).into(),
+                size: cache.len() as u64,
+            },
+            &sparse_ranges(),
+        )
+        .unwrap();
+        sparse_ranges()
+            .leaves()
+            .map(|e| {
+                let ends: [Digest; wots::V] = std::array::from_fn(|k| c.cpk(e)[k][2]);
+                wots::wots_pk(&pp, e, &ends)
+            })
+            .collect()
     });
     assert_eq!(levels.root(), wots::pk_root(&pubkey));
     for level in 0..4usize {
@@ -265,13 +317,18 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
                     (f as u64) <= hi && (l as u64) >= lo
                 });
                 if !covered {
-                    surrogates.push(json!({"level": level, "j": j, "value": hex::encode(wots::surrogate(&pp, level, j))}));
+                    surrogates
+                        .push(json!({"level": level, "j": j, "value": hex::encode(wots::surrogate(&pp, level, j))}));
                 }
             }
         }
     }
     let proof = |slot: u32| vrf_key.proof(slot).unwrap().iter().map(hex::encode).collect::<Vec<_>>();
-    assert!(lean_vrf::verify_vrf_proof(&vrf_root, SPARSE_VRF.0.into(), &vrf_key.proof(SPARSE_VRF.0).unwrap()));
+    assert!(lean_vrf::verify_vrf_proof(
+        &vrf_root,
+        SPARSE_VRF.0.into(),
+        &vrf_key.proof(SPARSE_VRF.0).unwrap()
+    ));
     assert!(vrf_key.proof(SPARSE_VRF.0 - 1).is_none() && vrf_key.proof(SPARSE_VRF.1 + 1).is_none());
     let derived = json!({
         "public_parameter": hex::encode(pp),
@@ -279,7 +336,10 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
         "vrf": {"root": hex::encode(vrf_root), "slots": {"first": SPARSE_VRF.0, "last": SPARSE_VRF.1},
                 "proof_first": proof(SPARSE_VRF.0), "proof_last": proof(SPARSE_VRF.1)},
     });
-    files.insert(format!("{SPARSE}/derived.json"), (serde_json::to_string_pretty(&derived).unwrap() + "\n").into_bytes());
+    files.insert(
+        format!("{SPARSE}/derived.json"),
+        (serde_json::to_string_pretty(&derived).unwrap() + "\n").into_bytes(),
+    );
     files.insert(format!("{SPARSE}/cache.ssz"), cache);
     files
 }
