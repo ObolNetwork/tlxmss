@@ -236,6 +236,57 @@ pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char
     }
 }
 
+/// The sizes of a ceremony of the leaves of some ranges, for a preflight before it starts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlxmssDkgSizes {
+    /// The leaves of the ranges.
+    pub leaves: u64,
+    /// The bytes of the tree that the ceremony writes to the staging directory: 3,906 for each leaf and 18 for each
+    /// stored node. The key share and the other staged files are a few kilobytes more.
+    pub staged_tree_bytes: u64,
+    /// The bytes of the public cache that the export writes to the output directory.
+    pub cache_bytes: u64,
+    /// The MPC batches: `ceil(72 leaves / batch_size)` chain batches, then `ceil(leaves / batch_size)` commitment
+    /// batches.
+    pub chain_batches: u64,
+    pub commitment_batches: u64,
+}
+
+/// The sizes of a ceremony of the leaves `ranges` (`range_count` entries, as [`tlxmss_dkg_new_ranges`] takes them) at
+/// `batch_size` (0 for the default) to `*sizes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_dkg_sizes(
+    ranges: *const TlxmssRange,
+    range_count: usize,
+    batch_size: u32,
+    sizes: *mut TlxmssDkgSizes,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            if ranges.is_null() || range_count == 0 || sizes.is_null() {
+                return Err(invalid("the ranges are empty or sizes is null"));
+            }
+            let ranges = slice::from_raw_parts(ranges, range_count);
+            let ranges = Ranges::new(ranges.iter().map(|range| (range.first, range.last)).collect())
+                .map_err(|reason| invalid(&reason))?;
+            let batch = if batch_size == 0 { BATCH_SIZE as u64 } else { u64::from(batch_size) };
+            let leaves = ranges.count();
+            *sizes = TlxmssDkgSizes {
+                leaves,
+                staged_tree_bytes: crate::node::store::Tree::size(&ranges),
+                cache_bytes: crate::cache::keys_start(ranges.as_slice().len()) as u64
+                    + crate::cache::KEY_SIZE as u64 * leaves,
+                chain_batches: (crate::wots::V as u64 * leaves).div_ceil(batch),
+                commitment_batches: leaves.div_ceil(batch),
+            };
+            Ok(())
+        })
+    }
+}
+
 /// Starts the ceremony of operator `id` of `n` for a `t`-of-`n` key of the first `leaves` keys, a power of two: the
 /// convenience of [`tlxmss_dkg_new_ranges`] for the prefix `[(0, leaves - 1)]`, whose ceremony and key keep the bytes of
 /// the time before the ranges.
@@ -1331,5 +1382,34 @@ mod tests {
         // Wiped already, or never made.
         assert_eq!(cleanup(&staging).0, OK);
         assert_eq!(cleanup(&staging.join("missing")).0, OK);
+    }
+
+    /// The sizes of the devnet gasper-v0 key, which a staging preflight checks against the free space.
+    #[test]
+    fn the_sizes_of_a_ceremony_are_its_staged_tree_cache_and_batches() {
+        use crate::layout::{DEVNET_LIFETIME_EPOCHS, Layout};
+        let ranges = Layout::gasper_v0(0, DEVNET_LIFETIME_EPOCHS)
+            .key_ranges(0, DEVNET_LIFETIME_EPOCHS)
+            .unwrap();
+        let ranges: Vec<TlxmssRange> = ranges
+            .as_slice()
+            .iter()
+            .map(|&(first, last)| TlxmssRange { first, last })
+            .collect();
+        let mut sizes = TlxmssDkgSizes::default();
+        let code = unsafe { tlxmss_dkg_sizes(ranges.as_ptr(), ranges.len(), 0, &mut sizes, null_mut(), 0) };
+        assert_eq!(code, crate::ffi::OK);
+        assert_eq!(
+            sizes,
+            TlxmssDkgSizes {
+                leaves: 16_952,
+                staged_tree_bytes: 66_827_430,
+                cache_bytes: 110 + 16 * 6 + 3_906 * 16_952,
+                chain_batches: (72 * 16_952u64).div_ceil(128),
+                commitment_batches: 16_952u64.div_ceil(128),
+            }
+        );
+        let code = unsafe { tlxmss_dkg_sizes(ranges.as_ptr(), ranges.len(), 256, &mut sizes, null_mut(), 0) };
+        assert_eq!((code, sizes.chain_batches), (crate::ffi::OK, (72 * 16_952u64).div_ceil(256)));
     }
 }

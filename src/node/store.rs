@@ -471,6 +471,12 @@ impl Tree {
         tree
     }
 
+    /// The size of the tree file of a key of `ranges`, as a ceremony stages it: `3906` bytes for each leaf and 18 for
+    /// each stored node of the levels.
+    pub fn size(ranges: &Ranges) -> u64 {
+        Tree::layout(ranges).2
+    }
+
     /// The runs of the levels, the offset of each level and of the root, and the size of the file of the key `ranges`.
     fn layout(ranges: &Ranges) -> (Spans, Vec<usize>, u64) {
         let spans = ranges.spans();

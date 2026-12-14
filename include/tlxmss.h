@@ -309,6 +309,20 @@ typedef struct TlxmssDkgStats {
 /* TLXMSS_OK if the DKG supports t-of-n (2-of-3, 3-of-4, 3-of-5, ...), else TLXMSS_INVALID with the reason. */
 int tlxmss_dkg_check_shape(uint32_t n, uint32_t t, char *err, size_t err_len);
 
+/* The sizes of a ceremony of some leaves, for a preflight before it starts. */
+typedef struct TlxmssDkgSizes {
+    uint64_t leaves;
+    uint64_t staged_tree_bytes;  /* the tree in the staging directory: 3,906 B per leaf + 18 B per stored node; the key
+                                    share and the other staged files add a few kilobytes */
+    uint64_t cache_bytes;        /* the public cache that the export writes to the output directory */
+    uint64_t chain_batches;      /* ceil(72 leaves / batch_size) */
+    uint64_t commitment_batches; /* ceil(leaves / batch_size) */
+} TlxmssDkgSizes;
+
+/* The sizes of a ceremony of `ranges` (as tlxmss_dkg_new_ranges takes them) at `batch_size` (0 for the default). */
+int tlxmss_dkg_sizes(const TlxmssRange *ranges, size_t range_count, uint32_t batch_size, TlxmssDkgSizes *sizes,
+                     char *err, size_t err_len);
+
 /* `ranges` holds `range_count` ranges: sorted, disjoint (adjacent ones merge), at most 16, at most 2^31 leaves in all.
  * The cost of the ceremony is per leaf, wherever the leaves are. `settings` may be null. `staging_dir` must hold no
  * key and be apart from `output_dir` (see "The staging directory"); it is made (mode 0700) if missing. */
