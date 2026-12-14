@@ -23,6 +23,7 @@ use std::sync::{PoisonError, RwLock};
 use crate::steps::{Combiner, Mode, Pin, Public, Signer, StepError};
 
 pub mod dkg;
+use crate::guard;
 use crate::ranges::Ranges;
 use crate::steps::ROUND1_CONTEXT_LEN;
 use crate::wots::{self, Digest, MESSAGE_LEN, N, PUB_KEY_SIZE};
@@ -338,13 +339,15 @@ pub unsafe extern "C" fn tlxmss_signer_open_pinned(
     }
 }
 
-/// Raises the floor of the leaf guard of the range of `floor`: the leaves of that range below `floor` are closed,
-/// durably, as for a fresh start. It never lowers a floor. On a range that awaits its recovery fence it installs the
-/// fence: the range takes both rounds again, from `floor`.
+/// Raises the floor of the leaf guard of the partition that starts at `first` to `cursor` (from `first` to the
+/// partition's exclusive end): the leaves of that partition below `cursor` are closed, durably, as for a fresh start.
+/// At the exclusive end the partition is exhausted. It never lowers a floor. On a partition that awaits its recovery
+/// fence it installs the fence: that partition takes both rounds again, from `cursor`; the others are unaffected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_raise_floor(
     signer: *const TlxmssSigner,
-    floor: u32,
+    first: u32,
+    cursor: u32,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
@@ -353,34 +356,84 @@ pub unsafe extern "C" fn tlxmss_signer_raise_floor(
             with_signer(signer, |signer| {
                 signer
                     .guard()
-                    .raise_floor(floor)
+                    .raise_floor(first, cursor.into())
                     .map_err(|reason| Error(REFUSED, reason))
             })
         })
     }
 }
 
-/// The guard state of the range of `leaf`: `*pending` gets 1 while the range awaits its recovery fence, else 0, and
-/// `*base` the lowest leaf that is not closed.
+/// The guard state of the partition of `leaf`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlxmssGuardState {
+    /// The partition, `first` to `last`.
+    pub first: u32,
+    pub last: u32,
+    /// [`GUARD_ENABLED`], [`GUARD_PENDING`] or [`GUARD_EXHAUSTED`].
+    pub state: u32,
+    /// The recovery cursor installed: every leaf below it is closed. Up to `last + 1`.
+    pub floor: u32,
+    /// The lowest leaf that is not closed (the bottom of the window), at least `floor`.
+    pub base: u32,
+}
+
+/// A partition that signs.
+pub const GUARD_ENABLED: u32 = 0;
+/// A partition that awaits its recovery fence.
+pub const GUARD_PENDING: u32 = 1;
+/// A partition whose floor is its exclusive end.
+pub const GUARD_EXHAUSTED: u32 = 2;
+
+/// The guard state of the partition of `leaf`, to `*state`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_guard_state(
     signer: *const TlxmssSigner,
     leaf: u32,
-    pending: *mut u32,
-    base: *mut u32,
+    state: *mut TlxmssGuardState,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
             with_signer(signer, |signer| {
-                if pending.is_null() || base.is_null() {
-                    return Err(invalid("an output is null"));
+                if state.is_null() {
+                    return Err(invalid("state is null"));
                 }
-                let state = signer.guard().state(leaf).map_err(|reason| Error(REFUSED, reason))?;
-                *pending = u32::from(state.pending);
-                *base = state.base;
+                let region = signer.guard().state(leaf).map_err(|reason| Error(REFUSED, reason))?;
+                *state = TlxmssGuardState {
+                    first: region.first,
+                    last: region.last,
+                    state: match region.state {
+                        guard::State::Enabled => GUARD_ENABLED,
+                        guard::State::Pending => GUARD_PENDING,
+                        guard::State::Exhausted => GUARD_EXHAUSTED,
+                    },
+                    floor: region.floor as u32,
+                    base: region.base as u32,
+                };
                 Ok(())
+            })
+        })
+    }
+}
+
+/// The partitions of the leaf guard: the ranges of the key split at the regions of the layouts, one record each.
+/// `*len` gets their count and `partitions` of `cap` entries gets them, ascending. [`BUFFER`] if `cap` is too small,
+/// with `*len` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_partitions(
+    signer: *const TlxmssSigner,
+    partitions: *mut TlxmssRange,
+    cap: usize,
+    len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                write_pairs(&signer.guard().partitions(), partitions, cap, len, "partitions")
             })
         })
     }
@@ -526,15 +579,25 @@ pub unsafe extern "C" fn tlxmss_combine_round2(
 
 /// Writes `held` to `ranges` of `cap` entries, and their count to `*len`.
 unsafe fn write_ranges(held: &Ranges, ranges: *mut TlxmssRange, cap: usize, len: *mut usize) -> Result<(), Error> {
+    unsafe { write_pairs(held.as_slice(), ranges, cap, len, "ranges") }
+}
+
+/// Writes the `(first, last)` pairs `held` to `ranges` of `cap` entries and their count to `*len`.
+unsafe fn write_pairs(
+    held: &[(u32, u32)],
+    ranges: *mut TlxmssRange,
+    cap: usize,
+    len: *mut usize,
+    what: &str,
+) -> Result<(), Error> {
     if len.is_null() {
         return Err(invalid("len is null"));
     }
-    let held = held.as_slice();
     unsafe { *len = held.len() };
     if cap < held.len() {
         return Err(Error(
             BUFFER,
-            format!("the key has {} ranges, the buffer {cap}", held.len()),
+            format!("the key has {} {what}, the buffer {cap}", held.len()),
         ));
     }
     if ranges.is_null() {
@@ -794,6 +857,9 @@ mod tests {
             ("TLXMSS_VRF_ROOT_SIZE", lean_vrf::VRF_VALUE_LEN),
             ("TLXMSS_SIGNATURE_SIZE", wots::SIG_SIZE),
             ("TLXMSS_ROUND2_MAX", N * wots::V),
+            ("TLXMSS_GUARD_ENABLED", GUARD_ENABLED as usize),
+            ("TLXMSS_GUARD_PENDING", GUARD_PENDING as usize),
+            ("TLXMSS_GUARD_EXHAUSTED", GUARD_EXHAUSTED as usize),
         ];
         for (name, value) in expected {
             assert_eq!(define(name), value, "{name}");
@@ -919,13 +985,12 @@ mod tests {
         }
         // A raised floor closes the leaves below it.
         assert_eq!(
-            unsafe { tlxmss_signer_raise_floor(pinned, 5, err.as_mut_ptr(), err.len()) },
+            unsafe { tlxmss_signer_raise_floor(pinned, 0, 5, err.as_mut_ptr(), err.len()) },
             OK
         );
-        let (mut pending, mut base) = (9, 0);
-        let code =
-            unsafe { tlxmss_signer_guard_state(pinned, 4, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
-        assert_eq!((code, pending, base), (OK, 0, 5));
+        let mut state = TlxmssGuardState::default();
+        let code = unsafe { tlxmss_signer_guard_state(pinned, 4, &mut state, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, state.state, state.floor, state.base), (OK, GUARD_ENABLED, 5, 5));
         unsafe { tlxmss_signer_free(pinned) };
         let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; PUB_KEY_SIZE]);
         let code = unsafe {
@@ -1184,12 +1249,11 @@ mod tests {
         let (code, text) = round1(signer, 3);
         assert_eq!(code, REFUSED);
         assert!(text.contains("awaits its recovery fence"), "{text}");
-        let (mut pending, mut base, mut err) = (0, 0, [0 as c_char; 256]);
-        let code =
-            unsafe { tlxmss_signer_guard_state(signer, 3, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
-        assert_eq!((code, pending, base), (OK, 1, 0));
+        let (mut state, mut err) = (TlxmssGuardState::default(), [0 as c_char; 256]);
+        let code = unsafe { tlxmss_signer_guard_state(signer, 3, &mut state, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, state.state, state.base), (OK, GUARD_PENDING, 0));
         assert_eq!(
-            unsafe { tlxmss_signer_raise_floor(signer, 4, err.as_mut_ptr(), err.len()) },
+            unsafe { tlxmss_signer_raise_floor(signer, 0, 4, err.as_mut_ptr(), err.len()) },
             OK
         );
         assert_eq!(round1(signer, 3).0, REFUSED);
@@ -1240,7 +1304,7 @@ mod tests {
         assert_eq!(round1(signer, 5), (INVALID, "the signer is freed".to_string()));
         let mut err = [0 as c_char; 64];
         assert_eq!(
-            unsafe { tlxmss_signer_raise_floor(signer, 6, err.as_mut_ptr(), err.len()) },
+            unsafe { tlxmss_signer_raise_floor(signer, 0, 6, err.as_mut_ptr(), err.len()) },
             INVALID
         );
         unsafe { tlxmss_signer_free(signer) };

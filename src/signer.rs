@@ -63,6 +63,15 @@ impl PublicTree {
             PublicTree::Cache(cache) => cache.path(leaf),
         }
     }
+
+    /// The digest of the public data that a leaf guard binds its records to: the SHA-256 of the cache that the open
+    /// checked (the pinned one, for a pinned open), or of the commitments of the files of the ceremony.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        match self {
+            PublicTree::File(tree) => tree.commitments_sha256(),
+            PublicTree::Cache(cache) => cache.sha256(),
+        }
+    }
 }
 
 /// The signing setup of one operator: its secret share, the group public key and the public tree.

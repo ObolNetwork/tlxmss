@@ -226,6 +226,11 @@ impl Levels {
     }
 }
 
+/// The version of [`grind`]: the codeword that a signer opens for `(ρ_e, m)` at a leaf is a function of this search, so
+/// a leaf guard records it and refuses records of another version, as a changed search could open a second codeword for
+/// a message that a record already holds.
+pub const GRIND_VERSION: u32 = 0;
+
 /// The randomizer search of `wots_sign` of [`wots.rs`], with the secret value `secret` in place of `SK.prf`: the
 /// randomizer and the position of each chain. It is a function of `secret`, `P`, the root, `e` and `message` alone, so
 /// each signer finds the same randomizer. The digest it grinds is leanVM's, `H(R | P | root | FRAME | M | BE32(e))`.

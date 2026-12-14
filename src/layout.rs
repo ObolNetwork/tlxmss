@@ -492,6 +492,58 @@ impl Layout {
     }
 }
 
+/// The boundaries of the logical regions of the layouts: the start of the attestation region, of each class region and
+/// the end of the last one. Below the first are the one-offs.
+fn region_boundaries() -> impl Iterator<Item = u64> {
+    let classes = (0..=CLASSES as u64).map(|k| u64::from(RARE_BASE) + k * u64::from(CLASS_REGION));
+    std::iter::once(u64::from(ATTESTATION_BASE)).chain(classes)
+}
+
+/// The partitions of the leaves of `ranges` by logical region: each range split at every region boundary inside it, so
+/// a partition never spans the one-offs, the attestation region or two classes, whatever the canonical form merges.
+/// Two adjacent full classes are one range of the key and two partitions. A leaf guard keeps one record per
+/// partition, so a recovery fence or the window of one class never moves another. Ascending.
+pub fn partitions(ranges: &Ranges) -> Vec<(u32, u32)> {
+    let mut partitions = Vec::new();
+    for &(first, last) in ranges.as_slice() {
+        let mut start = u64::from(first);
+        for boundary in region_boundaries().filter(|&b| b > u64::from(first) && b <= u64::from(last)) {
+            partitions.push((start as u32, (boundary - 1) as u32));
+            start = boundary;
+        }
+        partitions.push((start as u32, last));
+    }
+    partitions
+}
+
+/// Fails unless the leaves of `ranges` fit the regions of the layouts, the check before a key is generated: every
+/// partition ([`partitions`]) is in one region, the one-offs start at the proof of possession and end below
+/// [`GASPER_ONE_OFF_END`], a class partition starts at the base of its class (a counter takes leaves from the base),
+/// and no leaf lies between the regions or past the last class.
+pub fn check_key_ranges(ranges: &Ranges) -> Result<(), String> {
+    for (first, last) in partitions(ranges) {
+        let refuse = |why: &str| Err(format!("the leaf range [{first}, {last}] {why}"));
+        if last < ATTESTATION_BASE {
+            if first != POP_LEAF || last >= GASPER_ONE_OFF_END {
+                return refuse("is not a prefix of the one-off leaves");
+            }
+        } else if first >= ATTESTATION_BASE && last < RARE_BASE {
+            // Any epochs of the attestation region.
+        } else if first >= RARE_BASE {
+            let class = (first - RARE_BASE) / CLASS_REGION;
+            if class as usize >= CLASSES {
+                return refuse("is past the class regions");
+            }
+            if first != RARE_BASE + class * CLASS_REGION {
+                return refuse("does not start at the base of its class");
+            }
+        } else {
+            return refuse("is outside the regions of the layouts");
+        }
+    }
+    Ok(())
+}
+
 /// The regions do not overlap, and the last one ends within `MAX_KEYS` leaves of the tree.
 const _: () = assert!(POP_LEAF < ORBIT_ONE_OFF_END && ORBIT_ONE_OFF_END <= GASPER_ONE_OFF_END);
 const _: () = assert!(GASPER_ONE_OFF_END <= ATTESTATION_BASE && ATTESTATION_BASE < RARE_BASE);
