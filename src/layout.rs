@@ -1,42 +1,62 @@
-//! This module is a deterministic leaf layout of a distributed validator: which leaf of the tree of height 32 signs which
-//! duty. Its id is [`DV_V1`]; the numbers below are those of this version and may change in a later one. All operators
+//! This module holds the deterministic leaf layouts of a distributed validator: which leaf of the tree of height 32
+//! signs which duty. A layout has a name and a version, [`GASPER_V0`] for the consensus-specs `pq` branch and
+//! [`ORBIT_V0`] for `pq-orbit`; the numbers below are those of version 0 and may change in a later one. All operators
 //! of a cluster must use the same layout, the same parameters and the same inputs, so they sign each duty at the same
 //! leaf and never sign two messages at one leaf.
 //!
 //! ```text
-//! leaf 0                          proof of possession (EIP-8483)
-//! leaves 1 .. 2^8 - 1             reserved one-offs: preregistration, exits
-//! leaves 2^24 .. 2^30 - 1         attestations: epoch e at A + (e - anchor_epoch), A = 2^24
+//!                                 gasper-v0                         orbit-v0
+//! leaf 0                          proof of possession (EIP-8483)    proof of possession (EIP-8483)
+//! leaves 1 ..                     2^8 - 1 one-offs                  2^4 - 1 one-offs
+//! leaves 2^24 .. 2^30 - 1         attestations: epoch e at          core: as gasper-v0
+//!                                 A + (e - anchor_epoch), A = 2^24  orbit: planned class 4 from A
 //! leaves 2^30 + k·2^16 ..         rare-duty class k, a dense counter region of 2^16 leaves:
 //!                                   k = 0 proposer (block, payload envelope)        planned
 //!                                   k = 1 proposer preferences                      just in time
 //!                                   k = 2 PTC (payload timeliness committee)        planned
-//!                                   k = 3 aggregate (aggregate and proof)           planned
+//!                                   k = 3 aggregate (aggregate and proof)           planned, gasper-v0 only
 //! ```
 //!
+//! - Leaf 0 signs the EIP-8483 proof of possession by convention: the specs verify a signature at any leaf. The
+//!   one-offs after it ([`Layout::one_off_leaf`], such as exits) take the next leaf from a counter, like a rare duty;
+//!   no leaf is fixed for an exit or a preregistration.
 //! - `anchor_epoch` is the first epoch of the layout, the epoch of the fork that brings post-quantum validator keys. It
 //!   is a parameter, not a constant of this crate, because that fork has no epoch yet; every cluster of a network must
 //!   pass the same value. A duty before it has no leaf.
-//! - A key covers [`Layout::key_ranges`] of its start epoch and lifetime: the reserved leaves, the attestation leaves of
-//!   its epochs, and the first [`Layout::class_leaves`] leaves of the region of each class of [`Layout::classes`] (by
-//!   default all four, 2^14 leaves each, at most 2^16). A key can omit a class, such as the aggregate class on a
-//!   devnet without aggregation; a duty of an omitted class is refused. The caller computes the start epoch, for example
-//!   from the hashed timestamp of the cluster definition, so that keys of the same cluster do not all expire at once.
+//! - A key covers [`Layout::key_ranges`] of its start epoch and lifetime: the one-off leaves, its attestation leaves,
+//!   and the first [`Layout::class_leaves`] leaves of the region of each class of [`Layout::classes`] (by default every
+//!   class of the layout, 2^14 leaves each, at most 2^16). A key can omit a class; a duty of an omitted class is
+//!   refused. The caller computes the start epoch, for example from the hashed timestamp of the cluster definition, so
+//!   that keys of the same cluster do not all expire at once. [`MAINNET_LIFETIME_EPOCHS`] (about 3 years) and
+//!   [`DEVNET_LIFETIME_EPOCHS`] (about 8 weeks) are the usual lifetimes.
 //! - Each leaf is a one-time key that the ceremony builds, at the same MPC cost wherever it is. The regions are
 //!   power-of-two aligned and far apart; the unaligned edges of the attestation window add only public surrogate
 //!   hashes (`ranges` module).
 //!
+//! # orbit-v0
+//!
+//! pq-orbit has two attesting roles, which [`Role`] names. A **core** validator attests every epoch, so its
+//! attestations take epoch-indexed leaves as in gasper-v0. An **orbit** validator attests only in the epochs in which
+//! it is drawn into the orbit, and the attesting set is known two epochs ahead, so its attestations are a planned
+//! class ([`RareClass::Attestation`]) whose counter region starts at `A`: the attestation of a planned epoch takes the
+//! next leaf of the class. An orbit key covers `lifetime` leaves of that class, one per epoch at most. pq-orbit has no
+//! aggregation, so orbit-v0 has no aggregate class. The proposer, preferences and PTC classes are those of gasper-v0.
+//!
+//! A leaf guard ([`crate::guard`]) keeps a window of 64 leaves per range, so planned orbit attestations may complete
+//! out of order within 64 duties, and a recovery fence of the class is its accepted counter, as for any counter class.
+//!
 //! # Rare duties
 //!
-//! A rare duty takes the next leaf of its class: `2^30 + k·2^16 + counter`, where `counter` is the count of leaves of
-//! the class that the validator's earlier rare duties took. The counter only grows; a leaf that a duty took and did not
-//! sign (a missed or failed duty) is skipped, never reused. The operators must agree on the counters. Each class is one
-//! of two kinds, and the two never mix:
+//! A rare duty takes the next leaf of its class: `base + counter`, where `counter` is the count of leaves of the class
+//! that the validator's earlier duties took. The counter only grows; a leaf that a duty took and did not sign (a missed
+//! or failed duty) is skipped, never reused. The operators must agree on the counters. Each class is one of two kinds,
+//! and the two never mix:
 //!
-//! - **Planned** classes (proposer, PTC, aggregate) have duties that the beacon state assigns ahead: the proposer
-//!   lookahead, the PTC seats and the aggregator selection of an epoch. [`Layout::plan`] gives their leaves from the
-//!   set of the duties of a planning period, sorted canonically by slot and kind, so operators with the same set get
-//!   the same leaves whatever order they learned them in. A planned duty never takes a leaf in signing order.
+//! - **Planned** classes (proposer, PTC, aggregate, orbit attestation) have duties that the beacon state assigns ahead:
+//!   the proposer lookahead, the PTC seats, the aggregator selection and the orbit of an epoch. [`Layout::plan`] gives
+//!   their leaves from the set of the duties of a planning period, sorted canonically by slot and kind, so operators
+//!   with the same set get the same leaves whatever order they learned them in. A planned duty never takes a leaf in
+//!   signing order.
 //! - **Just-in-time** classes (proposer preferences) have duties that are not assigned ahead. [`Layout::allocate`] gives
 //!   their leaves in the signing order that the operators agree on, as charon's QBFT decides each duty; the counter is
 //!   part of the state that the decided duties fix.
@@ -55,35 +75,67 @@
 //! about twice that, so down to about `N` = 500,000 validators (`N` = 250,000 for PTC); the region of 2^16 covers four
 //! times fewer validators again, with a larger key. Fewer validators (after consolidation) mean more rare duties per
 //! validator: pick `class_leaves` for the expected validator count. A class that runs out refuses its duty; the key must
-//! be rotated before that.
+//! be rotated before that. A devnet of few validators over [`DEVNET_LIFETIME_EPOCHS`] has more rare duties per
+//! validator and fewer epochs: size `class_leaves` for it.
 //!
-//! A 3-year key with all four classes has 256 + 246,544 + 4 × 16,384 = 312,336 leaves (about 2^18.25): 1.27 times an
-//! attestation-only key.
+//! A 3-year gasper-v0 key with all four classes has 256 + 246,544 + 4 × 16,384 = 312,336 leaves (about 2^18.25): 1.27
+//! times an attestation-only key. An 8-week key has 256 + 12,600 + 4 × 16,384 = 78,392 leaves at the default class
+//! size.
 
 use crate::ranges::Ranges;
 
-/// The id of this layout.
-pub const DV_V1: &str = "dv-v1";
+/// The name of the layout for the consensus-specs `pq` branch (Gasper, every validator attests every epoch).
+pub const GASPER_V0: &str = "gasper-v0";
 
-/// The leaf of the proof of possession (EIP-8483).
+/// The name of the layout for the consensus-specs `pq-orbit` branch (core and orbit attesters, no aggregation).
+pub const ORBIT_V0: &str = "orbit-v0";
+
+/// The leaf of the proof of possession (EIP-8483), by convention.
 pub const POP_LEAF: u32 = 0;
 
-/// The end of the reserved one-off leaves, `0..RESERVED_END`.
-pub const RESERVED_END: u32 = 1 << 8;
+/// The end of the one-off leaves of gasper-v0, `0..GASPER_ONE_OFF_END` with the proof of possession.
+pub const GASPER_ONE_OFF_END: u32 = 1 << 8;
 
-/// `A`, the leaf of the attestation of `anchor_epoch`.
+/// The end of the one-off leaves of orbit-v0, `0..ORBIT_ONE_OFF_END` with the proof of possession.
+pub const ORBIT_ONE_OFF_END: u32 = 1 << 4;
+
+/// `A`, the leaf of the attestation of `anchor_epoch`, and the base of the orbit attestation class.
 pub const ATTESTATION_BASE: u32 = 1 << 24;
 
 /// The first rare-duty leaf, and the end of the attestation region.
 pub const RARE_BASE: u32 = 1 << 30;
 
-/// The size of the region of each rare-duty class, a power of two.
+/// The size of the region of each rare-duty class but the orbit attestation class, a power of two.
 pub const CLASS_REGION: u32 = 1 << 16;
 
 /// The default count of leaves of each rare-duty class that a key covers.
 pub const DEFAULT_CLASS_LEAVES: u32 = 1 << 14;
 
-/// The classes of rare duties, each with a counter region of its own.
+/// A key lifetime of about 3 years, in epochs of 6.4 minutes.
+pub const MAINNET_LIFETIME_EPOCHS: u64 = 246_544;
+
+/// A key lifetime of about 8 weeks for devnets, in epochs of 6.4 minutes.
+pub const DEVNET_LIFETIME_EPOCHS: u64 = 12_600;
+
+/// The family of a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// [`GASPER_V0`].
+    Gasper,
+    /// [`ORBIT_V0`], for a validator of the role.
+    Orbit(Role),
+}
+
+/// The attesting role of a validator under pq-orbit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Attests every epoch: epoch-indexed attestation leaves.
+    Core,
+    /// Attests in the epochs of its orbit, known two epochs ahead: the planned attestation class.
+    Orbit,
+}
+
+/// The classes of counted duties, each with a counter region of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RareClass {
     /// Block proposals and payload envelopes.
@@ -92,19 +144,22 @@ pub enum RareClass {
     Preferences = 1,
     /// Payload timeliness committee attestations.
     Ptc = 2,
-    /// Aggregates and proofs.
+    /// Aggregates and proofs (gasper-v0).
     Aggregate = 3,
+    /// The attestations of an orbit validator (orbit-v0), from `A`.
+    Attestation = 4,
 }
 
-/// The count of rare-duty classes.
-pub const CLASSES: usize = 4;
+/// The count of classes.
+pub const CLASSES: usize = 5;
 
-/// All rare-duty classes, in the order of their regions.
+/// All classes, in the order of their counters.
 pub const ALL_CLASSES: [RareClass; CLASSES] = [
     RareClass::Proposer,
     RareClass::Preferences,
     RareClass::Ptc,
     RareClass::Aggregate,
+    RareClass::Attestation,
 ];
 
 /// How the duties of a class get their leaves.
@@ -119,18 +174,29 @@ pub enum Allocation {
 impl RareClass {
     /// The first leaf of the region of the class.
     pub fn base(self) -> u32 {
-        RARE_BASE + self as u32 * CLASS_REGION
+        match self {
+            RareClass::Attestation => ATTESTATION_BASE,
+            class => RARE_BASE + class as u32 * CLASS_REGION,
+        }
+    }
+
+    /// The size of the region of the class.
+    pub fn region(self) -> u32 {
+        match self {
+            RareClass::Attestation => RARE_BASE - ATTESTATION_BASE,
+            _ => CLASS_REGION,
+        }
     }
 
     pub fn allocation(self) -> Allocation {
         match self {
             RareClass::Preferences => Allocation::JustInTime,
-            RareClass::Proposer | RareClass::Ptc | RareClass::Aggregate => Allocation::Planned,
+            _ => Allocation::Planned,
         }
     }
 }
 
-/// The kinds of rare duties.
+/// The kinds of counted duties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DutyKind {
     Proposal,
@@ -138,6 +204,8 @@ pub enum DutyKind {
     ProposerPreferences,
     Ptc,
     Aggregate,
+    /// The attestation of an orbit validator; its slot is the first slot of its epoch.
+    Attestation,
 }
 
 impl DutyKind {
@@ -147,24 +215,26 @@ impl DutyKind {
             DutyKind::ProposerPreferences => RareClass::Preferences,
             DutyKind::Ptc => RareClass::Ptc,
             DutyKind::Aggregate => RareClass::Aggregate,
+            DutyKind::Attestation => RareClass::Attestation,
         }
     }
 }
 
-/// A rare duty: the slot that it is for and its kind. Duties sort by slot, then kind.
+/// A counted duty: the slot that it is for and its kind. Duties sort by slot, then kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Duty {
     pub slot: u64,
     pub kind: DutyKind,
 }
 
-/// The counter of each rare-duty class, in the order of [`ALL_CLASSES`]: the leaves of the class that earlier duties
-/// took.
+/// The counter of each class, in the order of [`ALL_CLASSES`]: the leaves of the class that earlier duties took.
 pub type Counters = [u32; CLASSES];
 
-/// The `dv-v1` layout from `anchor_epoch`, with `class_leaves` leaves of each rare-duty class of `classes` in a key.
+/// A layout of [`Kind`] from `anchor_epoch`, with `class_leaves` leaves of each class of `classes` but the orbit
+/// attestations in a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
+    pub kind: Kind,
     pub anchor_epoch: u64,
     pub class_leaves: u32,
     /// Whether a key covers each class, in the order of [`ALL_CLASSES`].
@@ -172,36 +242,93 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout with all classes and the default of [`DEFAULT_CLASS_LEAVES`] leaves for each.
-    pub fn dv_v1(anchor_epoch: u64) -> Layout {
-        Layout {
+    /// The gasper-v0 layout with its four classes and the default of [`DEFAULT_CLASS_LEAVES`] leaves for each.
+    pub fn gasper_v0(anchor_epoch: u64) -> Layout {
+        Layout::of(Kind::Gasper, anchor_epoch)
+    }
+
+    /// The orbit-v0 layout of a validator of `role`, with its classes (proposer, preferences, PTC, and the attestation
+    /// class for the orbit role) and the default of [`DEFAULT_CLASS_LEAVES`] leaves for each.
+    pub fn orbit_v0(anchor_epoch: u64, role: Role) -> Layout {
+        Layout::of(Kind::Orbit(role), anchor_epoch)
+    }
+
+    fn of(kind: Kind, anchor_epoch: u64) -> Layout {
+        let layout = Layout {
+            kind,
             anchor_epoch,
             class_leaves: DEFAULT_CLASS_LEAVES,
-            classes: [true; CLASSES],
+            classes: [false; CLASSES],
+        };
+        Layout {
+            classes: ALL_CLASSES.map(|class| layout.allows(class)),
+            ..layout
         }
     }
 
-    /// The layout with `class_leaves` leaves, a power of two up to [`CLASS_REGION`], for each class of `classes`.
-    pub fn with_classes(anchor_epoch: u64, class_leaves: u32, classes: &[RareClass]) -> Result<Layout, String> {
+    /// Whether the layout has `class` at all: the aggregate class is gasper-v0's, the attestation class the orbit
+    /// role's.
+    fn allows(&self, class: RareClass) -> bool {
+        match class {
+            RareClass::Aggregate => self.kind == Kind::Gasper,
+            RareClass::Attestation => self.kind == Kind::Orbit(Role::Orbit),
+            _ => true,
+        }
+    }
+
+    /// The layout with `class_leaves` leaves, a power of two up to [`CLASS_REGION`], for each class of `classes`. The
+    /// attestation class of an orbit validator is mandatory, and a class that the layout does not have is refused.
+    pub fn with_classes(self, class_leaves: u32, classes: &[RareClass]) -> Result<Layout, String> {
         if !class_leaves.is_power_of_two() || class_leaves > CLASS_REGION {
             return Err(format!(
                 "the leaves of a class are a power of two up to {CLASS_REGION}, not {class_leaves}"
             ));
         }
+        if let Some(class) = classes.iter().find(|&&class| !self.allows(class)) {
+            return Err(format!("{} has no {class:?} class", self.id()));
+        }
+        let attestation = self.allows(RareClass::Attestation);
         Ok(Layout {
-            anchor_epoch,
             class_leaves,
-            classes: ALL_CLASSES.map(|class| classes.contains(&class)),
+            classes: ALL_CLASSES
+                .map(|class| classes.contains(&class) || (attestation && class == RareClass::Attestation)),
+            ..self
         })
     }
 
+    /// The name of the layout.
     pub fn id(&self) -> &'static str {
-        DV_V1
+        match self.kind {
+            Kind::Gasper => GASPER_V0,
+            Kind::Orbit(_) => ORBIT_V0,
+        }
+    }
+
+    /// The end of the one-off leaves, `0..end` with the proof of possession.
+    pub fn one_off_end(&self) -> u32 {
+        match self.kind {
+            Kind::Gasper => GASPER_ONE_OFF_END,
+            Kind::Orbit(_) => ORBIT_ONE_OFF_END,
+        }
     }
 
     /// Whether the key covers `class`.
     pub fn has_class(&self, class: RareClass) -> bool {
         self.classes[class as usize]
+    }
+
+    /// The leaf of the one-off that takes the counter value `counter`, after the proof of possession: `1 + counter`.
+    pub fn one_off_leaf(&self, counter: u32) -> Result<u32, String> {
+        match counter
+            .checked_add(POP_LEAF + 1)
+            .filter(|&leaf| leaf < self.one_off_end())
+        {
+            Some(leaf) => Ok(leaf),
+            None => Err(format!(
+                "the key has used its {} one-off leaves; rotate the key",
+                self.one_off_end() - 1
+            )),
+        }
     }
 
     /// The epochs since the anchor, refusing an epoch before it.
@@ -211,8 +338,16 @@ impl Layout {
             .ok_or_else(|| format!("epoch {epoch} is before the anchor epoch {}", self.anchor_epoch))
     }
 
-    /// The leaf of the attestation of `epoch`, `A + (epoch - anchor_epoch)`, below the rare-duty regions.
+    /// The leaf of the attestation of `epoch`, `A + (epoch - anchor_epoch)`, below the rare-duty regions. An orbit
+    /// validator has none: its attestations are the planned [`RareClass::Attestation`].
     pub fn attestation_leaf(&self, epoch: u64) -> Result<u32, String> {
+        if self.kind == Kind::Orbit(Role::Orbit) {
+            return Err("an orbit validator attests from the planned attestation class".into());
+        }
+        self.epoch_leaf(epoch)
+    }
+
+    fn epoch_leaf(&self, epoch: u64) -> Result<u32, String> {
         let leaf = self.since_anchor(epoch)?.checked_add(ATTESTATION_BASE as u64);
         match leaf.filter(|&leaf| leaf < RARE_BASE as u64) {
             Some(leaf) => Ok(leaf as u32),
@@ -220,25 +355,34 @@ impl Layout {
         }
     }
 
-    /// The leaf of the rare duty of `class` that takes the counter value `counter`, within the leaves of the class
-    /// that a key covers.
+    /// The count of leaves of `class` that a key covers: `class_leaves`, or for the orbit attestations the region.
+    /// A key of a shorter lifetime covers fewer orbit attestations ([`Layout::key_ranges`]).
+    fn limit(&self, class: RareClass) -> u32 {
+        match class {
+            RareClass::Attestation => class.region(),
+            _ => self.class_leaves,
+        }
+    }
+
+    /// The leaf of the duty of `class` that takes the counter value `counter`, within the leaves of the class that a
+    /// key covers.
     pub fn rare_leaf(&self, class: RareClass, counter: u32) -> Result<u32, String> {
         if !self.has_class(class) {
             return Err(format!("the key has no {class:?} class"));
         }
-        match counter < self.class_leaves {
+        match counter < self.limit(class) {
             true => Ok(class.base() + counter),
             false => Err(format!(
                 "the {class:?} class has used its {} leaves; rotate the key",
-                self.class_leaves
+                self.limit(class)
             )),
         }
     }
 
-    /// The leaves of a key that starts at `start_epoch` and lasts `lifetime` epochs: the reserved leaves, the
-    /// attestation leaves `A + (start - anchor) ..` of its epochs, and the first `class_leaves` leaves of the region of
-    /// each class of the key. It refuses a start before the anchor, an empty lifetime, and a lifetime past the
-    /// attestation region.
+    /// The leaves of a key that starts at `start_epoch` and lasts `lifetime` epochs: the one-off leaves, the
+    /// attestation leaves (`A + (start - anchor) ..` of its epochs, or for an orbit validator the first `lifetime`
+    /// leaves of its attestation class), and the first `class_leaves` leaves of the region of each other class of the
+    /// key. It refuses a start before the anchor, an empty lifetime, and a lifetime past the attestation region.
     pub fn key_ranges(&self, start_epoch: u64, lifetime: u64) -> Result<Ranges, String> {
         if lifetime == 0 {
             return Err("the lifetime is at least one epoch".into());
@@ -246,12 +390,22 @@ impl Layout {
         let last_epoch = start_epoch
             .checked_add(lifetime - 1)
             .ok_or("the lifetime overflows the epochs")?;
-        let attestations = (self.attestation_leaf(start_epoch)?, self.attestation_leaf(last_epoch)?);
+        let attestations = match self.kind {
+            Kind::Orbit(Role::Orbit) => {
+                self.since_anchor(start_epoch)?;
+                let count = u32::try_from(lifetime)
+                    .ok()
+                    .filter(|&count| count <= RareClass::Attestation.region())
+                    .ok_or("the lifetime is past the attestation region")?;
+                (ATTESTATION_BASE, ATTESTATION_BASE + count - 1)
+            }
+            _ => (self.epoch_leaf(start_epoch)?, self.epoch_leaf(last_epoch)?),
+        };
         let rare = ALL_CLASSES
             .into_iter()
-            .filter(|&class| self.has_class(class))
+            .filter(|&class| self.has_class(class) && class != RareClass::Attestation)
             .map(|class| (class.base(), class.base() + self.class_leaves - 1));
-        Ranges::new([vec![(POP_LEAF, RESERVED_END - 1), attestations], rare.collect()].concat())
+        Ranges::new([vec![(POP_LEAF, self.one_off_end() - 1), attestations], rare.collect()].concat())
     }
 
     /// The leaves of the planned duties `duties` of one planning period, from the counters `counters` before it, and
@@ -302,8 +456,9 @@ impl Layout {
 }
 
 /// The regions do not overlap, and the last one ends within `MAX_KEYS` leaves of the tree.
-const _: () = assert!(POP_LEAF < RESERVED_END && RESERVED_END <= ATTESTATION_BASE && ATTESTATION_BASE < RARE_BASE);
-const _: () = assert!(RARE_BASE as u64 + CLASSES as u64 * CLASS_REGION as u64 <= 1 << 31);
+const _: () = assert!(POP_LEAF < ORBIT_ONE_OFF_END && ORBIT_ONE_OFF_END <= GASPER_ONE_OFF_END);
+const _: () = assert!(GASPER_ONE_OFF_END <= ATTESTATION_BASE && ATTESTATION_BASE < RARE_BASE);
+const _: () = assert!(RARE_BASE as u64 + 4 * CLASS_REGION as u64 <= 1 << 31);
 const _: () = assert!(RARE_BASE.is_multiple_of(CLASS_REGION) && DEFAULT_CLASS_LEAVES <= CLASS_REGION);
 
 #[cfg(test)]
@@ -312,14 +467,21 @@ mod tests {
 
     const ANCHOR: u64 = 500_000;
 
+    const GASPER_CLASSES: [RareClass; 4] = [
+        RareClass::Proposer,
+        RareClass::Preferences,
+        RareClass::Ptc,
+        RareClass::Aggregate,
+    ];
+
     fn duty(kind: DutyKind, slot: u64) -> Duty {
         Duty { slot, kind }
     }
 
     #[test]
     fn a_key_covers_the_reserved_leaves_its_attestation_window_and_a_prefix_of_each_rare_class() {
-        let layout = Layout::dv_v1(ANCHOR);
-        assert_eq!(layout.id(), "dv-v1");
+        let layout = Layout::gasper_v0(ANCHOR);
+        assert_eq!(layout.id(), "gasper-v0");
         let ranges = layout.key_ranges(ANCHOR + 1000, 64).unwrap();
         let a = ATTESTATION_BASE + 1000;
         let class = |k: u32| (RARE_BASE + (k << 16), RARE_BASE + (k << 16) + (1 << 14) - 1);
@@ -333,7 +495,7 @@ mod tests {
         }
         assert!(!ranges.contains(layout.attestation_leaf(ANCHOR + 1064).unwrap()));
         assert!(!ranges.contains(layout.attestation_leaf(ANCHOR + 999).unwrap()));
-        for class in ALL_CLASSES {
+        for class in GASPER_CLASSES {
             assert!(ranges.contains(layout.rare_leaf(class, 0).unwrap()));
             assert!(ranges.contains(layout.rare_leaf(class, (1 << 14) - 1).unwrap()));
             assert!(layout.rare_leaf(class, 1 << 14).is_err());
@@ -342,17 +504,23 @@ mod tests {
         // The same inputs give the same ranges.
         assert_eq!(layout.key_ranges(ANCHOR + 1000, 64).unwrap(), ranges);
         // The whole region of each class: the four regions touch and merge into one range.
-        let full = Layout::with_classes(ANCHOR, 1 << 16, &ALL_CLASSES).unwrap();
+        let full = Layout::gasper_v0(ANCHOR)
+            .with_classes(1 << 16, &GASPER_CLASSES)
+            .unwrap();
         let ranges = full.key_ranges(ANCHOR, 1).unwrap();
         assert_eq!(ranges.as_slice()[2], (RARE_BASE, RARE_BASE + 4 * (1 << 16) - 1));
-        assert!(Layout::with_classes(ANCHOR, 1 << 17, &ALL_CLASSES).is_err());
-        assert!(Layout::with_classes(ANCHOR, 3, &ALL_CLASSES).is_err());
+        assert!(
+            Layout::gasper_v0(ANCHOR)
+                .with_classes(1 << 17, &GASPER_CLASSES)
+                .is_err()
+        );
+        assert!(Layout::gasper_v0(ANCHOR).with_classes(3, &GASPER_CLASSES).is_err());
     }
 
     #[test]
     fn a_key_without_the_aggregate_class_omits_its_region_and_refuses_its_duties() {
         let classes = [RareClass::Proposer, RareClass::Preferences, RareClass::Ptc];
-        let layout = Layout::with_classes(ANCHOR, 1 << 14, &classes).unwrap();
+        let layout = Layout::gasper_v0(ANCHOR).with_classes(1 << 14, &classes).unwrap();
         let ranges = layout.key_ranges(ANCHOR, 64).unwrap();
         assert_eq!(ranges.as_slice().len(), 5);
         assert!(!ranges.contains(RareClass::Aggregate.base()));
@@ -366,14 +534,14 @@ mod tests {
     fn a_key_of_three_years_has_about_two_to_the_18_leaves() {
         let epochs = 3 * 36525 * 225 / 100 + 1;
         assert_eq!(epochs, 246_544);
-        let ranges = Layout::dv_v1(ANCHOR).key_ranges(ANCHOR, epochs).unwrap();
+        let ranges = Layout::gasper_v0(ANCHOR).key_ranges(ANCHOR, epochs).unwrap();
         assert_eq!(ranges.count(), 256 + 246_544 + 4 * 16_384);
         assert_eq!(ranges.count(), 312_336);
     }
 
     #[test]
     fn epochs_before_the_anchor_and_lifetimes_past_the_attestation_region_are_refused() {
-        let layout = Layout::dv_v1(ANCHOR);
+        let layout = Layout::gasper_v0(ANCHOR);
         assert!(layout.attestation_leaf(ANCHOR - 1).is_err());
         assert!(layout.key_ranges(ANCHOR - 1, 10).is_err());
         assert!(layout.key_ranges(ANCHOR, 0).is_err());
@@ -387,12 +555,12 @@ mod tests {
         assert!(layout.key_ranges(ANCHOR, epochs).is_ok());
         assert!(layout.key_ranges(ANCHOR, epochs + 1).is_err());
         assert!(layout.key_ranges(ANCHOR + 1, epochs).is_err());
-        assert!(Layout::dv_v1(0).attestation_leaf(u64::MAX).is_err());
+        assert!(Layout::gasper_v0(0).attestation_leaf(u64::MAX).is_err());
     }
 
     #[test]
     fn a_plan_is_canonical_for_a_set_of_planned_duties_and_refuses_a_just_in_time_one() {
-        let layout = Layout::with_classes(ANCHOR, 4, &ALL_CLASSES).unwrap();
+        let layout = Layout::gasper_v0(ANCHOR).with_classes(4, &GASPER_CLASSES).unwrap();
         let duties = [
             duty(DutyKind::Aggregate, 33),
             duty(DutyKind::PayloadEnvelope, 40),
@@ -400,7 +568,7 @@ mod tests {
             duty(DutyKind::Proposal, 40),
             duty(DutyKind::Aggregate, 33),
         ];
-        let (planned, counters) = layout.plan(&[0, 0, 0, 2], &duties).unwrap();
+        let (planned, counters) = layout.plan(&[0, 0, 0, 2, 0], &duties).unwrap();
         let (p, t, g) = (
             RareClass::Proposer.base(),
             RareClass::Ptc.base(),
@@ -415,11 +583,11 @@ mod tests {
                 (duty(DutyKind::PayloadEnvelope, 40), p + 1),
             ]
         );
-        assert_eq!(counters, [2, 0, 1, 3]);
+        assert_eq!(counters, [2, 0, 1, 3, 0]);
         // Any order of the same set gives the same plan.
         let mut reversed = duties.to_vec();
         reversed.reverse();
-        assert_eq!(layout.plan(&[0, 0, 0, 2], &reversed).unwrap(), (planned, counters));
+        assert_eq!(layout.plan(&[0, 0, 0, 2, 0], &reversed).unwrap(), (planned, counters));
         // A planned class does not take leaves in signing order, and a plan takes no just-in-time duty.
         assert!(layout.allocate(&counters, &[duty(DutyKind::Proposal, 41)]).is_err());
         let mixed = [duty(DutyKind::Ptc, 41), duty(DutyKind::ProposerPreferences, 64)];
@@ -431,17 +599,17 @@ mod tests {
 
     #[test]
     fn just_in_time_duties_take_leaves_in_signing_order_and_refuse_a_planned_one() {
-        let layout = Layout::with_classes(ANCHOR, 4, &ALL_CLASSES).unwrap();
+        let layout = Layout::gasper_v0(ANCHOR).with_classes(4, &GASPER_CLASSES).unwrap();
         let f = RareClass::Preferences.base();
         let signing = [
             duty(DutyKind::ProposerPreferences, 96),
             duty(DutyKind::ProposerPreferences, 64),
         ];
-        let (allocated, counters) = layout.allocate(&[5, 1, 0, 0], &signing).unwrap();
+        let (allocated, counters) = layout.allocate(&[5, 1, 0, 0, 0], &signing).unwrap();
         assert_eq!(allocated, [(signing[0], f + 1), (signing[1], f + 2)]);
-        assert_eq!(counters, [5, 3, 0, 0]);
+        assert_eq!(counters, [5, 3, 0, 0, 0]);
         // The order is the signing order: reversed, the leaves swap.
-        let (swapped, _) = layout.allocate(&[5, 1, 0, 0], &[signing[1], signing[0]]).unwrap();
+        let (swapped, _) = layout.allocate(&[5, 1, 0, 0, 0], &[signing[1], signing[0]]).unwrap();
         assert_eq!(swapped, [(signing[1], f + 1), (signing[0], f + 2)]);
         assert!(
             layout
@@ -450,5 +618,81 @@ mod tests {
         );
         let (_, counters) = layout.allocate(&counters, &[signing[0]]).unwrap();
         assert!(layout.allocate(&counters, &[signing[0]]).is_err());
+    }
+
+    /// A core validator of orbit-v0 attests at epoch-indexed leaves as in gasper-v0; its key has the 15 one-offs after
+    /// the proof of possession and no aggregate class.
+    #[test]
+    fn a_core_key_of_orbit_v0_has_epoch_indexed_attestations_and_no_aggregate_class() {
+        let layout = Layout::orbit_v0(ANCHOR, Role::Core);
+        assert_eq!(layout.id(), "orbit-v0");
+        let ranges = layout.key_ranges(ANCHOR + 1000, 64).unwrap();
+        let a = ATTESTATION_BASE + 1000;
+        let class = |k: u32| (RARE_BASE + (k << 16), RARE_BASE + (k << 16) + (1 << 14) - 1);
+        assert_eq!(ranges.as_slice(), [(0, 15), (a, a + 63), class(0), class(1), class(2)]);
+        assert_eq!(layout.attestation_leaf(ANCHOR + 1000), Ok(a));
+        assert_eq!(layout.one_off_leaf(0), Ok(1));
+        assert_eq!(layout.one_off_leaf(14), Ok(15));
+        assert!(layout.one_off_leaf(15).is_err());
+        assert!(layout.rare_leaf(RareClass::Aggregate, 0).is_err());
+        assert!(layout.rare_leaf(RareClass::Attestation, 0).is_err());
+        assert!(layout.plan(&[0; CLASSES], &[duty(DutyKind::Aggregate, 3)]).is_err());
+        assert!(layout.plan(&[0; CLASSES], &[duty(DutyKind::Attestation, 64)]).is_err());
+        assert!(layout.with_classes(1 << 10, &[RareClass::Aggregate]).is_err());
+        assert!(layout.with_classes(1 << 10, &[RareClass::Attestation]).is_err());
+        // gasper-v0 keeps 255 one-offs.
+        assert_eq!(Layout::gasper_v0(ANCHOR).one_off_leaf(254), Ok(255));
+        assert!(Layout::gasper_v0(ANCHOR).one_off_leaf(255).is_err());
+    }
+
+    /// An orbit validator of orbit-v0 has no epoch-indexed attestation leaf: its attestations take the next leaves of
+    /// the planned attestation class from `A`, one per planned epoch, canonically, and its key covers `lifetime` of
+    /// them, here the 8 weeks of a devnet.
+    #[test]
+    fn an_orbit_key_of_orbit_v0_plans_its_attestations_from_a_counter_class() {
+        let layout = Layout::orbit_v0(ANCHOR, Role::Orbit);
+        assert!(layout.attestation_leaf(ANCHOR).is_err());
+        let ranges = layout.key_ranges(ANCHOR + 5000, DEVNET_LIFETIME_EPOCHS).unwrap();
+        let class = |k: u32| (RARE_BASE + (k << 16), RARE_BASE + (k << 16) + (1 << 14) - 1);
+        let a = ATTESTATION_BASE;
+        let last = a + DEVNET_LIFETIME_EPOCHS as u32 - 1;
+        assert_eq!(ranges.as_slice(), [(0, 15), (a, last), class(0), class(1), class(2)]);
+        assert_eq!(ranges.count(), 16 + 12_600 + 3 * (1 << 14));
+        // The orbit of epochs 7 and 9, learned two epochs ahead in any order, with a PTC seat: one leaf each.
+        let attest = |epoch: u64| duty(DutyKind::Attestation, 32 * epoch);
+        let duties = [attest(9), duty(DutyKind::Ptc, 300), attest(7)];
+        let (planned, counters) = layout.plan(&[0, 0, 0, 0, 4], &duties).unwrap();
+        let t = RareClass::Ptc.base();
+        assert_eq!(
+            planned,
+            [(attest(7), a + 4), (attest(9), a + 5), (duty(DutyKind::Ptc, 300), t)]
+        );
+        assert_eq!(counters, [0, 0, 1, 0, 6]);
+        assert!(planned.iter().all(|&(_, leaf)| ranges.contains(leaf)));
+        assert!(!ranges.contains(layout.rare_leaf(RareClass::Attestation, 12_600).unwrap()));
+        assert!(layout.allocate(&counters, &[attest(10)]).is_err());
+        // The attestation class stays with a smaller choice of the other classes.
+        let small = layout.with_classes(1 << 10, &[RareClass::Proposer]).unwrap();
+        assert!(small.has_class(RareClass::Attestation) && !small.has_class(RareClass::Ptc));
+        let ranges = small.key_ranges(ANCHOR, 100).unwrap();
+        assert_eq!(
+            ranges.as_slice(),
+            [(0, 15), (a, a + 99), (RARE_BASE, RARE_BASE + (1 << 10) - 1)]
+        );
+        assert!(layout.key_ranges(ANCHOR - 1, 10).is_err());
+        assert!(
+            layout
+                .key_ranges(ANCHOR, (RARE_BASE - ATTESTATION_BASE) as u64 + 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_devnet_key_of_gasper_v0_lasts_about_8_weeks() {
+        assert_eq!(DEVNET_LIFETIME_EPOCHS, 8 * 7 * 225);
+        let ranges = Layout::gasper_v0(ANCHOR)
+            .key_ranges(ANCHOR, DEVNET_LIFETIME_EPOCHS)
+            .unwrap();
+        assert_eq!(ranges.count(), 256 + 12_600 + 4 * 16_384);
     }
 }

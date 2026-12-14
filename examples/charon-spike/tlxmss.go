@@ -19,8 +19,15 @@ import (
 	"github.com/obolnetwork/charon/app/errors"
 )
 
-// SignatureSize is the size of a leanXMSS signature.
-const SignatureSize = C.TLXMSS_SIGNATURE_SIZE
+// The sizes of include/tlxmss.h: a leanXMSS signature, public key and signed root, a PRAWNS value (a round-1 share,
+// rho) and a round-1 context.
+const (
+	SignatureSize = C.TLXMSS_SIGNATURE_SIZE
+	PublicKeySize = C.TLXMSS_PUBLIC_KEY_SIZE
+	RootSize      = C.TLXMSS_MESSAGE_SIZE
+	ValueSize     = C.TLXMSS_VALUE_SIZE
+	ContextSize   = C.TLXMSS_CONTEXT_SIZE
+)
 
 const errLen = 512
 
@@ -73,7 +80,7 @@ type Signer struct {
 	Threshold int
 	Operators int
 	Leaves    int
-	PublicKey [32]byte
+	PublicKey [PublicKeySize]byte
 }
 
 // Open modes of the leaf records, as include/tlxmss.h defines them.
@@ -127,12 +134,12 @@ func (s *Signer) Close() {
 	s.h = nil
 }
 
-// Round1Share returns this operator's 16-byte round-1 share of rho at leaf for quorum, masked under context.
-func (s *Signer) Round1Share(leaf uint32, quorum []int, context [32]byte) ([16]byte, error) {
+// Round1Share returns this operator's 18-byte round-1 share of rho at leaf for quorum, masked under context.
+func (s *Signer) Round1Share(leaf uint32, quorum []int, context [ContextSize]byte) ([ValueSize]byte, error) {
 	defer cgoTime.since(time.Now())
 
 	var (
-		share [16]byte
+		share [ValueSize]byte
 		buf   = make([]byte, errLen)
 		q     = cquorum(quorum)
 	)
@@ -147,14 +154,14 @@ func (s *Signer) Round1Share(leaf uint32, quorum []int, context [32]byte) ([16]b
 }
 
 // CombineRound1 returns rho from the quorum's round-1 shares, in quorum order, checked against the commitment c_e.
-func (s *Signer) CombineRound1(leaf uint32, quorum []int, shares [][16]byte) ([16]byte, error) {
+func (s *Signer) CombineRound1(leaf uint32, quorum []int, shares [][ValueSize]byte) ([ValueSize]byte, error) {
 	defer cgoTime.since(time.Now())
 
 	var (
-		rho  [16]byte
+		rho  [ValueSize]byte
 		buf  = make([]byte, errLen)
 		q    = cquorum(quorum)
-		flat = make([]byte, 0, 16*len(shares))
+		flat = make([]byte, 0, ValueSize*len(shares))
 	)
 
 	for _, share := range shares {
@@ -176,7 +183,7 @@ func (s *Signer) CombineRound1(leaf uint32, quorum []int, shares [][16]byte) ([1
 
 // Round2Shares returns this operator's round-2 share for root at leaf in quorum. It durably records (leaf, root)
 // first and refuses another root at a used leaf.
-func (s *Signer) Round2Shares(leaf uint32, root [32]byte, quorum []int, rho [16]byte) ([]byte, error) {
+func (s *Signer) Round2Shares(leaf uint32, root [RootSize]byte, quorum []int, rho [ValueSize]byte) ([]byte, error) {
 	defer cgoTime.since(time.Now())
 
 	var (
@@ -195,9 +202,9 @@ func (s *Signer) Round2Shares(leaf uint32, root [32]byte, quorum []int, rho [16]
 	return out[:outLen], nil
 }
 
-// CombineRound2 returns the verified 1,556-byte signature of root at leaf from the quorum's round-2 shares, in
+// CombineRound2 returns the verified 1,894-byte signature of root at leaf from the quorum's round-2 shares, in
 // quorum order.
-func (s *Signer) CombineRound2(leaf uint32, root [32]byte, quorum []int, rho [16]byte, shares [][]byte) ([SignatureSize]byte, error) {
+func (s *Signer) CombineRound2(leaf uint32, root [RootSize]byte, quorum []int, rho [ValueSize]byte, shares [][]byte) ([SignatureSize]byte, error) {
 	defer cgoTime.since(time.Now())
 
 	var (
@@ -235,7 +242,7 @@ func (s *Signer) CombineRound2(leaf uint32, root [32]byte, quorum []int, rho [16
 }
 
 // Verify checks a signature with the unmodified leanVM verifier.
-func Verify(pubkey, msg [32]byte, sig []byte) bool {
+func Verify(pubkey [PublicKeySize]byte, msg [RootSize]byte, sig []byte) bool {
 	if len(sig) == 0 {
 		return false
 	}

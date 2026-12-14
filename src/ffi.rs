@@ -775,6 +775,31 @@ pub unsafe extern "C" fn tlxmss_verify(
 
 #[cfg(test)]
 mod tests {
+    /// The size defines of `include/tlxmss.h` are the constants of the crate.
+    #[test]
+    fn the_size_defines_of_the_header_are_the_constants_of_the_crate() {
+        let header = include_str!("../include/tlxmss.h");
+        let define = |name: &str| -> usize {
+            let line = header
+                .lines()
+                .find(|line| line.starts_with(&format!("#define {name} ")))
+                .unwrap();
+            line.split_whitespace().nth(2).unwrap().parse().unwrap()
+        };
+        let expected = [
+            ("TLXMSS_PUBLIC_KEY_SIZE", PUB_KEY_SIZE),
+            ("TLXMSS_MESSAGE_SIZE", MESSAGE_LEN),
+            ("TLXMSS_VALUE_SIZE", N),
+            ("TLXMSS_CONTEXT_SIZE", ROUND1_CONTEXT_LEN),
+            ("TLXMSS_VRF_ROOT_SIZE", lean_vrf::VRF_VALUE_LEN),
+            ("TLXMSS_SIGNATURE_SIZE", wots::SIG_SIZE),
+            ("TLXMSS_ROUND2_MAX", N * wots::V),
+        ];
+        for (name, value) in expected {
+            assert_eq!(define(name), value, "{name}");
+        }
+    }
+
     use std::ffi::CString;
     use std::path::Path;
     use std::ptr;
