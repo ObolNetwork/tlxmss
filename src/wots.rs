@@ -43,7 +43,9 @@ pub const ADRS_SURROGATE: u8 = 16;
 pub const ADRS_COMMITMENT: u8 = 17;
 
 /// The address type of the start of the randomizer search, `R_0 = Trunc_n(H(P || ADRSc(ADRS_GRIND_BASE, e, 0, 0) ||
-/// F(A_rnd(e)) || m))`, 94 bytes: a length no leanXMSS hash input has (40 + 18 k for `Th`, 118 and 122).
+/// F(A_rnd(e)) || m))`, 94 bytes. Its address type separates it from every `Th` input of leanXMSS (58, 76 or 1,336
+/// bytes, an address of an upstream type after `P`), and its length from the first randomizer and the message digest
+/// (118 and 122 bytes).
 pub const ADRS_GRIND_BASE: u8 = 18;
 
 /// The address type of the input of the threshold PRF at position `j` of chain `i` of key `e`, `ADRSc(ADRS_PRF_CHAIN,

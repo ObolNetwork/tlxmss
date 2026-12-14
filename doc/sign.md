@@ -161,8 +161,8 @@ leanSPHINCS hash uses; the input has the shape of a chain step.
 R_0 = \mathrm{Trunc}_{18}\big( H( P \,\Vert\, A_{\mathrm{grind}}(e) \,\Vert\, \rho_e \,\Vert\, m ) \big)
 ```
 $A_{\mathrm{grind}}(e)$ is the compressed address of type 18 (`wots::ADRS_GRIND_BASE`), which no leanVM hash uses, and
-the input has 94 bytes, a length no leanXMSS input has (`Th` inputs of $40 + 18k$ bytes, upstream's `first_randomizer` of
-118 and the message digest of 122), so the base is separated from upstream's `first_randomizer`, which hashes `SK.prf`.
+the input has 94 bytes: its address type separates it from every `Th` input of leanXMSS (58, 76 or 1,336 bytes), and its
+length from upstream's `first_randomizer` (118 bytes, which hashes `SK.prf`) and the message digest (122 bytes).
 
 5. $P_i$ takes the first $R$ of $R_0, R_0 + 1, R_0 + 2, \dots$ (big endian, mod $2^{144}$) whose digest is a codeword,
    with the digest of leanXMSS at bindings-v0.23.0, which also hashes the root and the leaf index:

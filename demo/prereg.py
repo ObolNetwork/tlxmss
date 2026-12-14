@@ -147,7 +147,7 @@ def main() -> None:
         seeds = {open(f"{d}/p{i}/prawns/vrf_seed", "rb").read() for i in range(3)}
         vrf_ok = len(seeds) == 1
         if py_lean_pq:
-            key = py_lean_pq.VrfKey.from_seed_pruned(seeds.pop(), 0, a.vrf_slots - 1)
+            key = py_lean_pq.VrfKey.from_seed_pruned(seeds.pop(), 0, a.vrf_slots)
             vrf_ok &= key.root() == vrf_root
             try:
                 py_lean_pq.vrf_verify(vrf_root, 7, key.proof(7))
@@ -178,7 +178,7 @@ def main() -> None:
                     py = False
             ok &= cli and py is not False and len(sig) == 1894
             if leaf == 0:
-                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 36 + 36 + 1,894 = 2,014 B; the deployed EIP-8483 contract of demo/eip8483 still takes the 1,668 B of the N = 16 parameters).
+                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 36 + 36 + 1,894 = 2,014 B).
                 calldata = bls_pubkey + pk + vrf_root + sig
                 open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")

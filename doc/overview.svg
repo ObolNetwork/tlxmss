@@ -14,7 +14,7 @@
     <text x="52" y="196">built only on hashes. It aborts if</text>
     <text x="52" y="214">anyone cheats.</text>
     <text x="52" y="244">Out come:</text>
-    <text x="64" y="264">• one 32 B public key and a VRF root</text>
+    <text x="64" y="264">• one 36 B public key and a VRF root</text>
     <text x="64" y="284">• a ~210 B secret share per operator</text>
     <text x="64" y="304">• a public cache, ~3 KB per leaf</text>
   </g>
@@ -55,7 +55,7 @@
     <text x="768" y="262">No MPC at signing time. Any client</text>
     <text x="768" y="280">verifies it like a solo validator's.</text>
   </g>
-  <text x="768" y="340" font-size="12" fill="#52514e">1,556 B · ~0.14 s at 35 ms RTT</text>
+  <text x="768" y="340" font-size="12" fill="#52514e">1,894 B · ~0.14 s at 35 ms RTT</text>
 
   <text x="32" y="400" font-size="12" fill="#8a8984">Experimental proof of concept, unaudited. Builds on han0110/threshold-lean-xmss and the PRAWNS threshold PRF (ePrint 2026/2142).</text>
 </svg>
