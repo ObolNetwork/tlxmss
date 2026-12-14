@@ -1,5 +1,9 @@
 //! This module holds the keystore of an operator: a JSON file in the shape of ERC-2335 and ERC-8519, version 5, with
-//! the scheme `tlxmss`.
+//! the scheme `leanxmss-threshold-prawns-v0` ([`SCHEME`]).
+//!
+//! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.23.0 (`N = 18`, `V = 72`,
+//!   36-byte public key, 1,894-byte signatures), signed with PRAWNS. The formats are v0: they change without
+//!   migration until a key runs on a public devnet, and are versioned from then on.
 //!
 //! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64),
 //!   AES-256-CTR under the first half of the decryption key, and the checksum `SHA256(dk[32..64] || ciphertext)`.
@@ -9,9 +13,7 @@
 //! - The clear fields name the key: the group public key, the threshold, the count of operators, the operator number,
 //!   the VRF root and its slot count, the leaves of the key, and the SHA-256 of the public cache.
 //! - `leaves` is the list of the ranges of leaves of the key, `[{"first": 0, "last": 7}, ...]`, in canonical form
-//!   ([`Ranges`]). A keystore of the time before the ranges has the count of a prefix of a power of two there, such as
-//!   `"leaves": 16`; it reads as `[{"first": 0, "last": 15}]`, with the cache of that time. A new keystore always has
-//!   the list. The `version` stays 5, the version of ERC-8519: the type of `leaves` tells the two apart.
+//!   ([`Ranges`]). The `version` stays 5, the version of ERC-8519; the scheme carries the format.
 //! - The checksum covers only the ciphertext. A loader checks the clear fields against the secret (threshold, operator
 //!   number, `P`) and against the cache (the root and the checksum of the cache), as [`crate::signer::KeyShare`] does.
 
@@ -29,14 +31,24 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use lean_vrf::VrfValue;
+
 use crate::prawns::Operator;
 use crate::ranges::Ranges;
+use crate::wots::PublicKey;
 
 /// The keystore version of ERC-8519.
 pub const VERSION: u64 = 5;
 
-/// The scheme of a threshold leanXMSS key share.
-pub const SCHEME: &str = "tlxmss";
+/// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.23.0 (`N = 18`, `V = 72`), signed with
+/// PRAWNS. The public cache names it in its header too. The formats are v0: they change without migration until a key
+/// runs on a public devnet, and are versioned from then on.
+pub const SCHEME: &str = "leanxmss-threshold-prawns-v0";
+
+/// The error for a keystore of another scheme than [`SCHEME`].
+fn other_scheme(scheme: Option<&str>) -> String {
+    format!("the keystore scheme {scheme:?} is not {SCHEME:?}")
+}
 
 /// The length of the decryption key, as ERC-8519 sets it.
 const DKLEN: usize = 64;
@@ -62,7 +74,7 @@ pub struct Keystore {
     pub crypto: Crypto,
     pub description: String,
     pub scheme: String,
-    /// The group public key `root || P` in hex.
+    /// The group public key `root || P` in hex, 36 bytes.
     pub pubkey: String,
     /// No ERC-8517 path derives a key share, so it is empty.
     pub path: String,
@@ -82,13 +94,10 @@ pub struct Keystore {
     pub cache_checksum: String,
 }
 
-/// The `leaves` of a keystore: its ranges, or the count of a prefix in a keystore of the time before the ranges.
+/// The `leaves` of a keystore: its ranges.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Leaves {
-    Count(u32),
-    Ranges(Vec<LeafRange>),
-}
+#[serde(transparent)]
+pub struct Leaves(pub Vec<LeafRange>);
 
 /// A range of leaves of a keystore, inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,19 +109,13 @@ pub struct LeafRange {
 impl Leaves {
     fn of(ranges: &Ranges) -> Leaves {
         let ranges = ranges.as_slice().iter();
-        Leaves::Ranges(ranges.map(|&(first, last)| LeafRange { first, last }).collect())
+        Leaves(ranges.map(|&(first, last)| LeafRange { first, last }).collect())
     }
 
-    /// The ranges, which must be canonical, or the prefix of a count that must be a power of two.
+    /// The ranges, which must be canonical.
     pub fn ranges(&self) -> Result<Ranges, String> {
-        match self {
-            Leaves::Count(count) if count.is_power_of_two() => Ranges::prefix(*count),
-            Leaves::Count(count) => Err(format!("the keystore leaves {count} are not a power of two")),
-            Leaves::Ranges(ranges) => {
-                let ranges = ranges.iter().map(|range| (range.first, range.last)).collect();
-                Ranges::canonical(ranges).map_err(|error| format!("the keystore leaves: {error}"))
-            }
-        }
+        let ranges = self.0.iter().map(|range| (range.first, range.last)).collect();
+        Ranges::canonical(ranges).map_err(|error| format!("the keystore leaves: {error}"))
     }
 }
 
@@ -159,12 +162,12 @@ impl Secret {
 /// The clear fields of a keystore.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Public {
-    pub pubkey: [u8; 32],
+    pub pubkey: PublicKey,
     pub threshold: u32,
     pub operators: u32,
     pub index: u32,
     /// The slot count and the root of the VRF tree.
-    pub vrf: Option<(u32, [u8; 32])>,
+    pub vrf: Option<(u32, VrfValue)>,
     pub leaves: Ranges,
     pub cache_checksum: [u8; 32],
 }
@@ -185,7 +188,7 @@ struct ClearFields {
 /// The public fields of a keystore that a combiner takes, [`Keystore::combine_fields`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CombineFields {
-    pub pubkey: [u8; 32],
+    pub pubkey: PublicKey,
     pub threshold: u32,
     pub operators: u32,
     pub leaves: Ranges,
@@ -374,7 +377,7 @@ impl Keystore {
         let value: Value = serde_json::from_str(json).map_err(|error| format!("the keystore is not JSON: {error}"))?;
         match (value["version"].as_u64(), value["scheme"].as_str()) {
             (Some(VERSION), Some(SCHEME)) => {}
-            (Some(VERSION), scheme) => return Err(format!("the keystore scheme {scheme:?} is not {SCHEME:?}")),
+            (Some(VERSION), scheme) => return Err(other_scheme(scheme)),
             (version, _) => return Err(format!("the keystore version {version:?} is not {VERSION}")),
         }
         serde_json::from_value(value).map_err(|error| format!("the keystore is damaged: {error}"))
@@ -429,7 +432,7 @@ impl Keystore {
             return Err(format!("the keystore version {} is not {VERSION}", fields.version));
         }
         if fields.scheme != SCHEME {
-            return Err(format!("the keystore scheme {:?} is not {SCHEME:?}", fields.scheme));
+            return Err(other_scheme(Some(&fields.scheme)));
         }
         Ok(CombineFields {
             pubkey: hex_bytes(&fields.pubkey, "pubkey")?,
@@ -446,7 +449,7 @@ impl Keystore {
             return Err(format!("the keystore version {} is not {VERSION}", self.version));
         }
         if self.scheme != SCHEME {
-            return Err(format!("the keystore scheme {:?} is not {SCHEME:?}", self.scheme));
+            return Err(other_scheme(Some(&self.scheme)));
         }
         Secret::parse(&decrypt(&self.crypto, &encode_password(password))?)
     }
@@ -492,17 +495,17 @@ mod tests {
 
     fn secret(vrf_seed: Option<[u8; 32]>) -> Secret {
         // Operator 1 of 2-of-3: 2 term seeds and 3 pair keys.
-        let operator = [&[2, 1][..], &[7; 16], &[8; 32 * 5]].concat();
+        let operator = [&[2, 1][..], &[7; crate::wots::N], &[8; 32 * 5]].concat();
         Secret { operator, vrf_seed }
     }
 
     fn public() -> Public {
         Public {
-            pubkey: [3; 32],
+            pubkey: [3; crate::wots::PUB_KEY_SIZE],
             threshold: 2,
             operators: 3,
             index: 1,
-            vrf: Some((64, [4; 32])),
+            vrf: Some((64, [4; lean_vrf::VRF_VALUE_LEN])),
             leaves: Ranges::new(vec![(0, 7), (1 << 30, (1 << 30) + 7)]).unwrap(),
             cache_checksum: [5; 32],
         }
@@ -516,7 +519,7 @@ mod tests {
                 (secret(Some([6; 32])), public()),
                 (secret(None), Public { vrf: None, ..public() }),
             ] {
-                assert_eq!(secret.bytes().len(), 178 + 32 * secret.vrf_seed.is_some() as usize);
+                assert_eq!(secret.bytes().len(), 180 + 32 * secret.vrf_seed.is_some() as usize);
                 let keystore = Keystore::new(&secret, &public, "a password", kdf);
                 let path = dir.join(format!("keystore{k}{}.json", secret.vrf_seed.is_some()));
                 keystore.write(&path).unwrap();
@@ -555,24 +558,19 @@ mod tests {
             Keystore::parse(&value.to_string())
         };
         assert_eq!(json(&|_| {}), Ok(keystore.clone()));
-        assert_eq!(
-            json(&|value| value["scheme"] = json!("leanxmss")),
-            Err("the keystore scheme Some(\"leanxmss\") is not \"tlxmss\"".into())
-        );
+        let other = "the keystore scheme Some(\"leanxmss\") is not \"leanxmss-threshold-prawns-v0\"";
+        assert_eq!(json(&|value| value["scheme"] = json!("leanxmss")), Err(other.into()));
         assert_eq!(
             json(&|value| value["version"] = json!(4)),
             Err("the keystore version Some(4) is not 5".into())
         );
         // An ERC-8519 keystore of a single key has another scheme.
-        assert_eq!(
-            Keystore::parse(SCRYPT),
-            Err("the keystore scheme Some(\"leanxmss\") is not \"tlxmss\"".into())
-        );
+        assert_eq!(Keystore::parse(SCRYPT), Err(other.into()));
         let mut changed = keystore.clone();
         changed.scheme = "leanxmss".into();
         assert_eq!(
             changed.decrypt("a password"),
-            Err("the keystore scheme \"leanxmss\" is not \"tlxmss\"".into())
+            Err("the keystore scheme Some(\"leanxmss\") is not \"leanxmss-threshold-prawns-v0\"".into())
         );
         let mut changed = keystore;
         changed.version = 4;
@@ -582,9 +580,9 @@ mod tests {
         );
     }
 
-    /// The leaves are a list of ranges; the count of a power-of-two prefix, as before the ranges, reads as that prefix.
+    /// The leaves are a list of ranges; a count, as before the ranges, is refused.
     #[test]
-    fn the_leaves_are_a_list_of_ranges_and_a_count_of_the_earlier_format_reads_as_its_prefix() {
+    fn the_leaves_are_a_list_of_ranges() {
         let keystore = Keystore::new(&secret(None), &Public { vrf: None, ..public() }, "a password", FAST);
         let value = serde_json::to_value(&keystore).unwrap();
         let ranges = json!([{"first": 0, "last": 7}, {"first": 1 << 30, "last": (1 << 30) + 7}]);
@@ -596,11 +594,7 @@ mod tests {
                 .and_then(|keystore| keystore.public())
                 .map(|public| public.leaves)
         };
-        assert_eq!(with(json!(16)), Ranges::prefix(16));
-        assert_eq!(
-            with(json!(12)),
-            Err("the keystore leaves 12 are not a power of two".into())
-        );
+        assert!(with(json!(16)).is_err());
         assert!(with(json!([{"first": 8, "last": 9}, {"first": 0, "last": 3}])).is_err());
         assert!(with(json!([])).is_err());
         assert!(with(json!("16")).is_err());

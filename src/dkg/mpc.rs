@@ -462,7 +462,7 @@ pub type Tamper = fn(&Channel, Vec<Vec<u64>>) -> Vec<Vec<u64>>;
 #[cfg(test)]
 pub type Coins = fn(Vec<F128>) -> Vec<F128>;
 #[cfg(test)]
-pub type Corrections = fn(usize, usize, usize, usize, usize, [u8; 16]) -> [u8; 16];
+pub type Corrections = fn(usize, usize, usize, usize, usize, crate::wots::Digest) -> crate::wots::Digest;
 
 pub struct Party {
     pub group: MpcGroup,
@@ -691,7 +691,7 @@ pub mod tests {
         let all_mpc_keys = dealer::mpc_keys(&mpc, &[], rng);
         local_group(group, async |network, all_seeds| {
             let group = MpcGroup::new(group.clone());
-            let operator = dealer::operator(&group.sign, network.id, [0; 16], &all_seeds, &k_ij);
+            let operator = dealer::operator(&group.sign, network.id, [0; crate::wots::N], &all_seeds, &k_ij);
             let mpc_keys: Vec<Key> = match group.coincides() {
                 true => operator.sk.clone(),
                 false => group.held(network.id).iter().map(|&k| all_mpc_keys[k]).collect(),

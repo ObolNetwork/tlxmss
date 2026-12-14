@@ -35,17 +35,26 @@ use sha2::{Digest as _, Sha256};
 
 use crate::node::serve;
 use crate::ranges::Ranges;
+use crate::wots::{MESSAGE_LEN, Message, PUB_KEY_SIZE, PublicKey};
 
 /// The leaves above the base of a range that may complete out of order.
 pub const WINDOW: u32 = 64;
 
 /// The magic of a guard record.
 const MAGIC: &[u8; 8] = b"TLXMSSLG";
-/// The version of the guard record. Version 1 had no identity in its header; it refuses to open.
-const VERSION: u32 = 2;
+/// The version of the guard record, v0 like the other formats of this crate.
+const VERSION: u32 = 0;
+/// The offset of the operator word, after the magic, the version and the public key.
+const OPERATOR_AT: usize = 8 + 4 + PUB_KEY_SIZE;
+/// The offset of the pending byte, after the operator, first and last words.
+const PENDING_AT: usize = OPERATOR_AT + 12;
+/// The offset of the has-last byte, after the pending byte, the base and the used bits.
+const HAS_LAST_AT: usize = PENDING_AT + 1 + 4 + 8;
+/// The offset of the roots of the window, after the has-last byte, the last leaf and the last root.
+const ROOTS_AT: usize = HAS_LAST_AT + 1 + 4 + MESSAGE_LEN;
 /// The size of a guard record: magic, version, public key, operator, first, last, pending, base, used, has-last, last
 /// leaf, last root, the roots of the window, and the SHA-256 of all of it.
-pub const RECORD_SIZE: usize = 8 + 4 + 32 + 4 + 4 + 4 + 1 + 4 + 8 + 1 + 4 + 32 + 32 * WINDOW as usize + 32;
+pub const RECORD_SIZE: usize = ROOTS_AT + MESSAGE_LEN * WINDOW as usize + 32;
 /// The name of the lock file of a directory.
 const LOCK: &str = "leafguard.lock";
 /// The prefix of the name of a record.
@@ -70,7 +79,7 @@ pub enum Mode {
 /// The share that a record belongs to: the group public key and the operator index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
-    pub public_key: [u8; 32],
+    pub public_key: PublicKey,
     pub operator: u32,
 }
 
@@ -86,9 +95,9 @@ pub struct Region {
     /// Bit `i` is set when leaf `base + i` is used.
     pub used: u64,
     /// The root of each used leaf of the window.
-    roots: Box<[[u8; 32]; WINDOW as usize]>,
+    roots: Box<[Message; WINDOW as usize]>,
     /// The last `(leaf, root)` accepted.
-    pub last_signed: Option<(u32, [u8; 32])>,
+    pub last_signed: Option<(u32, Message)>,
 }
 
 impl Region {
@@ -99,13 +108,13 @@ impl Region {
             pending: false,
             base: first,
             used: 0,
-            roots: Box::new([[0; 32]; WINDOW as usize]),
+            roots: Box::new([[0; MESSAGE_LEN]; WINDOW as usize]),
             last_signed: None,
         }
     }
 
     /// The root of a used leaf of the window.
-    pub fn root(&self, leaf: u32) -> Option<[u8; 32]> {
+    pub fn root(&self, leaf: u32) -> Option<Message> {
         let offset = u64::from(leaf).checked_sub(u64::from(self.base))?;
         match offset < u64::from(WINDOW) && self.used >> offset & 1 == 1 {
             true => Some(self.roots[offset as usize]),
@@ -142,7 +151,7 @@ impl Region {
     }
 
     /// The state after accepting `root` at `leaf`, `None` if it is accepted as it is, or why it is refused.
-    fn accept(&self, leaf: u32, root: &[u8; 32]) -> Result<Option<Region>, String> {
+    fn accept(&self, leaf: u32, root: &Message) -> Result<Option<Region>, String> {
         self.check_enabled()?;
         if self.last_signed == Some((leaf, *root)) {
             return Ok(None);
@@ -176,13 +185,13 @@ impl Region {
         self.base += shift as u32;
         if shift >= u64::from(WINDOW) {
             self.used = 0;
-            *self.roots = [[0; 32]; WINDOW as usize];
+            *self.roots = [[0; MESSAGE_LEN]; WINDOW as usize];
             return;
         }
         self.used >>= shift;
         self.roots.copy_within(shift as usize.., 0);
         for root in &mut self.roots[WINDOW as usize - shift as usize..] {
-            *root = [0; 32];
+            *root = [0; MESSAGE_LEN];
         }
     }
 
@@ -232,7 +241,7 @@ impl Region {
         bytes.extend_from_slice(&self.used.to_le_bytes());
         let (has, leaf, root) = match self.last_signed {
             Some((leaf, root)) => (1, leaf, root),
-            None => (0, 0, [0; 32]),
+            None => (0, 0, [0; MESSAGE_LEN]),
         };
         bytes.push(has);
         bytes.extend_from_slice(&leaf.to_le_bytes());
@@ -260,41 +269,46 @@ impl Region {
         if word(8) != VERSION {
             return Err(format!("the record version {} is not {VERSION}", word(8)));
         }
-        if body[12..44] != identity.public_key {
+        if body[12..OPERATOR_AT] != identity.public_key {
             return Err("the record is of another public key".into());
         }
-        if word(44) != identity.operator {
+        if word(OPERATOR_AT) != identity.operator {
             return Err(format!(
                 "the record is of operator {}, not {}",
-                word(44),
+                word(OPERATOR_AT),
                 identity.operator
             ));
         }
-        if (word(48), word(52)) != (first, last) {
+        if (word(OPERATOR_AT + 4), word(OPERATOR_AT + 8)) != (first, last) {
             return Err(format!(
                 "the record is of the range [{}, {}], not [{first}, {last}]",
-                word(48),
-                word(52)
+                word(OPERATOR_AT + 4),
+                word(OPERATOR_AT + 8)
             ));
         }
-        let pending = match body[56] {
+        let pending = match body[PENDING_AT] {
             0 => false,
             1 => true,
             _ => return Err("the record is damaged".into()),
         };
-        let base = word(57);
-        let used = u64::from_le_bytes(body[61..69].try_into().unwrap());
+        let base = word(PENDING_AT + 1);
+        let used = u64::from_le_bytes(body[PENDING_AT + 5..HAS_LAST_AT].try_into().unwrap());
         if base < first || u64::from(base) > u64::from(last) + 1 {
             return Err(format!("the record base {base} is outside its range"));
         }
-        let last_signed = match body[69] {
+        let last_signed = match body[HAS_LAST_AT] {
             0 => None,
-            1 => Some((word(70), body[74..106].try_into().unwrap())),
+            1 => Some((
+                word(HAS_LAST_AT + 1),
+                body[HAS_LAST_AT + 5..ROOTS_AT].try_into().unwrap(),
+            )),
             _ => return Err("the record is damaged".into()),
         };
-        let mut roots = Box::new([[0; 32]; WINDOW as usize]);
+        let mut roots = Box::new([[0; MESSAGE_LEN]; WINDOW as usize]);
         for (k, root) in roots.iter_mut().enumerate() {
-            *root = body[106 + 32 * k..138 + 32 * k].try_into().unwrap();
+            *root = body[ROOTS_AT + MESSAGE_LEN * k..ROOTS_AT + MESSAGE_LEN * (k + 1)]
+                .try_into()
+                .unwrap();
         }
         Ok(Region {
             first,
@@ -439,7 +453,7 @@ impl LeafGuard {
 
     /// Accepts `root` at `leaf`, durably before it returns, or refuses it: a pending range, a leaf below the window of
     /// its range, or a used leaf with another root. An identical re-sign does no I/O.
-    pub fn acquire(&self, leaf: u32, root: &[u8; 32]) -> Result<(), String> {
+    pub fn acquire(&self, leaf: u32, root: &Message) -> Result<(), String> {
         let mut region = self.region(leaf)?.lock().unwrap();
         if let Some(next) = region.accept(leaf, root)? {
             persist_or_panic(&self.dir, &self.identity, &next);
@@ -471,7 +485,7 @@ fn record_name(first: u32) -> String {
 }
 
 /// The `(leaf, root)` acknowledgements of the networked signer.
-type Acknowledged = Vec<(u32, [u8; 32])>;
+type Acknowledged = Vec<(u32, Message)>;
 
 /// The first leaves of the guard records in `dir`, and the `acknowledgement{leaf}` records of the networked signer,
 /// ascending.
@@ -536,7 +550,7 @@ mod tests {
 
     const A: u32 = 1 << 24;
     const ME: Identity = Identity {
-        public_key: [7; 32],
+        public_key: [7; PUB_KEY_SIZE],
         operator: 1,
     };
 
@@ -556,16 +570,16 @@ mod tests {
         let dir = temp_dir();
         let guard = open(&dir, Mode::Provision).unwrap();
         for leaf in [A + 10, A + 3, A + 60, A, A + 63] {
-            guard.acquire(leaf, &[leaf as u8; 32]).unwrap();
+            guard.acquire(leaf, &[leaf as u8; MESSAGE_LEN]).unwrap();
         }
         let state = guard.state(A).unwrap();
         assert_eq!((state.base, state.mark()), (A, Some(A + 63)));
-        assert_eq!(state.root(A + 3), Some([3; 32]));
+        assert_eq!(state.root(A + 3), Some([3; MESSAGE_LEN]));
         assert_eq!(state.root(A + 4), None);
         // A leaf of the window that was skipped is still open.
-        guard.acquire(A + 4, &[4; 32]).unwrap();
+        guard.acquire(A + 4, &[4; MESSAGE_LEN]).unwrap();
         // The other range is independent.
-        guard.acquire(7, &[7; 32]).unwrap();
+        guard.acquire(7, &[7; MESSAGE_LEN]).unwrap();
         assert_eq!(guard.state(7).unwrap().base, 0);
     }
 
@@ -573,7 +587,7 @@ mod tests {
     fn a_leaf_below_the_window_is_refused_in_both_rounds() {
         let dir = temp_dir();
         let guard = open(&dir, Mode::Provision).unwrap();
-        guard.acquire(A + 100, &[1; 32]).unwrap();
+        guard.acquire(A + 100, &[1; MESSAGE_LEN]).unwrap();
         let state = guard.state(A).unwrap();
         assert_eq!(state.base, A + 100 - (WINDOW - 1));
         // Never used, but below the window now.
@@ -582,13 +596,13 @@ mod tests {
             A + 36,
             A + 37
         ));
-        assert_eq!(guard.acquire(A + 36, &[2; 32]), below);
+        assert_eq!(guard.acquire(A + 36, &[2; MESSAGE_LEN]), below);
         assert_eq!(guard.check_open(A + 36), below);
         // The bottom of the window is open.
         guard.check_open(A + 37).unwrap();
-        guard.acquire(A + 37, &[2; 32]).unwrap();
+        guard.acquire(A + 37, &[2; MESSAGE_LEN]).unwrap();
         assert_eq!(
-            guard.acquire(A + 2000, &[0; 32]),
+            guard.acquire(A + 2000, &[0; MESSAGE_LEN]),
             Err(format!("leaf {} has no key", A + 2000))
         );
         // The floor closes round 1 too.
@@ -601,27 +615,27 @@ mod tests {
     fn an_identical_re_sign_is_allowed_and_another_root_is_refused() {
         let dir = temp_dir();
         let guard = open(&dir, Mode::Provision).unwrap();
-        guard.acquire(A + 5, &[5; 32]).unwrap();
-        guard.acquire(A + 2, &[2; 32]).unwrap();
+        guard.acquire(A + 5, &[5; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 2, &[2; MESSAGE_LEN]).unwrap();
         let before = io_counts::get();
         // Re-signs of the last and of an earlier used leaf of the window: no I/O.
-        guard.acquire(A + 2, &[2; 32]).unwrap();
-        guard.acquire(A + 5, &[5; 32]).unwrap();
+        guard.acquire(A + 2, &[2; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 5, &[5; MESSAGE_LEN]).unwrap();
         assert_eq!(io_counts::get(), before);
         assert_eq!(
-            guard.acquire(A + 5, &[6; 32]),
+            guard.acquire(A + 5, &[6; MESSAGE_LEN]),
             Err(format!("leaf {} holds another root", A + 5))
         );
         assert_eq!(
-            guard.acquire(A + 2, &[6; 32]),
+            guard.acquire(A + 2, &[6; MESSAGE_LEN]),
             Err(format!("leaf {} holds another root", A + 2))
         );
         // After the window moves past it, the last (leaf, root) is still a re-sign, any other root below is refused.
-        guard.acquire(A + 300, &[3; 32]).unwrap();
-        guard.acquire(A + 300, &[3; 32]).unwrap();
+        guard.acquire(A + 300, &[3; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 300, &[3; MESSAGE_LEN]).unwrap();
         guard.check_open(A + 300).unwrap();
-        assert!(guard.acquire(A + 5, &[5; 32]).is_err());
-        assert!(guard.acquire(A + 300, &[4; 32]).is_err());
+        assert!(guard.acquire(A + 5, &[5; MESSAGE_LEN]).is_err());
+        assert!(guard.acquire(A + 300, &[4; MESSAGE_LEN]).is_err());
     }
 
     #[test]
@@ -629,8 +643,8 @@ mod tests {
         let dir = temp_dir();
         {
             let guard = open(&dir, Mode::Provision).unwrap();
-            guard.acquire(A + 70, &[7; 32]).unwrap();
-            guard.acquire(A + 40, &[4; 32]).unwrap();
+            guard.acquire(A + 70, &[7; MESSAGE_LEN]).unwrap();
+            guard.acquire(A + 40, &[4; MESSAGE_LEN]).unwrap();
             guard.raise_floor(9).unwrap();
             // A second opener of the directory is refused while the first lives, in every mode.
             for mode in [Mode::Provision, Mode::Resume, Mode::Recover] {
@@ -639,15 +653,18 @@ mod tests {
         }
         let guard = open(&dir, Mode::Resume).unwrap();
         assert_eq!(
-            guard.acquire(A + 40, &[5; 32]),
+            guard.acquire(A + 40, &[5; MESSAGE_LEN]),
             Err(format!("leaf {} holds another root", A + 40))
         );
-        guard.acquire(A + 40, &[4; 32]).unwrap();
-        assert!(guard.acquire(A + 6, &[0; 32]).is_err());
-        assert!(guard.acquire(8, &[0; 32]).is_err());
-        guard.acquire(9, &[0; 32]).unwrap();
+        guard.acquire(A + 40, &[4; MESSAGE_LEN]).unwrap();
+        assert!(guard.acquire(A + 6, &[0; MESSAGE_LEN]).is_err());
+        assert!(guard.acquire(8, &[0; MESSAGE_LEN]).is_err());
+        guard.acquire(9, &[0; MESSAGE_LEN]).unwrap();
         let state = guard.state(A).unwrap();
-        assert_eq!((state.base, state.last_signed), (A + 7, Some((A + 40, [4; 32]))));
+        assert_eq!(
+            (state.base, state.last_signed),
+            (A + 7, Some((A + 40, [4; MESSAGE_LEN])))
+        );
         drop(guard);
         // A damaged record never opens as a fresh start, in any mode.
         let path = dir.join(format!("leafguard-{A}"));
@@ -696,7 +713,7 @@ mod tests {
     fn records_of_another_share_or_range_are_refused() {
         let dir = provisioned();
         let other_key = Identity {
-            public_key: [8; 32],
+            public_key: [8; PUB_KEY_SIZE],
             ..ME
         };
         let other_operator = Identity { operator: 2, ..ME };
@@ -746,7 +763,7 @@ mod tests {
             );
             assert!(
                 guard
-                    .acquire(leaf, &[1; 32])
+                    .acquire(leaf, &[1; MESSAGE_LEN])
                     .unwrap_err()
                     .contains("awaits its recovery fence")
             );
@@ -754,18 +771,23 @@ mod tests {
         // The fence of the attestation range does not enable the reserved range.
         guard.raise_floor(A + 10).unwrap();
         assert!(guard.check_open(A + 9).unwrap_err().contains("below the window"));
-        assert!(guard.acquire(A + 9, &[1; 32]).unwrap_err().contains("below the window"));
+        assert!(
+            guard
+                .acquire(A + 9, &[1; MESSAGE_LEN])
+                .unwrap_err()
+                .contains("below the window")
+        );
         guard.check_open(A + 10).unwrap();
-        guard.acquire(A + 10, &[1; 32]).unwrap();
-        guard.acquire(A + 12, &[1; 32]).unwrap();
+        guard.acquire(A + 10, &[1; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 12, &[1; MESSAGE_LEN]).unwrap();
         assert!(guard.check_open(5).is_err());
         guard.raise_floor(3).unwrap();
-        guard.acquire(5, &[1; 32]).unwrap();
+        guard.acquire(5, &[1; MESSAGE_LEN]).unwrap();
         drop(guard);
         // The fenced records resume.
         let guard = open(&dir, Mode::Resume).unwrap();
-        assert!(guard.acquire(A + 10, &[2; 32]).is_err());
-        guard.acquire(A + 11, &[2; 32]).unwrap();
+        assert!(guard.acquire(A + 10, &[2; MESSAGE_LEN]).is_err());
+        guard.acquire(A + 11, &[2; MESSAGE_LEN]).unwrap();
     }
 
     #[test]
@@ -800,7 +822,7 @@ mod tests {
         };
         copy(&dir, &snapshot);
         let guard = open(&dir, Mode::Resume).unwrap();
-        guard.acquire(A + 20, &[1; 32]).unwrap();
+        guard.acquire(A + 20, &[1; MESSAGE_LEN]).unwrap();
         // A restore of the old records over the directory of the live signer: a second signer on them is refused.
         copy(&snapshot, &dir);
         assert!(open(&dir, Mode::Resume).unwrap_err().contains("another signer"));
@@ -820,16 +842,16 @@ mod tests {
         assert_eq!(guard.state(A).unwrap().last_signed, None);
         guard.raise_floor(A + 21).unwrap();
         guard.raise_floor(0).unwrap();
-        assert!(guard.acquire(A + 20, &[2; 32]).is_err());
+        assert!(guard.acquire(A + 20, &[2; MESSAGE_LEN]).is_err());
         assert!(guard.check_open(A + 20).is_err());
-        guard.acquire(A + 21, &[2; 32]).unwrap();
+        guard.acquire(A + 21, &[2; MESSAGE_LEN]).unwrap();
     }
 
     #[test]
     fn a_fence_above_the_last_signed_leaf_of_a_restored_record_closes_it_in_both_rounds() {
         let dir = provisioned();
         let guard = open(&dir, Mode::Resume).unwrap();
-        guard.acquire(A + 20, &[1; 32]).unwrap();
+        guard.acquire(A + 20, &[1; MESSAGE_LEN]).unwrap();
         drop(guard);
         let snapshot = temp_dir();
         for entry in std::fs::read_dir(&*dir).unwrap() {
@@ -837,20 +859,20 @@ mod tests {
             std::fs::copy(entry.path(), snapshot.join(entry.file_name())).unwrap();
         }
         let guard = open(&snapshot, Mode::Recover).unwrap();
-        assert_eq!(guard.state(A).unwrap().last_signed, Some((A + 20, [1; 32])));
+        assert_eq!(guard.state(A).unwrap().last_signed, Some((A + 20, [1; MESSAGE_LEN])));
         guard.raise_floor(A + 21).unwrap();
         assert_eq!(guard.state(A).unwrap().last_signed, None);
         assert!(guard.check_open(A + 20).unwrap_err().contains("below the window"));
         assert!(
             guard
-                .acquire(A + 20, &[1; 32])
+                .acquire(A + 20, &[1; MESSAGE_LEN])
                 .unwrap_err()
                 .contains("below the window")
         );
-        guard.acquire(A + 21, &[1; 32]).unwrap();
+        guard.acquire(A + 21, &[1; MESSAGE_LEN]).unwrap();
         // A floor at or below the last signed leaf keeps it, so its identical re-sign stays allowed.
         guard.raise_floor(A + 21).unwrap();
-        guard.acquire(A + 21, &[1; 32]).unwrap();
+        guard.acquire(A + 21, &[1; MESSAGE_LEN]).unwrap();
     }
 
     #[test]
@@ -858,7 +880,7 @@ mod tests {
         let dir = provisioned();
         assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
         let dir = temp_dir();
-        std::fs::write(dir.join("acknowledgement3"), [3; 32]).unwrap();
+        std::fs::write(dir.join("acknowledgement3"), [3; MESSAGE_LEN]).unwrap();
         assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
         // A provision makes the directory, which a resume then needs.
         let dir = temp_dir();
@@ -870,14 +892,14 @@ mod tests {
     #[test]
     fn acknowledgements_of_the_networked_signer_are_imported_on_recover() {
         let dir = temp_dir();
-        std::fs::write(dir.join("acknowledgement3"), [3; 32]).unwrap();
-        std::fs::write(dir.join(format!("acknowledgement{}", A + 1)), [1; 32]).unwrap();
+        std::fs::write(dir.join("acknowledgement3"), [3; MESSAGE_LEN]).unwrap();
+        std::fs::write(dir.join(format!("acknowledgement{}", A + 1)), [1; MESSAGE_LEN]).unwrap();
         let guard = open(&dir, Mode::Recover).unwrap();
         guard.raise_floor(0).unwrap();
         guard.raise_floor(A).unwrap();
-        assert!(guard.acquire(3, &[4; 32]).is_err());
-        guard.acquire(3, &[3; 32]).unwrap();
-        assert!(guard.acquire(A + 1, &[0; 32]).is_err());
-        guard.acquire(A + 2, &[2; 32]).unwrap();
+        assert!(guard.acquire(3, &[4; MESSAGE_LEN]).is_err());
+        guard.acquire(3, &[3; MESSAGE_LEN]).unwrap();
+        assert!(guard.acquire(A + 1, &[0; MESSAGE_LEN]).is_err());
+        guard.acquire(A + 2, &[2; MESSAGE_LEN]).unwrap();
     }
 }

@@ -24,7 +24,7 @@ use crate::node::serve::{self, Server, Session};
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Operator};
 use crate::ranges::Ranges;
-use crate::wots::Digest;
+use crate::wots::{self, Digest, Message, PublicKey};
 
 /// The public rows, commitments and Merkle nodes of the keys, which all operators hold alike.
 pub(crate) enum PublicTree {
@@ -69,7 +69,7 @@ impl PublicTree {
 pub struct KeyShare {
     pub(crate) group: Group,
     pub(crate) operator: Operator,
-    public_key: [u8; 32],
+    public_key: PublicKey,
     vrf_seed: Option<Zeroizing<[u8; 32]>>,
     pub(crate) tree: PublicTree,
 }
@@ -81,10 +81,10 @@ impl KeyShare {
             return Err(format!("{} holds no key, run dkg first", dir.display()));
         }
         let (group, operator) = Operator::load(dir);
-        let public_key: [u8; 32] = store::read_pk(dir)
+        let public_key: PublicKey = store::read_pk(dir)
             .try_into()
-            .map_err(|_| "the public key is not 32 bytes")?;
-        if public_key[16..] != operator.public_parameter {
+            .map_err(|_| "the public key is not 36 bytes")?;
+        if wots::pk_parameter(&public_key) != operator.public_parameter {
             return Err("the public key and the key share have different P".into());
         }
         Ok(KeyShare {
@@ -106,7 +106,12 @@ impl KeyShare {
         let public = keystore.public()?;
         let secret = keystore.decrypt(password)?;
         let (group, operator) = Operator::from_bytes(&secret.operator)?;
-        let clear = (public.threshold, public.operators, public.index, &public.pubkey[16..]);
+        let clear = (
+            public.threshold,
+            public.operators,
+            public.index,
+            &public.pubkey[wots::N..],
+        );
         let held = (
             group.t as u32,
             group.n as u32,
@@ -118,7 +123,10 @@ impl KeyShare {
         }
         match (public.vrf, secret.vrf_seed) {
             (Some((slots, root)), Some(seed)) => {
-                let key = lean_vrf::VrfKey::pruned(seed, 0..slots).ok_or("the VRF slots are not valid")?;
+                let key = (slots > 0)
+                    .then(|| lean_vrf::VrfKey::pruned(seed, 0..=slots - 1))
+                    .flatten()
+                    .ok_or("the VRF slots are not valid")?;
                 if key.root() != root {
                     return Err("the VRF seed does not give the vrf_root of the keystore".into());
                 }
@@ -143,7 +151,7 @@ impl KeyShare {
     }
 
     /// The group public key `root || P`, which `lean_xmss::verify` takes.
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> PublicKey {
         self.public_key
     }
 
@@ -321,7 +329,7 @@ impl ThresholdSigner {
         })
     }
 
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> PublicKey {
         self.server.key().unwrap().public_key()
     }
 
@@ -329,15 +337,15 @@ impl ThresholdSigner {
         self.server.id
     }
 
-    /// Signs the 32-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
+    /// Signs the 36-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
     /// acknowledge the root, so a silent operator outside the first `Q` costs no time.
-    pub fn submit(&self, leaf: u32, root: [u8; 32]) -> Ticket {
+    pub fn submit(&self, leaf: u32, root: Message) -> Ticket {
         self.submit_with_quorum(leaf, root, &[])
     }
 
-    /// Signs the 32-byte `root` at `leaf` with `quorum`, `t` operators that include this one. It refuses at once a
+    /// Signs the 36-byte `root` at `leaf` with `quorum`, `t` operators that include this one. It refuses at once a
     /// request that it cannot sign, and else runs the signing on the threads of the signer.
-    pub fn submit_with_quorum(&self, leaf: u32, root: [u8; 32], quorum: &[usize]) -> Ticket {
+    pub fn submit_with_quorum(&self, leaf: u32, root: Message, quorum: &[usize]) -> Ticket {
         let request = Session::Sign {
             leaf,
             quorum: quorum.to_vec(),
@@ -379,7 +387,7 @@ impl ThresholdSigner {
     }
 
     /// Signs and blocks until the outcome is there.
-    pub fn sign(&self, leaf: u32, root: [u8; 32]) -> Result<Signature, SignError> {
+    pub fn sign(&self, leaf: u32, root: Message) -> Result<Signature, SignError> {
         self.submit(leaf, root).wait()
     }
 }
@@ -404,7 +412,7 @@ mod tests {
 
     use crate::dealer;
     use crate::dkg::{self, tests::settings};
-    use crate::keystore::Leaves;
+    use crate::keystore::{LeafRange, Leaves};
     use crate::node::net;
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::signer::*;
@@ -416,12 +424,12 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(600);
 
     /// A DKG of 8 keys with 64 VRF slots at `t`-of-`(2t - 1)`, over the in-memory transport. It returns the public key.
-    fn dkg(t: usize, dirs: &[TempDir]) -> [u8; 32] {
+    fn dkg(t: usize, dirs: &[TempDir]) -> PublicKey {
         dkg_shape(2 * t - 1, None, &Ranges::prefix(8).unwrap(), dirs)
     }
 
     /// A DKG of the leaves `ranges` with 64 VRF slots at `n` operators with the threshold `threshold` of the request.
-    fn dkg_shape(n: usize, threshold: Option<usize>, ranges: &Ranges, dirs: &[TempDir]) -> [u8; 32] {
+    fn dkg_shape(n: usize, threshold: Option<usize>, ranges: &Ranges, dirs: &[TempDir]) -> PublicKey {
         let networks = net::memory(n);
         let keys: Vec<Vec<u8>> = thread::scope(|s| {
             let handles: Vec<_> = networks
@@ -443,7 +451,7 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert!(keys.iter().all(|key| *key == keys[0]));
-        keys[0][..32].try_into().unwrap()
+        keys[0][..wots::PUB_KEY_SIZE].try_into().unwrap()
     }
 
     /// Exports the key share of each directory to `keystore.json` and `cache.ssz` beside it, and loads it back.
@@ -469,7 +477,7 @@ mod tests {
             .collect()
     }
 
-    fn verifies(public_key: &[u8; 32], root: &[u8; 32], signature: &Signature) -> bool {
+    fn verifies(public_key: &PublicKey, root: &Message, signature: &Signature) -> bool {
         let public_key = lean_xmss::LeanXmssPublicKey::from_bytes(public_key);
         lean_xmss::verify(&public_key, root, &lean_xmss::LeanXmssSignature::from_bytes(signature))
     }
@@ -485,7 +493,7 @@ mod tests {
         );
         let signers = signers(keys, &dirs, TIMEOUT);
         for leaf in [0, 1, 7] {
-            let root = [leaf as u8 + 1; 32];
+            let root = [leaf as u8 + 1; wots::MESSAGE_LEN];
             let signatures: Vec<Signature> = [[0, 1], [0, 2], [1, 2]]
                 .iter()
                 .map(|quorum| {
@@ -493,7 +501,7 @@ mod tests {
                     let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
                     assert_eq!(signature[..4], leaf.to_le_bytes());
                     assert!(verifies(&public_key, &root, &signature));
-                    assert!(!verifies(&public_key, &[0; 32], &signature));
+                    assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
                     signature
                 })
                 .collect();
@@ -523,14 +531,14 @@ mod tests {
         let signers = signers(keys, &dirs, TIMEOUT);
         let leaves = [3, (1 << 24) + 107, 1 << 30];
         for (leaf, quorum) in leaves.into_iter().zip(quorums.iter().cycle()) {
-            let root = [leaf as u8 ^ 0x77; 32];
+            let root = [leaf as u8 ^ 0x77; wots::MESSAGE_LEN];
             let signature = signers[quorum[0]]
                 .submit_with_quorum(leaf, root, quorum)
                 .wait()
                 .unwrap();
             assert_eq!(signature[..4], leaf.to_le_bytes());
             assert!(verifies(&public_key, &root, &signature));
-            assert!(!verifies(&public_key, &[0; 32], &signature));
+            assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
         }
         for gap in [
             8,
@@ -540,7 +548,7 @@ mod tests {
             (1 << 30) + 8,
             u32::MAX,
         ] {
-            let refused = signers[0].sign(gap, [1; 32]).unwrap_err();
+            let refused = signers[0].sign(gap, [1; wots::MESSAGE_LEN]).unwrap_err();
             assert_eq!(refused, SignError::Refused(format!("leaf {gap} has no key")));
         }
     }
@@ -555,40 +563,18 @@ mod tests {
         a_dkg_of_several_ranges_signs_in_each_range_and_refuses_the_gaps(4, 3, &[&[0, 1, 2], &[1, 2, 3], &[0, 2, 3]]);
     }
 
-    /// The keystores and caches of the charon spike, written before the ranges with `"leaves": 16` and the 40-byte
-    /// cache header, still load as the prefix of 16 leaves.
-    #[test]
-    fn the_keystores_and_caches_of_the_charon_spike_from_before_the_ranges_load_as_a_prefix() {
-        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/charon-spike/testdata");
-        for (dir, n) in [(testdata.clone(), 3), (testdata.join("3of4"), 4)] {
-            let pubkey = std::fs::read_to_string(dir.join("pubkey.hex")).unwrap();
-            for id in [0, n - 1] {
-                let keystore = Keystore::read(&dir.join(format!("keystore-{id}.json"))).unwrap();
-                assert_eq!(keystore.leaves, crate::keystore::Leaves::Count(16));
-                let key = KeyShare::from_keystore(&keystore, "pqspike", &dir.join("cache.ssz")).unwrap();
-                assert_eq!(
-                    (key.id(), key.operators(), key.ranges()),
-                    (id, n, &Ranges::prefix(16).unwrap())
-                );
-                assert_eq!(hex::encode(key.public_key()), pubkey.trim());
-                // The path of a leaf folds to the root of the public key, as the cache rebuilt it.
-                let PublicTree::Cache(cache) = &key.tree else {
-                    unreachable!()
-                };
-                assert_eq!(cache.path(15).len(), 16 * 32);
-            }
-        }
-    }
-
     #[test]
     fn a_dkg_at_3_of_5_exports_and_signs_with_two_quorums() {
         let dirs = temp_dirs(5);
         let public_key = dkg(3, &dirs);
         let signers = signers(export_and_load(&dirs), &dirs, TIMEOUT);
-        let signature = signers[4].sign(2, [5; 32]).unwrap();
-        assert!(verifies(&public_key, &[5; 32], &signature));
-        let signature = signers[1].submit_with_quorum(3, [6; 32], &[1, 3, 4]).wait().unwrap();
-        assert!(verifies(&public_key, &[6; 32], &signature));
+        let signature = signers[4].sign(2, [5; wots::MESSAGE_LEN]).unwrap();
+        assert!(verifies(&public_key, &[5; wots::MESSAGE_LEN], &signature));
+        let signature = signers[1]
+            .submit_with_quorum(3, [6; wots::MESSAGE_LEN], &[1, 3, 4])
+            .wait()
+            .unwrap();
+        assert!(verifies(&public_key, &[6; wots::MESSAGE_LEN], &signature));
     }
 
     #[test]
@@ -613,12 +599,12 @@ mod tests {
             );
             // The secret is the operator file of 3 signing seeds and 4 pair keys, and the VRF seed: no MPC key.
             let secret = keystore.decrypt(PASSWORD).unwrap();
-            assert_eq!(secret.operator.len(), 3 + 16 + 32 * (3 + 4));
+            assert_eq!(secret.operator.len(), 3 + wots::N + 32 * (3 + 4));
         }
         let signers = signers(keys, &dirs, TIMEOUT);
         let quorums: Vec<Vec<usize>> = (0..4).map(|out| (0..4).filter(|&i| i != out).collect()).collect();
         for leaf in [0, 5, 9, 15] {
-            let root = [leaf as u8 + 1; 32];
+            let root = [leaf as u8 + 1; wots::MESSAGE_LEN];
             let signatures: Vec<Signature> = quorums
                 .iter()
                 .map(|quorum| {
@@ -626,7 +612,7 @@ mod tests {
                     let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
                     assert_eq!(signature[..4], leaf.to_le_bytes());
                     assert!(verifies(&public_key, &root, &signature));
-                    assert!(!verifies(&public_key, &[0; 32], &signature));
+                    assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
                     signature
                 })
                 .collect();
@@ -654,20 +640,23 @@ mod tests {
         };
         let peers = [signer(1), signer(2)];
         let first = signer(0);
-        let signature = first.sign(3, [0xa; 32]).unwrap();
-        assert!(verifies(&public_key, &[0xa; 32], &signature));
+        let signature = first.sign(3, [0xa; wots::MESSAGE_LEN]).unwrap();
+        assert!(verifies(&public_key, &[0xa; wots::MESSAGE_LEN], &signature));
         drop(first);
         let again = signer(0);
         let refused = SignError::Refused("leaf 3 holds the acknowledgement of another root".into());
-        assert_eq!(again.sign(3, [0xb; 32]), Err(refused.clone()));
+        assert_eq!(again.sign(3, [0xb; wots::MESSAGE_LEN]), Err(refused.clone()));
         // The same root again gives the same signature, and the peers refuse the other root too.
-        assert_eq!(again.sign(3, [0xa; 32]), Ok(signature));
-        assert_eq!(peers[0].sign(3, [0xb; 32]), Err(refused.clone()));
-        assert_eq!(peers[1].submit_with_quorum(3, [0xb; 32], &[0, 2]).wait(), Err(refused));
+        assert_eq!(again.sign(3, [0xa; wots::MESSAGE_LEN]), Ok(signature));
+        assert_eq!(peers[0].sign(3, [0xb; wots::MESSAGE_LEN]), Err(refused.clone()));
+        assert_eq!(
+            peers[1].submit_with_quorum(3, [0xb; wots::MESSAGE_LEN], &[0, 2]).wait(),
+            Err(refused)
+        );
         // A leaf beyond the keys and a quorum without the operator are refused at once.
         let beyond = SignError::Refused("leaf 8 has no key".into());
-        assert_eq!(again.sign(8, [0xa; 32]), Err(beyond));
-        let outside = again.submit_with_quorum(4, [0xa; 32], &[1, 2]).wait();
+        assert_eq!(again.sign(8, [0xa; wots::MESSAGE_LEN]), Err(beyond));
+        let outside = again.submit_with_quorum(4, [0xa; wots::MESSAGE_LEN], &[1, 2]).wait();
         let outside_error = "operator 0 receives the request, so it must be in the quorum";
         assert_eq!(outside, Err(SignError::Refused(outside_error.into())));
     }
@@ -691,7 +680,7 @@ mod tests {
         // With operator 2 in the quorum, and also without it: the acknowledgements need all operators.
         for (leaf, quorum) in [(0, [0, 2]), (1, [0, 1])] {
             let started = Instant::now();
-            let ticket = signers[0].submit_with_quorum(leaf, [1; 32], &quorum);
+            let ticket = signers[0].submit_with_quorum(leaf, [1; wots::MESSAGE_LEN], &quorum);
             assert_eq!(ticket.poll(), None);
             assert_eq!(ticket.wait(), Err(SignError::Timeout));
             let elapsed = started.elapsed();
@@ -744,21 +733,23 @@ mod tests {
         // Operator 3 takes the request: its default quorum skips the silent operator 4 for operators 0 and 1.
         for (signer, leaf) in [(0, 0), (3, 1)] {
             let started = Instant::now();
-            let signature = signers[signer].sign(leaf, [leaf as u8 + 7; 32]).unwrap();
-            assert!(verifies(&public_key, &[leaf as u8 + 7; 32], &signature));
+            let signature = signers[signer].sign(leaf, [leaf as u8 + 7; wots::MESSAGE_LEN]).unwrap();
+            assert!(verifies(&public_key, &[leaf as u8 + 7; wots::MESSAGE_LEN], &signature));
             assert!(started.elapsed() < TIMEOUT);
         }
         // A quorum that names the silent operator still waits for it.
         let (short, _short_dirs) = with_silent(5, 3, 1, Duration::from_secs(1), None);
         assert_eq!(
-            short[0].submit_with_quorum(2, [1; 32], &[0, 1, 4]).wait(),
+            short[0]
+                .submit_with_quorum(2, [1; wots::MESSAGE_LEN], &[0, 1, 4])
+                .wait(),
             Err(SignError::Timeout)
         );
         // With two silent operators, Q = 4 acknowledgements cannot come.
         let timeout = Duration::from_secs(1);
         let (signers, _two_dirs) = with_silent(5, 3, 2, timeout, None);
         let started = Instant::now();
-        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        assert_eq!(signers[0].sign(0, [1; wots::MESSAGE_LEN]), Err(SignError::Timeout));
         assert!((timeout..timeout * 5).contains(&started.elapsed()));
     }
 
@@ -766,14 +757,14 @@ mod tests {
     fn at_3_of_4_one_silent_operator_times_out_with_the_default_quorum_and_signs_with_an_ack_quorum_of_3() {
         let timeout = Duration::from_secs(1);
         let (signers, _dirs) = with_silent(4, 3, 1, timeout, None);
-        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        assert_eq!(signers[0].sign(0, [1; wots::MESSAGE_LEN]), Err(SignError::Timeout));
         let checked = serve::ack_quorum(4, 3, Some(3)).unwrap();
         assert_eq!(checked.tolerance, 1);
         assert!(checked.warning.unwrap().contains("stops only 1 equivocating operators"));
         let (signers, _live_dirs) = with_silent(4, 3, 1, TIMEOUT, Some(3));
         let public_key = signers[1].public_key();
-        let signature = signers[1].sign(5, [2; 32]).unwrap();
-        assert!(verifies(&public_key, &[2; 32], &signature));
+        let signature = signers[1].sign(5, [2; wots::MESSAGE_LEN]).unwrap();
+        assert!(verifies(&public_key, &[2; wots::MESSAGE_LEN], &signature));
     }
 
     #[test]
@@ -794,7 +785,7 @@ mod tests {
         let public_key = keys[0].public_key();
         let signers = signers(keys, &dirs, TIMEOUT);
         for leaf in 0..8 {
-            let root = [leaf as u8 + 0x40; 32];
+            let root = [leaf as u8 + 0x40; wots::MESSAGE_LEN];
             // Each operator starts its own acknowledgements and signing, with its default quorum.
             let tickets: Vec<Ticket> = signers.iter().map(|signer| signer.submit(leaf, root)).collect();
             let signatures: Vec<Signature> = tickets.into_iter().map(|ticket| ticket.wait().unwrap()).collect();
@@ -854,14 +845,14 @@ mod tests {
     fn the_debug_of_an_operator_and_of_a_secret_shows_no_key_byte() {
         let operator = Operator {
             id: 1,
-            public_parameter: [7; 16],
+            public_parameter: [7; wots::N],
             sk: vec![[0xab; 32]; 2],
             k_ij: vec![[0xcd; 32]; 3],
         };
         let debug = format!("{operator:?}");
         assert_eq!(
             debug,
-            "Operator { id: 1, public_parameter: \"07070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
+            "Operator { id: 1, public_parameter: \"070707070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
              redacted keys] }"
         );
         let secret = crate::keystore::Secret {
@@ -871,7 +862,7 @@ mod tests {
         let debug = format!("{secret:?}");
         assert_eq!(
             debug,
-            "Secret { operator: [178 redacted bytes], vrf_seed: Some(\"[redacted]\") }"
+            "Secret { operator: [180 redacted bytes], vrf_seed: Some(\"[redacted]\") }"
         );
     }
 
@@ -896,12 +887,12 @@ mod tests {
         let another = Some("the cache is of another key".to_string());
         assert_eq!(load(&|k| k.pubkey.replace_range(..2, "00")), another);
         assert_eq!(
-            load(&|k| k.leaves = Leaves::Count(16)),
+            load(&|k| k.leaves = Leaves(vec![LeafRange { first: 0, last: 15 }])),
             Some("the cache has the leaves [0, 7], the keystore [0, 15]".into())
         );
         let no_seed = Some("the keystore has a vrf_root and no VRF seed".to_string());
         assert_eq!(
-            load(&|k| (k.vrf_root, k.vrf_slots) = (Some(hex::encode([1; 32])), Some(4))),
+            load(&|k| (k.vrf_root, k.vrf_slots) = (Some(hex::encode([1; lean_vrf::VRF_VALUE_LEN])), Some(4))),
             no_seed
         );
         let wrong = Some("the password is wrong or the keystore is damaged".to_string());

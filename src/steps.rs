@@ -2,7 +2,7 @@
 //! transport and its own agreement, such as the consensus of a DV client, drives the rounds.
 //!
 //! - Round 1 opens `ρ_e = F(A_rnd(e))`. Its part does not depend on the message: its masks take the tag
-//!   [`MASK_ROUND1`] and a context of 32 bytes that the caller chooses, in place of the message. A caller binds the
+//!   [`MASK_ROUND1`] and a context of [`ROUND1_CONTEXT_LEN`] bytes that the caller chooses, in place of the message. A caller binds the
 //!   context to the agreement step that releases the part, as a consensus instance and round, so that parts of two
 //!   steps do not combine.
 //! - [`Signer::combine_round1`] checks the combined value against the commitment `c_e` of the key.
@@ -40,7 +40,9 @@ use crate::keystore::Keystore;
 use crate::prawns::{self, MASK, MASK_ROUND1};
 use crate::ranges::Ranges;
 use crate::signer::{KeyShare, PublicTree, Signature};
-use crate::wots::{self, Digest, Message, V, prf_address, randomizer_address, xor};
+use crate::wots::{
+    self, Digest, MESSAGE_LEN, Message, N, PrfInput, PublicKey, Randomizer, V, prf_address, randomizer_address, xor,
+};
 
 /// The error of a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +69,11 @@ impl std::fmt::Display for StepError {
 impl std::error::Error for StepError {}
 
 /// The randomizer and the chain positions of a `(leaf, root)`.
-type Grind = ([u8; 16], [usize; V]);
+type Grind = (Randomizer, [usize; V]);
+
+/// The bytes of the context of a round-1 part. The masks take it padded with zeros to [`MESSAGE_LEN`] bytes, so the
+/// mask inputs of both rounds have one length, under two tags.
+pub const ROUND1_CONTEXT_LEN: usize = 32;
 
 /// The searches that the cache keeps at most, a bound on its memory.
 const GRINDS: usize = 1024;
@@ -79,7 +85,7 @@ struct Grinds(Mutex<HashMap<(u32, Message), Grind>>);
 /// The public side of the steps of a key: what combining reads. It holds no secret.
 #[derive(Clone, Copy)]
 pub(crate) struct Public<'a> {
-    public_key: [u8; 32],
+    public_key: PublicKey,
     threshold: usize,
     operators: usize,
     tree: &'a PublicTree,
@@ -109,9 +115,9 @@ impl Public<'_> {
         }
     }
 
-    /// The parameter `P` of the key, the second half of the public key.
-    fn parameter(&self) -> [u8; 16] {
-        self.public_key[16..].try_into().unwrap()
+    /// The parameter `P` of the key, the second part of the public key.
+    fn parameter(&self) -> Digest {
+        wots::pk_parameter(&self.public_key)
     }
 
     /// Fails unless `rho` is the value of the commitment `c_e` of `leaf`.
@@ -130,7 +136,8 @@ impl Public<'_> {
         if let Some(grind) = self.grinds.0.lock().unwrap().get(&(leaf, *root)) {
             return Ok(*grind);
         }
-        let grind = wots::grind(&self.parameter(), rho, leaf, root).map_err(StepError::Failed)?;
+        let root_of_key = wots::pk_root(&self.public_key);
+        let grind = wots::grind(&self.parameter(), &root_of_key, rho, leaf, root).map_err(StepError::Failed)?;
         let mut grinds = self.grinds.0.lock().unwrap();
         if grinds.len() >= GRINDS {
             grinds.clear();
@@ -145,7 +152,7 @@ impl Public<'_> {
         if shares.len() != quorum.len() {
             return Err(StepError::Invalid("one share for each quorum member".into()));
         }
-        let rho = shares.iter().fold([0; 16], |rho, share| xor(rho, *share));
+        let rho = shares.iter().fold([0; N], |rho, share| xor(rho, *share));
         self.check_rho(leaf, &rho)?;
         Ok(rho)
     }
@@ -167,18 +174,18 @@ impl Public<'_> {
         self.check_rho(leaf, rho)?;
         let (randomizer, digits) = self.grind(leaf, root, rho)?;
         let count = digits.iter().filter(|&&digit| digit < 3).count();
-        if let Some(k) = shares.iter().position(|share| share.len() != 16 * count) {
+        if let Some(k) = shares.iter().position(|share| share.len() != N * count) {
             return Err(StepError::Invalid(format!(
                 "the share of operator {} has {} bytes, not {}",
                 quorum[k],
                 shares[k].len(),
-                16 * count
+                N * count
             )));
         }
         let cpk = self.tree.cpk(leaf);
         let mut opened = (0..count).map(|k| {
-            shares.iter().fold([0; 16], |value, share| {
-                xor(value, share[16 * k..16 * k + 16].try_into().unwrap())
+            shares.iter().fold([0; N], |value, share| {
+                xor(value, share[N * k..N * k + N].try_into().unwrap())
             })
         });
         // As in `prawns::sign`: position 3 is the public chain end, position 0 is `F(X_0)` itself, and positions 1 and
@@ -211,7 +218,7 @@ impl Public<'_> {
 /// from it in any field, before they read the cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
-    pub public_key: [u8; 32],
+    pub public_key: PublicKey,
     pub cache_checksum: [u8; 32],
     pub threshold: usize,
     pub operators: usize,
@@ -222,7 +229,7 @@ impl Pin {
     /// Fails unless the clear fields of a keystore are the pinned ones.
     fn check(
         &self,
-        public_key: &[u8; 32],
+        public_key: &PublicKey,
         cache_checksum: &[u8; 32],
         threshold: u32,
         operators: u32,
@@ -249,7 +256,7 @@ impl Pin {
 /// `ρ_e`, combines the parts of both rounds of any quorum and verifies the signature, as [`Signer`] does, and holds no
 /// key share.
 pub struct Combiner {
-    public_key: [u8; 32],
+    public_key: PublicKey,
     threshold: usize,
     operators: usize,
     tree: PublicTree,
@@ -322,7 +329,7 @@ impl Combiner {
     }
 
     /// The group public key `root || P`.
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> PublicKey {
         self.public_key
     }
 
@@ -452,7 +459,7 @@ impl Signer {
     }
 
     /// The chain addresses that round 2 opens: position `digits[l]` of each chain `l` below position 3.
-    fn round2_inputs(leaf: u32, digits: &[usize; V]) -> Vec<Digest> {
+    fn round2_inputs(leaf: u32, digits: &[usize; V]) -> Vec<PrfInput> {
         (0..V)
             .filter(|&chain| digits[chain] < 3)
             .map(|chain| prf_address(leaf, chain, digits[chain]))
@@ -462,13 +469,20 @@ impl Signer {
     /// The round-1 part of this operator for `ρ_e` in `quorum`, under the masks of `context`. It does not depend on
     /// the message and writes no record, but it refuses what the leaf guard closes: a range that awaits its recovery
     /// fence, and a leaf below the window of its range.
-    pub fn round1_share(&self, leaf: u32, quorum: &[usize], context: &[u8; 32]) -> Result<Digest, StepError> {
+    pub fn round1_share(
+        &self,
+        leaf: u32,
+        quorum: &[usize],
+        context: &[u8; ROUND1_CONTEXT_LEN],
+    ) -> Result<Digest, StepError> {
         let quorum = self.member_quorum(quorum)?;
         self.public().leaf(leaf)?;
         self.guard.check_open(leaf).map_err(StepError::Refused)?;
         let (group, operator) = (&self.key.group, &self.key.operator);
-        let x = randomizer_address(leaf, 0);
-        Ok(prawns::eval_masked(group, operator, &quorum, &[x], MASK_ROUND1, context)[0])
+        let x = randomizer_address(leaf);
+        let mut padded = [0; MESSAGE_LEN];
+        padded[..ROUND1_CONTEXT_LEN].copy_from_slice(context);
+        Ok(prawns::eval_masked(group, operator, &quorum, &[x], MASK_ROUND1, &padded)[0])
     }
 
     /// `ρ_e` from the round-1 parts of `quorum`, in the order of `quorum`, checked against `c_e`. An operator outside
@@ -477,7 +491,7 @@ impl Signer {
         self.public().combine_round1(leaf, quorum, shares)
     }
 
-    /// The round-2 part of this operator for `root` at `leaf` in `quorum`, 16 bytes for each chain below position 3.
+    /// The round-2 part of this operator for `root` at `leaf` in `quorum`, `N` bytes for each chain below position 3.
     /// It checks `rho` against `c_e`, and records `root` at `leaf` before it computes a part: it refuses a leaf that
     /// holds another root. The record is written once for each `(leaf, root)`, whatever the quorum.
     pub fn round2_shares(
@@ -601,7 +615,7 @@ pub(crate) mod tests {
 
     /// The signature of `root` at `leaf` by the steps of `quorum`, as one combiner would run them.
     fn step_sign(signers: &[Signer], leaf: u32, root: &Message, quorum: &[usize]) -> Result<Signature, StepError> {
-        let context = [7; 32];
+        let context = [7; ROUND1_CONTEXT_LEN];
         let round1: Vec<Digest> = quorum
             .iter()
             .map(|&j| signers[j].round1_share(leaf, quorum, &context))
@@ -637,10 +651,10 @@ pub(crate) mod tests {
                 .collect();
             let public_key = signers[0].key().public_key();
             for (leaf, quorum) in [0, 3, 7].into_iter().zip(quorums(n, t)) {
-                let root = [leaf as u8 + 0x21; 32];
+                let root = [leaf as u8 + 0x21; MESSAGE_LEN];
                 let signature = step_sign(&signers, leaf, &root, &quorum).unwrap();
                 assert!(wots::verify(&public_key, &root, &signature));
-                assert!(!wots::verify(&public_key, &[0; 32], &signature));
+                assert!(!wots::verify(&public_key, &[0; MESSAGE_LEN], &signature));
                 let expected = networked[quorum[0]]
                     .submit_with_quorum(leaf, root, &quorum)
                     .wait()
@@ -654,7 +668,7 @@ pub(crate) mod tests {
     fn every_quorum_gives_one_signature_and_an_operator_outside_combines_it() {
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
-        let (leaf, root) = (5, [9; 32]);
+        let (leaf, root) = (5, [9; MESSAGE_LEN]);
         let all = quorums(5, 3);
         let signatures: Vec<Signature> = all
             .iter()
@@ -665,7 +679,11 @@ pub(crate) mod tests {
         let quorum = [0, 1, 2];
         let round1: Vec<Digest> = quorum
             .iter()
-            .map(|&j| signers[j].round1_share(leaf, &quorum, &[1; 32]).unwrap())
+            .map(|&j| {
+                signers[j]
+                    .round1_share(leaf, &quorum, &[1; ROUND1_CONTEXT_LEN])
+                    .unwrap()
+            })
             .collect();
         let rho = signers[4].combine_round1(leaf, &quorum, &round1).unwrap();
         let round2: Vec<Vec<u8>> = quorum
@@ -684,13 +702,13 @@ pub(crate) mod tests {
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
         let (leaf, quorum) = (2, [0, 2, 4]);
-        let parts = |context: [u8; 32]| -> Vec<Digest> {
+        let parts = |context: [u8; ROUND1_CONTEXT_LEN]| -> Vec<Digest> {
             quorum
                 .iter()
                 .map(|&j| signers[j].round1_share(leaf, &quorum, &context).unwrap())
                 .collect()
         };
-        let (a, b) = (parts([1; 32]), parts([2; 32]));
+        let (a, b) = (parts([1; ROUND1_CONTEXT_LEN]), parts([2; ROUND1_CONTEXT_LEN]));
         assert!(signers[1].combine_round1(leaf, &quorum, &a).is_ok());
         assert_eq!(
             signers[1].combine_round1(leaf, &quorum, &b),
@@ -702,25 +720,31 @@ pub(crate) mod tests {
         ));
         assert_eq!(signers[1].combine_round1(leaf, &quorum, &mixed), mismatch);
         // The part of operator 0 for another quorum does not combine with the parts for `quorum`.
-        let other = signers[0].round1_share(leaf, &[0, 1, 2], &[1; 32]).unwrap();
+        let other = signers[0]
+            .round1_share(leaf, &[0, 1, 2], &[1; ROUND1_CONTEXT_LEN])
+            .unwrap();
         assert_eq!(signers[1].combine_round1(leaf, &quorum, &[other, a[1], a[2]]), mismatch);
         // A round-1 part is not the round-2 style part of the same input, which the masks of the message take.
-        let x = randomizer_address(leaf, 0);
+        let x = randomizer_address(leaf);
         let key = signers[0].key();
-        let round2_style = prawns::eval(&key.group, &key.operator, &quorum, &[x], &[1; 32])[0];
+        let round2_style = prawns::eval(&key.group, &key.operator, &quorum, &[x], &[1; MESSAGE_LEN])[0];
         assert_ne!(round2_style, a[0]);
     }
 
     #[test]
     fn an_operator_that_signed_a_root_at_a_leaf_refuses_another_root_there_after_a_restart() {
         let dirs = dealt(2);
-        let (leaf, quorum, a, b) = (4, [0, 1], [0xa; 32], [0xb; 32]);
+        let (leaf, quorum, a, b) = (4, [0, 1], [0xa; MESSAGE_LEN], [0xb; MESSAGE_LEN]);
         let signers = steps(&dirs, "records");
         let signature = step_sign(&signers, leaf, &a, &quorum).unwrap();
         let rho = {
             let parts: Vec<Digest> = quorum
                 .iter()
-                .map(|&j| signers[j].round1_share(leaf, &quorum, &[0; 32]).unwrap())
+                .map(|&j| {
+                    signers[j]
+                        .round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN])
+                        .unwrap()
+                })
                 .collect();
             signers[0].combine_round1(leaf, &quorum, &parts).unwrap()
         };
@@ -734,7 +758,7 @@ pub(crate) mod tests {
         assert!(again[2].round2_shares(leaf, &b, &[1, 2], &rho).is_ok());
         assert_eq!(step_sign(&again, leaf, &a, &quorum), Ok(signature));
         // A wrong `rho`, a leaf with no key and a quorum without the operator are refused before any record.
-        let wrong = xor(rho, [1; 16]);
+        let wrong = xor(rho, [1; N]);
         assert!(matches!(
             again[0].round2_shares(6, &b, &quorum, &wrong),
             Err(StepError::Failed(_))
@@ -745,11 +769,11 @@ pub(crate) mod tests {
             Err(StepError::Refused("leaf 8 has no key".into()))
         );
         assert_eq!(
-            again[0].round1_share(1, &[1, 2], &[0; 32]),
+            again[0].round1_share(1, &[1, 2], &[0; ROUND1_CONTEXT_LEN]),
             Err(StepError::Refused("operator 0 is not in the quorum".into()))
         );
         assert!(matches!(
-            again[0].round1_share(1, &[0, 0], &[0; 32]),
+            again[0].round1_share(1, &[0, 0], &[0; ROUND1_CONTEXT_LEN]),
             Err(StepError::Invalid(_))
         ));
     }
@@ -757,7 +781,7 @@ pub(crate) mod tests {
     #[test]
     fn a_signer_opens_its_records_only_in_the_mode_that_fits_them() {
         let dirs = dealt(2);
-        let (leaf, quorum, root) = (5, [0, 1], [0x55; 32]);
+        let (leaf, quorum, root) = (5, [0, 1], [0x55; MESSAGE_LEN]);
         // A resume before any provision, or after a wipe, refuses: missing records never enable signing.
         let key = || KeyShare::from_prawns(&dirs[0]).unwrap();
         let records = dirs[0].join("records");
@@ -795,7 +819,14 @@ pub(crate) mod tests {
             Err(StepError::Refused(reason)) => reason,
             other => panic!("{other:?}"),
         };
-        assert!(refused(signers[0].round1_share(leaf, &quorum, &[0; 32]).map(|_| ())).contains("recovery fence"));
+        assert!(
+            refused(
+                signers[0]
+                    .round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN])
+                    .map(|_| ())
+            )
+            .contains("recovery fence")
+        );
         let rho = {
             // The value of rho from operators that kept their records, as a peer would send it.
             let fresh: Vec<Signer> = dirs
@@ -806,7 +837,7 @@ pub(crate) mod tests {
                 .collect();
             let parts: Vec<Digest> = quorum
                 .iter()
-                .map(|&j| fresh[j].round1_share(leaf, &quorum, &[0; 32]).unwrap())
+                .map(|&j| fresh[j].round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN]).unwrap())
                 .collect();
             fresh[0].combine_round1(leaf, &quorum, &parts).unwrap()
         };
@@ -814,7 +845,14 @@ pub(crate) mod tests {
         for signer in &signers {
             signer.guard().raise_floor(leaf + 1).unwrap();
         }
-        assert!(refused(signers[0].round1_share(leaf, &quorum, &[0; 32]).map(|_| ())).contains("below the window"));
+        assert!(
+            refused(
+                signers[0]
+                    .round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN])
+                    .map(|_| ())
+            )
+            .contains("below the window")
+        );
         assert!(refused(signers[0].round2_shares(leaf, &root, &quorum, &rho).map(|_| ())).contains("below the window"));
         let after = step_sign(&signers, leaf + 1, &root, &quorum).unwrap();
         assert_ne!(after, signature);
@@ -830,11 +868,11 @@ pub(crate) mod tests {
         use crate::node::store::io_counts;
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
-        let (leaf, root) = (6, [0x66; 32]);
+        let (leaf, root) = (6, [0x66; MESSAGE_LEN]);
         let rho = |quorum: &[usize]| {
             let parts: Vec<Digest> = quorum
                 .iter()
-                .map(|&j| signers[j].round1_share(leaf, quorum, &[3; 32]).unwrap())
+                .map(|&j| signers[j].round1_share(leaf, quorum, &[3; ROUND1_CONTEXT_LEN]).unwrap())
                 .collect();
             signers[0].combine_round1(leaf, quorum, &parts).unwrap()
         };
@@ -859,7 +897,7 @@ pub(crate) mod tests {
         let after = io_counts::get();
         assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
         // Another root at the leaf is still refused, with no write.
-        let refused = signers[0].round2_shares(leaf, &[0x67; 32], &[0, 1, 2], &rho(&[0, 1, 2]));
+        let refused = signers[0].round2_shares(leaf, &[0x67; MESSAGE_LEN], &[0, 1, 2], &rho(&[0, 1, 2]));
         assert!(matches!(refused, Err(StepError::Refused(_))));
         assert_eq!(io_counts::get(), after);
     }
@@ -910,10 +948,14 @@ pub(crate) mod tests {
                 );
             }
             for (leaf, quorum) in cases {
-                let root = [leaf as u8 ^ 0x3c; 32];
+                let root = [leaf as u8 ^ 0x3c; MESSAGE_LEN];
                 let round1: Vec<Digest> = quorum
                     .iter()
-                    .map(|&j| signers[j].round1_share(leaf, &quorum, &[5; 32]).unwrap())
+                    .map(|&j| {
+                        signers[j]
+                            .round1_share(leaf, &quorum, &[5; ROUND1_CONTEXT_LEN])
+                            .unwrap()
+                    })
                     .collect();
                 let rho = signers[quorum[0]].combine_round1(leaf, &quorum, &round1).unwrap();
                 let round2: Vec<Vec<u8>> = quorum
@@ -946,19 +988,19 @@ pub(crate) mod tests {
         let mismatch = Err(StepError::Failed(
             "the randomizer value does not match its commitment".into(),
         ));
-        assert_eq!(combiner.check_rho(3, &[0; 16]), mismatch);
+        assert_eq!(combiner.check_rho(3, &[0; N]), mismatch);
         assert_eq!(
             combiner
-                .combine_round1(3, &[0, 1, 2], &[[1; 16], [2; 16], [4; 16]])
+                .combine_round1(3, &[0, 1, 2], &[[1; N], [2; N], [4; N]])
                 .map(|_| ()),
             mismatch
         );
         assert_eq!(
-            combiner.check_rho(8, &[0; 16]),
+            combiner.check_rho(8, &[0; N]),
             Err(StepError::Refused("leaf 8 has no key".into()))
         );
         assert!(matches!(
-            combiner.combine_round1(3, &[0, 1], &[[0; 16], [0; 16]]),
+            combiner.combine_round1(3, &[0, 1], &[[0; N], [0; N]]),
             Err(StepError::Invalid(_))
         ));
         // A cache with one byte changed, the cache of another key, another scheme and leaves that are not the cache's.
@@ -971,7 +1013,13 @@ pub(crate) mod tests {
         let other = exported(&dealt_shape(4, 3));
         assert!(Combiner::open(keystore, &other[0].1).is_err());
         let json = std::fs::read_to_string(keystore).unwrap();
-        assert!(Combiner::from_json(&json.replace("\"tlxmss\"", "\"leanxmss\""), cache).is_err());
+        assert!(
+            Combiner::from_json(
+                &json.replace(&format!("\"{}\"", crate::keystore::SCHEME), "\"leanxmss\""),
+                cache
+            )
+            .is_err()
+        );
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
         value["leaves"] = serde_json::json!([{"first": 0, "last": 3}]);
         assert!(Combiner::from_json(&value.to_string(), cache).is_err());
@@ -1063,7 +1111,7 @@ pub(crate) mod tests {
             for leaf in 0..8 {
                 let signers = &signers;
                 s.spawn(move || {
-                    let root = [leaf as u8; 32];
+                    let root = [leaf as u8; MESSAGE_LEN];
                     let signature = step_sign(signers, leaf, &root, &[0, 2]).unwrap();
                     assert!(wots::verify(&public_key, &root, &signature));
                 });

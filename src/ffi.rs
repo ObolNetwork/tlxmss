@@ -24,7 +24,8 @@ use crate::steps::{Combiner, Mode, Pin, Public, Signer, StepError};
 
 pub mod dkg;
 use crate::ranges::Ranges;
-use crate::wots::{self, Digest};
+use crate::steps::ROUND1_CONTEXT_LEN;
+use crate::wots::{self, Digest, MESSAGE_LEN, N, PUB_KEY_SIZE};
 
 pub const OK: i32 = 0;
 /// A null pointer, a path or password that is not UTF-8, or an argument that [`StepError::Invalid`] rejects.
@@ -251,7 +252,7 @@ pub unsafe extern "C" fn tlxmss_signer_info(
                 *threshold = key.threshold() as u32;
                 *operators = key.operators() as u32;
                 *leaves = key.leaves() as u32;
-                out(public_key, 32, "public_key")?.copy_from_slice(&key.public_key());
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&key.public_key());
                 Ok(())
             })
         })
@@ -269,7 +270,7 @@ pub struct TlxmssRange {
 /// The fields of a key that the operator-signed cluster lock pins, as `include/tlxmss.h` declares it.
 #[repr(C)]
 pub struct TlxmssPin {
-    pub public_key: [u8; 32],
+    pub public_key: [u8; PUB_KEY_SIZE],
     pub cache_sha256: [u8; 32],
     pub threshold: u32,
     pub operators: u32,
@@ -418,9 +419,12 @@ pub unsafe extern "C" fn tlxmss_round1_share(
     unsafe {
         call(err, err_len, || {
             with_signer(signer, |signer| {
-                let (quorum, context) = (quorum(quorum_ids, quorum_len)?, array::<32>(context, "context")?);
+                let (quorum, context) = (
+                    quorum(quorum_ids, quorum_len)?,
+                    array::<ROUND1_CONTEXT_LEN>(context, "context")?,
+                );
                 let part = signer.round1_share(leaf, &quorum, &context)?;
-                out(share, 16, "share")?.copy_from_slice(&part);
+                out(share, N, "share")?.copy_from_slice(&part);
                 Ok(())
             })
         })
@@ -468,7 +472,7 @@ pub unsafe extern "C" fn tlxmss_round2_shares(
     unsafe {
         call(err, err_len, || {
             with_signer(signer, |signer| {
-                let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
+                let (root, rho) = (array::<MESSAGE_LEN>(root, "root")?, array::<N>(rho, "rho")?);
                 let quorum = quorum(quorum_ids, quorum_len)?;
                 if share_len.is_null() {
                     return Err(invalid("share_len is null"));
@@ -554,12 +558,12 @@ unsafe fn combine_round1(
 ) -> Result<(), Error> {
     unsafe {
         let quorum = quorum(quorum_ids, quorum_len)?;
-        let shares: Vec<Digest> = bytes(shares, 16 * quorum.len(), "shares")?
-            .chunks(16)
+        let shares: Vec<Digest> = bytes(shares, N * quorum.len(), "shares")?
+            .chunks(N)
             .map(|share| share.try_into().unwrap())
             .collect();
         let value = public.combine_round1(leaf, &quorum, &shares)?;
-        out(rho, 16, "rho")?.copy_from_slice(&value);
+        out(rho, N, "rho")?.copy_from_slice(&value);
         Ok(())
     }
 }
@@ -578,7 +582,7 @@ unsafe fn combine_round2(
     signature: *mut u8,
 ) -> Result<(), Error> {
     unsafe {
-        let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
+        let (root, rho) = (array::<MESSAGE_LEN>(root, "root")?, array::<N>(rho, "rho")?);
         let quorum = quorum(quorum_ids, quorum_len)?;
         let all = bytes(shares, share_len * quorum.len(), "shares")?;
         let shares: Vec<&[u8]> = match share_len {
@@ -649,7 +653,7 @@ pub unsafe extern "C" fn tlxmss_combiner_info(
                 *threshold = combiner.threshold() as u32;
                 *operators = combiner.operators() as u32;
                 *leaves = combiner.ranges().count() as u32;
-                out(public_key, 32, "public_key")?.copy_from_slice(&combiner.public_key());
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&combiner.public_key());
                 Ok(())
             })
         })
@@ -686,7 +690,7 @@ pub unsafe extern "C" fn tlxmss_combiner_check_rho(
     unsafe {
         call(err, err_len, || {
             with_combiner(combiner, |combiner| {
-                Ok(combiner.check_rho(leaf, &array::<16>(rho, "rho")?)?)
+                Ok(combiner.check_rho(leaf, &array::<N>(rho, "rho")?)?)
             })
         })
     }
@@ -747,7 +751,7 @@ pub unsafe extern "C" fn tlxmss_combiner_combine_round2(
     }
 }
 
-/// 1 if the signature of `signature_len` bytes of the 32-byte `message` passes the leanVM verifier under the 32-byte
+/// 1 if the signature of `signature_len` bytes of the 36-byte `message` passes the leanVM verifier under the 36-byte
 /// `public_key`, else 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_verify(
@@ -758,8 +762,8 @@ pub unsafe extern "C" fn tlxmss_verify(
 ) -> i32 {
     catch_unwind(|| unsafe {
         let (Ok(public_key), Ok(message), Ok(signature)) = (
-            bytes(public_key, 32, "public_key"),
-            bytes(message, 32, "message"),
+            bytes(public_key, PUB_KEY_SIZE, "public_key"),
+            bytes(message, MESSAGE_LEN, "message"),
             bytes(signature, signature_len, "signature"),
         ) else {
             return 0;
@@ -898,7 +902,7 @@ mod tests {
             unsafe { tlxmss_signer_guard_state(pinned, 4, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
         assert_eq!((code, pending, base), (OK, 0, 5));
         unsafe { tlxmss_signer_free(pinned) };
-        let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; 32]);
+        let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; PUB_KEY_SIZE]);
         let code = unsafe {
             tlxmss_combiner_info(
                 combiners[0],
@@ -924,10 +928,10 @@ mod tests {
         };
         assert_eq!((code, len, ranges[0]), (OK, 1, TlxmssRange { first: 0, last: 7 }));
 
-        let (leaf, root, quorum, context) = (6u32, [0x42u8; 32], [0u32, 2, 3], [9u8; 32]);
+        let (leaf, root, quorum, context) = (6u32, [0x42u8; MESSAGE_LEN], [0u32, 2, 3], [9u8; ROUND1_CONTEXT_LEN]);
         let mut round1 = vec![];
         for &j in &quorum {
-            let mut share = [0u8; 16];
+            let mut share = [0u8; N];
             let code = unsafe {
                 tlxmss_round1_share(
                     signers[j as usize],
@@ -943,7 +947,7 @@ mod tests {
             assert_eq!(code, OK);
             round1.extend_from_slice(&share);
         }
-        let mut rho = [0u8; 16];
+        let mut rho = [0u8; N];
         let code = unsafe {
             tlxmss_combine_round1(
                 signers[0],
@@ -960,7 +964,7 @@ mod tests {
         let mut round2 = vec![];
         let mut share_len = 0;
         for &j in &quorum {
-            let mut share = [0u8; 1024];
+            let mut share = [0u8; N * wots::V];
             let code = unsafe {
                 tlxmss_round2_shares(
                     signers[j as usize],
@@ -997,7 +1001,7 @@ mod tests {
         };
         assert_eq!(code, OK);
         for &combiner in &combiners {
-            let mut value = [0u8; 16];
+            let mut value = [0u8; N];
             let code = unsafe {
                 tlxmss_combiner_combine_round1(
                     combiner,
@@ -1015,7 +1019,7 @@ mod tests {
                 unsafe { tlxmss_combiner_check_rho(combiner, leaf, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
                 OK
             );
-            let wrong = [0u8; 16];
+            let wrong = [0u8; N];
             assert_eq!(
                 unsafe { tlxmss_combiner_check_rho(combiner, leaf, wrong.as_ptr(), err.as_mut_ptr(), err.len()) },
                 FAILED
@@ -1107,7 +1111,8 @@ mod tests {
     }
 
     fn round1(signer: *const TlxmssSigner, leaf: u32) -> (i32, String) {
-        let (quorum, context, mut share, mut err) = ([0u32, 1, 2], [0u8; 32], [0u8; 16], [0 as c_char; 512]);
+        let (quorum, context, mut share, mut err) =
+            ([0u32, 1, 2], [0u8; ROUND1_CONTEXT_LEN], [0u8; N], [0 as c_char; 512]);
         let code = unsafe {
             tlxmss_round1_share(
                 signer,
@@ -1242,7 +1247,7 @@ mod tests {
         };
         assert_eq!(code, OK);
         unsafe { tlxmss_combiner_free(combiner) };
-        let rho = [0u8; 16];
+        let rho = [0u8; N];
         assert_eq!(
             unsafe { tlxmss_combiner_check_rho(combiner, 1, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
             INVALID

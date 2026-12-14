@@ -149,7 +149,7 @@ enum Command {
         )]
         threshold: Option<usize>,
     },
-    #[command(about = "Signs a 32-byte message at a leaf and prints the signature")]
+    #[command(about = "Signs a 36-byte message at a leaf and prints the signature")]
     Sign {
         #[arg(long, help = "The admin host:port of an operator")]
         admin: String,
@@ -160,7 +160,10 @@ enum Command {
             help = "An operator of the quorum, once for each of the t operators, the first t operators if not given"
         )]
         quorum: Vec<usize>,
-        #[arg(long, help = "The 32-byte message in hex")]
+        #[arg(
+            long,
+            help = "The 36-byte message in hex (an Ethereum signing root is 32 bytes and 4 zero bytes)"
+        )]
         msg: Hex,
     },
     #[command(about = "Verifies a signature with the unmodified leanXMSS verifier of leanVM")]
@@ -288,10 +291,10 @@ async fn main() {
                 threshold,
             };
             let reply = request(&admin, session).await;
-            if reply.len() == 64 {
-                eprintln!("vrf_root {}", hex::encode(&reply[32..]));
+            if reply.len() == tlxmss::wots::PUB_KEY_SIZE + lean_vrf::VRF_VALUE_LEN {
+                eprintln!("vrf_root {}", hex::encode(&reply[tlxmss::wots::PUB_KEY_SIZE..]));
             }
-            println!("{}", hex::encode(&reply[..32]))
+            println!("{}", hex::encode(&reply[..tlxmss::wots::PUB_KEY_SIZE]))
         }
         Command::Sign {
             admin,

@@ -1,48 +1,54 @@
 //! This module holds the public cache of a key: the rows and the commitment of each key of the tree, which all
 //! operators hold alike, in an SSZ file that a keystore names by its SHA-256.
 //!
-//! The file is the SSZ serialization of the container
+//! The file is the SSZ serialization of the container below, format v0: it changes without migration until a key runs
+//! on a public devnet, and is versioned from then on. `N = 18` and `V = 72` are the parameters of
+//! leanXMSS at leanVM bindings-v0.23.0.
 //!
 //! ```text
 //! class Range(Container):           # 16 bytes
 //!     first: uint64                 # the first leaf of the range
 //!     last: uint64                  # its last leaf, inclusive
 //!
-//! class Header(Container):          # 36 + 16 r bytes for r ranges
+//! class Header(Container):          # 102 + 16 r bytes for r ranges
+//!     scheme: ByteList[32]          # b"leanxmss-threshold-prawns-v0", keystore::SCHEME
+//!     parameter_set: ByteList[32]   # b"leanXMSS:n18:h32:w4v72T147", the signed context of leanXMSS
 //!     ranges: List[Range, 16]       # the leaves of the key, canonical (ranges::Ranges)
-//!     public_parameter: Bytes16     # P
-//!     root: Bytes16                 # the Merkle root of the tree
+//!     public_parameter: Bytes18     # P
+//!     root: Bytes18                 # the Merkle root of the tree
 //!
-//! class Key(Container):             # 3,088 bytes
-//!     rows: Vector[Vector[Bytes16, 3], 64]  # per chain y_1 ^ F(X_1), y_2 ^ F(X_2), y_3, as store::Tree holds them
-//!     commitment: Bytes16           # c_e, the commitment of F(A_rnd(e))
+//! class Key(Container):             # 3,906 bytes
+//!     rows: Vector[Vector[Bytes18, 3], 72]  # per chain y_1 ^ F(X_1), y_2 ^ F(X_2), y_3, as store::Tree holds them
+//!     commitment: Bytes18           # c_e, the commitment of F(A_rnd(e))
 //!
 //! class Cache(Container):
 //!     header: Header
 //!     keys: List[Key, 2^31]         # range by range, in the order of the leaves
 //! ```
 //!
-//! Both fields of `Cache` and the `ranges` of `Header` have a variable size, so SSZ puts a 4-byte little-endian offset
-//! in their place, counted from the start of their container. For `r` ranges the bytes are:
+//! Both fields of `Cache` and the `scheme`, `parameter_set` and `ranges` of `Header` have a variable size, so SSZ puts a
+//! 4-byte little-endian offset in their place, counted from the start of their container. For `r` ranges the bytes
+//! are:
 //!
 //! ```text
-//! 0       uint32 8                  offset of the header
-//! 4       uint32 44 + 16 r          offset of the keys
-//! 8       uint32 36                 offset of the ranges, from the start of the header
-//! 12      Bytes16                   P
-//! 28      Bytes16                   root
-//! 44      r × (uint64, uint64)      the ranges
-//! 44+16r  n × Key                   the keys, n the count of leaves of the ranges
+//! 0        uint32 8                 offset of the header
+//! 4        uint32 110 + 16 r        offset of the keys
+//! 8        uint32 48                offset of the scheme, from the start of the header
+//! 12       uint32 76                offset of the parameter set
+//! 16       uint32 102               offset of the ranges
+//! 20       Bytes18                  P
+//! 38       Bytes18                  root
+//! 56       28 bytes                 the scheme
+//! 84       26 bytes                 the parameter set
+//! 110      r × (uint64, uint64)     the ranges
+//! 110+16r  n × Key                  the keys, n the count of leaves of the ranges
 //! ```
 //!
-//! The key of leaf `e` is at byte `44 + 16 r + 3088 · offset(e)`, with `offset(e)` its row among the leaves of the ranges
-//! ([`Ranges::offset`]). The file leaves out the Merkle levels: [`Cache::open`] rebuilds them from the chain ends `y_3`
-//! with [`wots::Levels`] and checks the root against the public key.
+//! The key of leaf `e` is at byte `110 + 16 r + 3906 · offset(e)`, with `offset(e)` its row among the leaves of the
+//! ranges ([`Ranges::offset`]). The file leaves out the Merkle levels: [`Cache::open`] rebuilds them from the chain ends
+//! `y_3` with [`wots::Levels`] and checks the root against the public key.
 //!
-//! [`Cache::open`] also reads the cache of the time before the ranges, a 40-byte header `{leaves: uint64,
-//! public_parameter: Bytes16, root: Bytes16}` of a prefix of a power of two and then the keys. Its bytes 4 to 8 are the
-//! high half of `leaves`, so zero, where the new format has the offset of the keys, at least 60. [`export`] writes the
-//! new format only.
+//! [`Cache::open`] refuses another scheme or parameter set.
 
 use std::array::from_fn;
 use std::fs::{File, OpenOptions};
@@ -52,19 +58,24 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::node::store::Tree;
+use crate::keystore::SCHEME;
+use crate::node::store::{ROW_SIZE, Tree};
 use crate::prawns::ChainRow;
 use crate::ranges::{MAX_RANGES, Ranges};
-use crate::wots::{self, Digest, MAX_KEYS, V};
+use crate::wots::{self, Digest, N, PARAMETER_SET, PublicKey, V};
 
-/// The size of the fixed part of the header: the offset of the ranges, `P` and the root.
-pub const HEADER_FIXED_SIZE: usize = 36;
+/// The size of the fixed part of the header: the offsets of the scheme, the parameter set and the ranges, `P` and the
+/// root.
+pub const HEADER_FIXED_SIZE: usize = 3 * 4 + 2 * N;
 
-/// The size of the header of the cache of the time before the ranges.
-pub const LEGACY_HEADER_SIZE: usize = 40;
+/// The most bytes of the scheme and of the parameter set, `ByteList[32]`.
+pub const NAME_LIMIT: usize = 32;
 
 /// The size of the rows and the commitment of one key.
-pub const KEY_SIZE: usize = 48 * V + 16;
+pub const KEY_SIZE: usize = ROW_SIZE * V + N;
+
+const _: () = assert!(HEADER_FIXED_SIZE == 48 && KEY_SIZE == 3906 && SCHEME.len() <= NAME_LIMIT);
+const _: () = assert!(PARAMETER_SET.len() <= NAME_LIMIT);
 
 /// The keys that a load reads and hashes at once.
 const BLOCK: usize = 1024;
@@ -77,31 +88,66 @@ pub struct Header {
 }
 
 impl Header {
-    /// The SSZ serialization of the header.
+    /// The SSZ serialization of the header, with this crate's scheme and parameter set.
     pub fn bytes(&self) -> Vec<u8> {
         let ranges = self.ranges.as_slice().iter();
         let ranges = ranges.flat_map(|&(first, last)| [first as u64, last as u64].map(u64::to_le_bytes));
+        let scheme_at = HEADER_FIXED_SIZE;
+        let parameter_set_at = scheme_at + SCHEME.len();
+        let ranges_at = parameter_set_at + PARAMETER_SET.len();
         let fixed = [
-            &(HEADER_FIXED_SIZE as u32).to_le_bytes()[..],
+            &(scheme_at as u32).to_le_bytes()[..],
+            &(parameter_set_at as u32).to_le_bytes(),
+            &(ranges_at as u32).to_le_bytes(),
             &self.public_parameter,
             &self.root,
+            SCHEME.as_bytes(),
+            PARAMETER_SET,
         ];
         [fixed.concat(), ranges.flatten().collect()].concat()
     }
 
-    /// The header of the SSZ serialization `bytes`, which must be canonical.
+    /// The header of the SSZ serialization `bytes`, which must be canonical and of this crate's scheme and parameter
+    /// set.
     pub fn parse(bytes: &[u8]) -> Result<Header, String> {
         let malformed = || "the header of the cache is malformed".to_string();
-        if bytes.len() < HEADER_FIXED_SIZE || !(bytes.len() - HEADER_FIXED_SIZE).is_multiple_of(16) {
+        let offset = |at: usize| {
+            bytes
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        };
+        if offset(0) != Some(HEADER_FIXED_SIZE) || bytes.len() < HEADER_FIXED_SIZE {
             return Err(malformed());
         }
-        if u32::from_le_bytes(bytes[..4].try_into().unwrap()) != HEADER_FIXED_SIZE as u32 {
+        let (parameter_set_at, ranges_at) = (offset(4).unwrap(), offset(8).unwrap());
+        if parameter_set_at < HEADER_FIXED_SIZE
+            || parameter_set_at - HEADER_FIXED_SIZE > NAME_LIMIT
+            || ranges_at < parameter_set_at
+            || ranges_at - parameter_set_at > NAME_LIMIT
+            || ranges_at > bytes.len()
+            || !(bytes.len() - ranges_at).is_multiple_of(16)
+        {
             return Err(malformed());
+        }
+        let (scheme, parameter_set) = (
+            &bytes[HEADER_FIXED_SIZE..parameter_set_at],
+            &bytes[parameter_set_at..ranges_at],
+        );
+        if scheme != SCHEME.as_bytes() {
+            return Err(format!(
+                "the cache scheme {:?} is not {SCHEME:?}",
+                String::from_utf8_lossy(scheme)
+            ));
+        }
+        if parameter_set != PARAMETER_SET {
+            return Err(format!(
+                "the cache parameter set {:?} is not {:?}",
+                String::from_utf8_lossy(parameter_set),
+                String::from_utf8_lossy(PARAMETER_SET)
+            ));
         }
         let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        let ranges = (HEADER_FIXED_SIZE..bytes.len())
-            .step_by(16)
-            .map(|at| (word(at), word(at + 8)));
+        let ranges = (ranges_at..bytes.len()).step_by(16).map(|at| (word(at), word(at + 8)));
         let ranges: Option<Vec<(u32, u32)>> = ranges
             .map(|(first, last)| Some((u32::try_from(first).ok()?, u32::try_from(last).ok()?)))
             .collect();
@@ -109,8 +155,8 @@ impl Header {
             .map_err(|error| format!("the ranges of the cache: {error}"))?;
         Ok(Header {
             ranges,
-            public_parameter: bytes[4..20].try_into().unwrap(),
-            root: bytes[20..36].try_into().unwrap(),
+            public_parameter: bytes[12..12 + N].try_into().unwrap(),
+            root: bytes[12 + N..12 + 2 * N].try_into().unwrap(),
         })
     }
 
@@ -128,8 +174,19 @@ impl Header {
             })
             .collect();
         let ranges = mix_in_length(&merkleize_limit(&ranges, MAX_RANGES), ranges.len());
-        merkleize(&[ranges, chunk(&self.public_parameter), chunk(&self.root)])
+        merkleize(&[
+            byte_list_root(SCHEME.as_bytes()),
+            byte_list_root(PARAMETER_SET),
+            ranges,
+            chunk(&self.public_parameter),
+            chunk(&self.root),
+        ])
     }
+}
+
+/// The SSZ `hash_tree_root` of a `ByteList[32]`: one chunk, with the length mixed in.
+fn byte_list_root(bytes: &[u8]) -> [u8; 32] {
+    mix_in_length(&chunk(bytes), bytes.len())
 }
 
 /// The SSZ serialization of a key, its rows and then its commitment.
@@ -144,7 +201,7 @@ pub fn key_hash_tree_root(rows: &[ChainRow], commitment: &Digest) -> [u8; 32] {
     merkleize(&[merkleize(&rows), chunk(commitment)])
 }
 
-/// A basic value or a `Bytes16` as one chunk, padded with zeros.
+/// A basic value or a `Bytes18` as one chunk, padded with zeros.
 fn chunk(bytes: &[u8]) -> [u8; 32] {
     let mut chunk = [0; 32];
     chunk[..bytes.len()].copy_from_slice(bytes);
@@ -172,20 +229,25 @@ fn mix_in_length(root: &[u8; 32], length: usize) -> [u8; 32] {
     Sha256::digest([&root[..], &chunk(&(length as u64).to_le_bytes())].concat()).into()
 }
 
+/// The size of the header with `ranges` ranges.
+fn header_size(ranges: usize) -> usize {
+    HEADER_FIXED_SIZE + SCHEME.len() + PARAMETER_SET.len() + 16 * ranges
+}
+
 /// The offset of the keys in a cache with `ranges` ranges.
-fn keys_start(ranges: usize) -> usize {
-    8 + HEADER_FIXED_SIZE + 16 * ranges
+pub fn keys_start(ranges: usize) -> usize {
+    8 + header_size(ranges)
 }
 
 /// Writes the cache of the tree of the key `public_key` to the new file `path`, and returns its SHA-256.
-pub fn export(tree: &Tree, public_key: &[u8; 32], path: &Path) -> Result<[u8; 32], String> {
+pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<[u8; 32], String> {
     let error = |error: std::io::Error| format!("{}: {error}", path.display());
     let header = Header {
         ranges: tree.ranges.clone(),
-        public_parameter: public_key[16..].try_into().unwrap(),
+        public_parameter: wots::pk_parameter(public_key),
         root: tree.root(),
     };
-    if header.root[..] != public_key[..16] {
+    if header.root != wots::pk_root(public_key) {
         return Err("the tree does not have the root of the public key".into());
     }
     let file = OpenOptions::new()
@@ -223,7 +285,7 @@ pub struct Cache {
 impl Cache {
     /// Opens the cache of the key `public_key`. It reads the file once: its SHA-256 must be `checksum`, and the tree of
     /// its chain ends must have the root of `public_key`.
-    pub fn open(path: &Path, public_key: &[u8; 32], checksum: &[u8; 32]) -> Result<Cache, String> {
+    pub fn open(path: &Path, public_key: &PublicKey, checksum: &[u8; 32]) -> Result<Cache, String> {
         let error = |error: std::io::Error| format!("{}: {error}", path.display());
         let file = File::open(path).map_err(error)?;
         let length = file.metadata().map_err(error)?.len();
@@ -232,45 +294,23 @@ impl Cache {
         let mut first = [0; 8];
         reader.read_exact(&mut first).map_err(|_| "the cache has no header")?;
         hash.update(first);
-        let (header, keys_offset) = match u32::from_le_bytes(first[4..].try_into().unwrap()) {
-            0 => {
-                // The cache of the time before the ranges.
-                let mut rest = [0; LEGACY_HEADER_SIZE - 8];
-                reader.read_exact(&mut rest).map_err(|_| "the cache has no header")?;
-                hash.update(rest);
-                let keys = u64::from_le_bytes(first);
-                if !keys.is_power_of_two() || keys > MAX_KEYS as u64 {
-                    return Err(format!(
-                        "the cache has {keys} keys, not a power of two up to {MAX_KEYS}"
-                    ));
-                }
-                let header = Header {
-                    ranges: Ranges::prefix(keys as u32)?,
-                    public_parameter: rest[..16].try_into().unwrap(),
-                    root: rest[16..].try_into().unwrap(),
-                };
-                (header, LEGACY_HEADER_SIZE)
-            }
-            keys_offset => {
-                let malformed = || "the header of the cache is malformed".to_string();
-                let keys_offset = keys_offset as usize;
-                if u32::from_le_bytes(first[..4].try_into().unwrap()) != 8
-                    || keys_offset < keys_start(1)
-                    || keys_offset > keys_start(MAX_RANGES)
-                {
-                    return Err(malformed());
-                }
-                let mut bytes = vec![0; keys_offset - 8];
-                reader.read_exact(&mut bytes).map_err(|_| malformed())?;
-                hash.update(&bytes);
-                (Header::parse(&bytes)?, keys_offset)
-            }
-        };
+        let malformed = || "the header of the cache is malformed".to_string();
+        let keys_offset = u32::from_le_bytes(first[4..].try_into().unwrap()) as usize;
+        if u32::from_le_bytes(first[..4].try_into().unwrap()) != 8 || keys_offset > keys_start(MAX_RANGES) {
+            return Err(malformed());
+        }
+        let mut bytes = vec![0; keys_offset.saturating_sub(8)];
+        reader.read_exact(&mut bytes).map_err(|_| malformed())?;
+        hash.update(&bytes);
+        let header = Header::parse(&bytes)?;
+        if keys_offset != keys_start(header.ranges.as_slice().len()) {
+            return Err(malformed());
+        }
         let (keys, public_parameter) = (header.ranges.count() as usize, header.public_parameter);
         if length != (keys_offset + KEY_SIZE * keys) as u64 {
             return Err(format!("the cache of {keys} keys is not complete"));
         }
-        if header.root[..] != public_key[..16] || public_parameter[..] != public_key[16..] {
+        if header.root != wots::pk_root(public_key) || public_parameter != wots::pk_parameter(public_key) {
             return Err("the cache is of another key".into());
         }
         let leaf_indices: Vec<u32> = header.ranges.leaves().collect();
@@ -284,8 +324,12 @@ impl Cache {
             let (block, indices) = (&*block, &leaf_indices[start..start + count]);
             leaves.extend(parallel::map_collect(count, |k| {
                 let key = &block[k * KEY_SIZE..];
-                let end = |chain: usize| key[48 * chain + 32..48 * chain + 48].try_into().unwrap();
-                wots::wots_leaf_hash(&public_parameter, indices[k], &from_fn(end))
+                let end = |chain: usize| {
+                    key[ROW_SIZE * chain + 2 * N..ROW_SIZE * (chain + 1)]
+                        .try_into()
+                        .unwrap()
+                };
+                wots::wots_pk(&public_parameter, indices[k], &from_fn(end))
             }));
         }
         if <[u8; 32]>::from(hash.finalize()) != *checksum {
@@ -323,13 +367,13 @@ impl Cache {
     }
 
     pub fn cpk(&self, leaf: u32) -> Vec<ChainRow> {
-        let bytes = self.read(self.key(leaf), 48 * V);
-        let row = |row: &[u8]| from_fn(|k| row[16 * k..16 * k + 16].try_into().unwrap());
-        bytes.chunks(48).map(row).collect()
+        let bytes = self.read(self.key(leaf), ROW_SIZE * V);
+        let row = |row: &[u8]| from_fn(|k| row[N * k..N * k + N].try_into().unwrap());
+        bytes.chunks(ROW_SIZE).map(row).collect()
     }
 
     pub fn commitment(&self, leaf: u32) -> Digest {
-        self.read(self.key(leaf) + 48 * V, 16).try_into().unwrap()
+        self.read(self.key(leaf) + ROW_SIZE * V, N).try_into().unwrap()
     }
 
     pub fn path(&self, leaf: u32) -> Vec<u8> {
@@ -351,42 +395,54 @@ pub mod tests {
     use crate::ranges::Ranges;
 
     /// The SSZ bytes and roots of a small header and key, against values from an independent Python script with
-    /// `hashlib` that follows the SSZ spec: the ranges `[0, 7], [2^24 + 100, 2^24 + 107]` (the list merkleized to its
-    /// limit of 16, with its length mixed in), rows byte `k` is `k mod 251`, the commitment is `0xc0..0xcf`.
+    /// `hashlib` that follows the SSZ spec: the scheme and parameter set as `ByteList[32]` (one chunk, the length mixed
+    /// in), the ranges `[0, 7], [2^24 + 100, 2^24 + 107]` (the list merkleized to its limit of 16, with its length mixed
+    /// in), rows byte `k` is `k mod 251`, the commitment is `0xc0..0xd1`.
     #[test]
     fn the_ssz_layout_and_hash_tree_root_match_a_hand_computed_vector() {
         let header = Header {
             ranges: Ranges::new(vec![(0, 7), ((1 << 24) + 100, (1 << 24) + 107)]).unwrap(),
-            public_parameter: [0x11; 16],
-            root: [0x22; 16],
+            public_parameter: [0x11; N],
+            root: [0x22; N],
         };
         let bytes = header.bytes();
         assert_eq!(hex::encode(&bytes), HEADER_BYTES);
         assert_eq!(Header::parse(&bytes), Ok(header.clone()));
         assert_eq!(hex::encode(header.hash_tree_root()), HEADER_ROOT);
         // A header with ranges that are not canonical, or past the tree, is refused.
+        let ranges_at = header_size(0);
         let mut swapped = bytes.clone();
-        swapped[36..].rotate_left(16);
+        swapped[ranges_at..].rotate_left(16);
         assert!(Header::parse(&swapped).is_err());
         let mut past = bytes.clone();
-        past[40] = 1;
+        past[ranges_at + 4] = 1;
         assert!(Header::parse(&past).is_err());
+        // Another scheme or parameter set is refused.
+        let mut other = bytes.clone();
+        other[HEADER_FIXED_SIZE + SCHEME.len() - 1] = b'3';
+        assert!(Header::parse(&other).unwrap_err().contains("scheme"));
+        let mut other = bytes.clone();
+        other[HEADER_FIXED_SIZE + SCHEME.len() + 10] = b'7';
+        assert!(Header::parse(&other).unwrap_err().contains("parameter set"));
 
-        let flat: Vec<u8> = (0..48 * V).map(|k| (k % 251) as u8).collect();
+        let flat: Vec<u8> = (0..ROW_SIZE * V).map(|k| (k % 251) as u8).collect();
         let rows: Vec<ChainRow> = flat
-            .chunks(48)
-            .map(|row| from_fn(|k| row[16 * k..16 * k + 16].try_into().unwrap()))
+            .chunks(ROW_SIZE)
+            .map(|row| from_fn(|k| row[N * k..N * k + N].try_into().unwrap()))
             .collect();
         let commitment: Digest = from_fn(|k| 0xc0 + k as u8);
         let bytes = key_bytes(&rows, &commitment);
         assert_eq!(bytes.len(), KEY_SIZE);
-        assert_eq!((&bytes[..48 * V], &bytes[48 * V..]), (&flat[..], &commitment[..]));
+        assert_eq!(
+            (&bytes[..ROW_SIZE * V], &bytes[ROW_SIZE * V..]),
+            (&flat[..], &commitment[..])
+        );
         assert_eq!(hex::encode(key_hash_tree_root(&rows, &commitment)), KEY_ROOT);
     }
 
-    const HEADER_BYTES: &str = "2400000011111111111111111111111111111111222222222222222222222222222222220000000000000000070000000000000064000001000000006b00000100000000";
-    const HEADER_ROOT: &str = "5d4774b01c052b040fa235db7ea37bd30106c87f096c10f81f159fe5ad9be9a7";
-    const KEY_ROOT: &str = "d4102e8a576b71ed32299370f54d952e8c3369e1209f72a0167ea68bb037d63c";
+    const HEADER_BYTES: &str = "300000004c000000660000001111111111111111111111111111111111112222222222222222222222222222222222226c65616e786d73732d7468726573686f6c642d707261776e732d76306c65616e584d53533a6e31383a6833323a7734763732543134370000000000000000070000000000000064000001000000006b00000100000000";
+    const HEADER_ROOT: &str = "8243944eec1f1bb6a36f60d3ce8c106272d09de5b9029f820b2d5431608c0ee5";
+    const KEY_ROOT: &str = "0bb7f178ffa92b7636a5d3188c7c6cb691d183dae7342999f045f1fb5fba023e";
 
     /// The ranges of the dealt keys of `exported`: three ranges of 8 leaves, aligned or not, far apart.
     pub fn three_ranges() -> Ranges {
@@ -405,7 +461,7 @@ pub mod tests {
             .map(|k| {
                 let dirs = &dirs[3 * k..3 * k + 3];
                 dealer::keygen_ranges(dirs, ranges, &mut StdRng::from_os_rng());
-                let pk = store::read_pk(&dirs[0]).try_into().unwrap();
+                let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
                 let path = dirs[0].join("cache.ssz");
                 let checksum = export(&Tree::open(&dirs[0]), &pk, &path).unwrap();
                 (path, checksum)
@@ -419,9 +475,10 @@ pub mod tests {
         for ranges in [Ranges::prefix(8).unwrap(), three_ranges()] {
             let (dirs, caches) = exported(1, &ranges);
             let (path, checksum) = &caches[0];
-            let pk: [u8; 32] = store::read_pk(&dirs[0]).try_into().unwrap();
+            let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
             let r = ranges.as_slice().len();
-            let size = 8 + HEADER_FIXED_SIZE + 16 * r + ranges.count() as usize * KEY_SIZE;
+            let size = keys_start(r) + ranges.count() as usize * KEY_SIZE;
+            assert_eq!(keys_start(r), 110 + 16 * r);
             assert_eq!(fs::metadata(path).unwrap().len(), size as u64);
             let (cache, tree) = (Cache::open(path, &pk, checksum).unwrap(), Tree::open(&dirs[0]));
             assert_eq!((&cache.ranges, cache.keys()), (&ranges, ranges.count() as usize));
@@ -435,29 +492,11 @@ pub mod tests {
         }
     }
 
-    /// The cache of a prefix in the format before the ranges, the 40-byte header and the keys, opens as the prefix.
-    #[test]
-    fn a_cache_of_the_format_before_the_ranges_opens_as_its_prefix() {
-        let (dirs, caches) = exported(1, &Ranges::prefix(8).unwrap());
-        let (path, _) = &caches[0];
-        let pk: [u8; 32] = store::read_pk(&dirs[0]).try_into().unwrap();
-        let bytes = fs::read(path).unwrap();
-        let keys = &bytes[8 + HEADER_FIXED_SIZE + 16..];
-        let legacy = [&8u64.to_le_bytes()[..], &pk[16..], &pk[..16], keys].concat();
-        fs::write(path, &legacy).unwrap();
-        let checksum: [u8; 32] = Sha256::digest(&legacy).into();
-        let (cache, tree) = (Cache::open(path, &pk, &checksum).unwrap(), Tree::open(&dirs[0]));
-        assert_eq!(cache.ranges, Ranges::prefix(8).unwrap());
-        for leaf in 0..8 {
-            assert_eq!((cache.cpk(leaf), cache.path(leaf)), (tree.cpk(leaf), tree.path(leaf)));
-        }
-    }
-
     #[test]
     fn a_cache_with_a_changed_byte_or_of_another_key_is_refused() {
         let (dirs, caches) = exported(2, &three_ranges());
         let (path, checksum) = &caches[0];
-        let pk: [u8; 32] = store::read_pk(&dirs[0]).try_into().unwrap();
+        let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
         let bytes = fs::read(path).unwrap();
         let changed = |offset: usize| {
             let mut bytes = bytes.clone();
@@ -473,11 +512,14 @@ pub mod tests {
         // A byte of a masked row, of a chain end and of a commitment of the key of row 5. With the checksum of the changed file, a
         // changed chain end still fails the root, while the other rows and the commitment only fail a signing and its
         // verification.
-        let key = 8 + HEADER_FIXED_SIZE + 16 * 3 + 5 * KEY_SIZE;
+        let key = keys_start(3) + 5 * KEY_SIZE;
         let root_error = Some("the chain ends of the cache do not give the root of the key".to_string());
         assert_eq!(changed(key + 3), (checksum_error.clone(), None));
-        assert_eq!(changed(key + 48 * 9 + 40), (checksum_error.clone(), root_error));
-        assert_eq!(changed(key + 48 * V + 2), (checksum_error.clone(), None));
+        assert_eq!(
+            changed(key + ROW_SIZE * 9 + 2 * N + 4),
+            (checksum_error.clone(), root_error)
+        );
+        assert_eq!(changed(key + ROW_SIZE * V + 2), (checksum_error.clone(), None));
         // The cache of another key, even with its own checksum.
         let (other, other_checksum) = &caches[1];
         let another = Some("the cache is of another key".to_string());

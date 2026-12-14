@@ -38,6 +38,7 @@ use crate::node::store;
 use crate::prawns::Group;
 use crate::ranges::Ranges;
 use crate::signer;
+use crate::wots::PUB_KEY_SIZE;
 
 /// The ceremony is still running.
 pub const RUNNING: u32 = 0;
@@ -77,8 +78,8 @@ pub struct TlxmssDkgResult {
     /// 1 if the key has a VRF tree, whose root is in `vrf_root`.
     pub has_vrf_root: u32,
     /// The public key `root || P`, once done.
-    pub public_key: [u8; 32],
-    pub vrf_root: [u8; 32],
+    pub public_key: [u8; PUB_KEY_SIZE],
+    pub vrf_root: [u8; lean_vrf::VRF_VALUE_LEN],
 }
 
 /// The counters of a ceremony, for progress and metrics.
@@ -200,15 +201,15 @@ impl TlxmssDkg {
         *result = TlxmssDkgResult {
             status: RUNNING,
             has_vrf_root: 0,
-            public_key: [0; 32],
-            vrf_root: [0; 32],
+            public_key: [0; PUB_KEY_SIZE],
+            vrf_root: [0; lean_vrf::VRF_VALUE_LEN],
         };
         match outcome {
             None => Ok(()),
             Some(Ok(reply)) => {
                 result.status = DONE;
-                result.public_key.copy_from_slice(&reply[..32]);
-                if let Some(vrf_root) = reply.get(32..64) {
+                result.public_key.copy_from_slice(&reply[..PUB_KEY_SIZE]);
+                if let Some(vrf_root) = reply.get(PUB_KEY_SIZE..PUB_KEY_SIZE + lean_vrf::VRF_VALUE_LEN) {
                     result.has_vrf_root = 1;
                     result.vrf_root.copy_from_slice(vrf_root);
                 }
@@ -580,7 +581,7 @@ pub const KDF_SCRYPT: u32 = 0;
 pub const KDF_PBKDF2: u32 = 1;
 
 /// Writes the key share of the staging directory `dir` of a finished ceremony to a keystore under `password`, and its
-/// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 32-byte
+/// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 36-byte
 /// public key to `public_key` if it is not null. The folders of `keystore` and `cache` must be apart from `dir`, as in
 /// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes.
 #[unsafe(no_mangle)]
@@ -632,7 +633,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
                 .map_err(|reason| Error(FAILED, reason))?;
             if !public_key.is_null() {
                 let key = written.public().map_err(|reason| Error(FAILED, reason))?.pubkey;
-                out(public_key, 32, "public_key")?.copy_from_slice(&key);
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&key);
             }
             Ok(())
         })
@@ -664,6 +665,7 @@ pub unsafe extern "C" fn tlxmss_dkg_cleanup_staging(
 
 #[cfg(test)]
 mod tests {
+    use crate::wots::{MESSAGE_LEN, Message};
     use std::ffi::CString;
     use std::fs;
     use std::ptr::{null, null_mut};
@@ -822,8 +824,8 @@ mod tests {
             let mut result = TlxmssDkgResult {
                 status: 9,
                 has_vrf_root: 0,
-                public_key: [0; 32],
-                vrf_root: [0; 32],
+                public_key: [0; PUB_KEY_SIZE],
+                vrf_root: [0; lean_vrf::VRF_VALUE_LEN],
             };
             let mut err = [0u8; 256];
             let code = unsafe {
@@ -862,11 +864,11 @@ mod tests {
         }
     }
 
-    fn export(dir: &Path, out: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
+    fn export(dir: &Path, out: &Path) -> (PathBuf, PathBuf, [u8; PUB_KEY_SIZE]) {
         let (keystore, cache) = (out.join("keystore.json"), out.join("cache.ssz"));
         let text = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
         let (dir, keystore_c, cache_c) = (text(dir), text(&keystore), text(&cache));
-        let (mut public_key, mut err) = ([0; 32], [0u8; 256]);
+        let (mut public_key, mut err) = ([0; PUB_KEY_SIZE], [0u8; 256]);
         let code = unsafe {
             tlxmss_dkg_export(
                 dir.as_ptr(),
@@ -886,7 +888,7 @@ mod tests {
     }
 
     /// The signature of `root` at `leaf` by the steps of `quorum`.
-    fn sign(signers: &[Signer], leaf: u32, root: &[u8; 32], quorum: &[usize]) -> Vec<u8> {
+    fn sign(signers: &[Signer], leaf: u32, root: &Message, quorum: &[usize]) -> Vec<u8> {
         let context = [7; 32];
         let round1: Vec<Digest> = quorum
             .iter()
@@ -904,7 +906,7 @@ mod tests {
             .to_vec()
     }
 
-    fn upstream_verify(public_key: &[u8; 32], message: &[u8; 32], signature: &[u8]) -> bool {
+    fn upstream_verify(public_key: &[u8; PUB_KEY_SIZE], message: &Message, signature: &[u8]) -> bool {
         let public_key = LeanXmssPublicKey::from_bytes(public_key);
         let signature = LeanXmssSignature::from_bytes(signature.try_into().unwrap());
         ::lean_xmss::verify(&public_key, message, &signature)
@@ -924,8 +926,8 @@ mod tests {
             let stats = ceremony.stats(id);
             assert_eq!(stats.status, DONE);
             assert!(stats.bytes_sent > 0 && stats.rounds > 0);
-            // 16 keys of 64 chains in batches of 128 chains, then one commitment batch.
-            assert_eq!((stats.batches_done, stats.batches_total), (9, 9));
+            // 16 keys of 72 chains in batches of 128 chains, then one commitment batch.
+            assert_eq!((stats.batches_done, stats.batches_total), (10, 10));
         }
         let out = temp_dir();
         let exported: Vec<_> = (0..n)
@@ -955,10 +957,14 @@ mod tests {
             })
             .collect();
         for (leaf, quorum) in quorums.iter().enumerate() {
-            let message = [leaf as u8 + 1; 32];
+            let message = [leaf as u8 + 1; MESSAGE_LEN];
             let signature = sign(&signers, leaf as u32, &message, quorum);
             assert!(upstream_verify(&results[0].1.public_key, &message, &signature));
-            assert!(!upstream_verify(&results[0].1.public_key, &[0; 32], &signature));
+            assert!(!upstream_verify(
+                &results[0].1.public_key,
+                &[0; MESSAGE_LEN],
+                &signature
+            ));
         }
     }
 
@@ -986,8 +992,8 @@ mod tests {
                 "{err}"
             );
         }
-        // 12 keys of 64 chains in batches of 128 chains, then one commitment batch.
-        assert_eq!(ceremony.stats(0).batches_total, 7);
+        // 12 keys of 72 chains in batches of 128 chains, then one commitment batch.
+        assert_eq!(ceremony.stats(0).batches_total, 8);
         let out = temp_dir();
         let exported: Vec<_> = (0..3)
             .map(|id| {
@@ -1012,7 +1018,7 @@ mod tests {
             .collect();
         let public_key = results[0].1.public_key;
         for (leaf, quorum) in [(1, [0, 1]), ((1 << 24) + 103, [1, 2]), (1 << 30, [0, 2])] {
-            let message = [leaf as u8 ^ 0x5a; 32];
+            let message = [leaf as u8 ^ 0x5a; MESSAGE_LEN];
             let signature = sign(&signers, leaf, &message, &quorum);
             assert_eq!(signature[..4], leaf.to_le_bytes());
             assert!(upstream_verify(&public_key, &message, &signature));
@@ -1052,7 +1058,7 @@ mod tests {
         );
         let held: Vec<(u32, u32)> = held[..len].iter().map(|range| (range.first, range.last)).collect();
         assert_eq!(held, ranges);
-        let (mut id, mut threshold, mut operators, mut leaves, mut pk) = (0, 0, 0, 0, [0; 32]);
+        let (mut id, mut threshold, mut operators, mut leaves, mut pk) = (0, 0, 0, 0, [0; PUB_KEY_SIZE]);
         let code = unsafe {
             tlxmss_signer_info(
                 handle,
@@ -1066,7 +1072,7 @@ mod tests {
             )
         };
         assert_eq!((code, threshold, operators, leaves, pk), (OK, 2, 3, 12, public_key));
-        let mut share = [0; 16];
+        let mut share = [0; crate::wots::N];
         let quorum = [0u32, 1];
         let code = unsafe {
             tlxmss_round1_share(
@@ -1181,7 +1187,7 @@ mod tests {
         assert!(err.contains("5-of-7"), "{err}");
         assert_eq!(new(0, 3, 2, 0, &dir).0, INVALID);
         assert_eq!(new(3, 3, 2, 1, &dir).0, INVALID);
-        store::write_pk(&dir, &[0; 32]);
+        store::write_pk(&dir, &[0; PUB_KEY_SIZE]);
         let (code, err) = new(0, 3, 2, 1, &dir);
         assert_eq!(code, INVALID);
         assert!(err.contains("holds a key"), "{err}");

@@ -12,9 +12,28 @@ use primitives::hash;
 
 use crate::dkg::mpc::{Additive, LANES, Lane, Party, Replicated, Terms, Tuples, Word, mul, xor_into};
 use crate::node::net::Channel;
+use crate::wots::{N, PREFIX_LEN};
 
-/// The public lanes of a chain step, `P` and the chain address, and then the chain number.
-pub type HashPublic = ([u64; 4], [u64; 2]);
+/// The lanes of an `N`-byte value, the last one holding `N mod 8` bytes if `N` is not a multiple of 8.
+pub const DIGEST_LANES: usize = N.div_ceil(8);
+
+/// The bits of the last lane of a value that it holds, low bits first.
+pub const LAST_LANE_MASK: u64 = match N % 8 {
+    0 => u64::MAX,
+    bytes => (1 << (8 * bytes)) - 1,
+};
+
+/// The public lanes of a `Th` input, `P || ADRSc`, before its value.
+pub const PREFIX_LANES: usize = PREFIX_LEN / 8;
+
+/// The byte of the first padding bit of a one-value `Th` input, `P || ADRSc || y`.
+const PAD_AT: usize = PREFIX_LEN + N;
+
+// The value starts on a lane and the input with its padding fits one block, so the value lanes follow the prefix.
+const _: () = assert!(PREFIX_LEN.is_multiple_of(8) && PAD_AT < hash::RATE - 1 && PREFIX_LANES + DIGEST_LANES <= 16);
+
+/// The public lanes of a one-value `Th` input, `P || ADRSc` as little-endian lanes.
+pub type HashPublic = [u64; PREFIX_LANES];
 
 /// A lane that records only whether its value can depend on a secret input. `plans` runs the
 /// circuit on these lanes to find the AND gates that need messages.
@@ -240,9 +259,20 @@ impl Circuit<25> for Keccak {
     }
 }
 
-/// The circuit of one chain step and its secret lanes.
+/// The circuit of one chain step and its secret lanes, the lanes of the value.
 fn chain_step() -> (Keccak, [bool; 25]) {
-    (Keccak { outputs: 2 }, from_fn(|l| l == 4 || l == 5))
+    let value = PREFIX_LANES..PREFIX_LANES + DIGEST_LANES;
+    (Keccak { outputs: DIGEST_LANES }, from_fn(|l| value.contains(&l)))
+}
+
+/// Truncates the value in the first [`DIGEST_LANES`] lanes of each part to `N` bytes, as `Truncate_n` of leanXMSS: an
+/// AND with a public constant, so each part takes it alone.
+pub fn truncate_value<const W: usize>(blocks: &mut Replicated<W>, first: usize) {
+    for block in blocks.blocks_mut() {
+        for lanes in block.iter_mut() {
+            lanes[first + DIGEST_LANES - 1] = lanes[first + DIGEST_LANES - 1] & Word::splat(LAST_LANE_MASK);
+        }
+    }
 }
 
 /// The AND gates of one chain step that need messages.
@@ -251,8 +281,10 @@ pub fn gates() -> usize {
     plans(&circuit, secret).iter().map(|plan| plan.shared.len()).sum()
 }
 
-/// Hashes one chain step for each instance. The state holds `P || A || y || l` and the Keccak
-/// padding, and only `y` in lanes 4 and 5 is secret.
+/// Hashes one value `y` for each instance, `Th(P, ADRSc, y)` of leanXMSS: a chain step or a commitment. The value
+/// comes in the first [`DIGEST_LANES`] lanes and the hash, truncated to `N` bytes, goes out in them. The state holds
+/// `P || ADRSc || y` and the Keccak padding, and only `y`, in the lanes after the prefix, is secret: the last of them
+/// also holds the first padding byte, in its public part.
 pub async fn hash(
     party: &Party,
     channel: &mut Channel,
@@ -260,25 +292,26 @@ pub async fn hash(
     public: impl Fn(usize) -> Option<HashPublic>,
     tuples: &mut Tuples,
 ) -> Result<u64, String> {
+    truncate_value(blocks, 0);
     for (word, block) in blocks.blocks_mut().enumerate() {
         for lanes in block.iter_mut() {
-            let secret = [lanes[0], lanes[1]];
+            let value: [Word; DIGEST_LANES] = from_fn(|l| lanes[l]);
             *lanes = [Word::ZERO; 25];
-            lanes[4..6].copy_from_slice(&secret);
+            lanes[PREFIX_LANES..PREFIX_LANES + DIGEST_LANES].copy_from_slice(&value);
         }
         for slot in 0..LANES {
-            let ([p0, p1, p2, p3], [s0, s1]) = public(LANES * word + slot).unwrap_or_default();
-            for (l, value) in [p0, p1, p2, p3, 0, 0, s0, s1, hash::PAD_FIRST as u64]
-                .into_iter()
-                .enumerate()
-            {
+            let prefix = public(LANES * word + slot).unwrap_or_default();
+            for (l, value) in prefix.into_iter().enumerate() {
                 block[0][l].0[slot] ^= value;
             }
+            block[0][PAD_AT / 8].0[slot] ^= (hash::PAD_FIRST as u64) << (8 * (PAD_AT % 8));
             block[0][hash::RATE / 8 - 1].0[slot] = hash::END_BIT;
         }
     }
     let (circuit, secret_lanes) = chain_step();
-    evaluate(party, &circuit, channel, blocks, secret_lanes, tuples).await
+    let ands = evaluate(party, &circuit, channel, blocks, secret_lanes, tuples).await?;
+    truncate_value(blocks, 0);
+    Ok(ands)
 }
 
 #[cfg(test)]

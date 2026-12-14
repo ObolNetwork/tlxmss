@@ -1,5 +1,5 @@
 //! This module runs the seed generation and the tree of the leanXMSS note in MPC. The tree is the single XMSS tree of
-//! height 32 of leanXMSS at leanVM 2af6d8f, over its first `2^k` keys.
+//! height 32 of leanXMSS at leanVM 549c90a (bindings-v0.23.0, `N = 18`, `V = 72`), over the leaves of its ranges.
 //!
 //! - `seed_gen` gives the public parameter `P`, the term seeds of the threshold PRF and the pair keys of the signing
 //!   masks. It uses one commit-reveal, as Section 2.1 of the note asks, and an echo.
@@ -31,13 +31,12 @@ use std::{fs, iter};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use primitives::field::F128;
-use primitives::load_at;
 use rand::{CryptoRng, Rng};
 use tokio::time::sleep;
 use tracing::info;
 use zeroize::Zeroizing;
 
-use crate::dkg::circuit::HashPublic;
+use crate::dkg::circuit::{DIGEST_LANES, HashPublic, PREFIX_LANES};
 use crate::dkg::mpc::reshare::Reshare;
 use crate::dkg::mpc::setup::{self, KeyKind};
 use crate::dkg::mpc::{LANES, MpcGroup, Party, Replicated, Tuples, Word};
@@ -45,7 +44,9 @@ use crate::node::net::{Channel, Network, pack};
 use crate::node::store;
 use crate::prawns::{ChainRow, Group, Key, Operator, PRF, Tag, tag, tagged_hash, truncated_hash};
 use crate::ranges::Ranges;
-use crate::wots::{self, Digest, TWEAK_CHAIN, V, address, prf_address, randomizer_address, tweak};
+use crate::wots::{
+    self, Digest, N, PREFIX_LEN, PrfInput, V, chain_adrs, commitment_adrs, prf_address, randomizer_address,
+};
 
 pub mod check;
 pub mod circuit;
@@ -76,13 +77,23 @@ pub struct Settings {
     pub time_limit: Duration,
 }
 
-/// The public lanes of the step of chain `chain` of key `e` that leaves position `step`: `P`, the address and the chain
-/// index, as `chain_input` of leanVM `wots.rs` lays out `P || A || value || LE_128(chain)`.
+/// The public lanes of the step of chain `chain` of key `e` that leaves position `step`: `P || ADRSc(CHAIN, e, chain,
+/// step)`, as `chain_step` of leanVM `wots.rs` lays out `P || A || value`.
 fn hash_public(public_parameter: &Digest, e: u32, chain: usize, step: usize) -> HashPublic {
-    let [p0, p1] = digest_lanes(public_parameter);
-    let [a0, a1] = digest_lanes(&address(&tweak(TWEAK_CHAIN, 0, e).step(step)));
-    ([p0, p1, a0, a1], [chain as u64, 0])
+    prefix_lanes(public_parameter, &chain_adrs(e, chain, step))
 }
+
+/// The little-endian lanes of `P || A`.
+fn prefix_lanes(public_parameter: &Digest, adrs: &wots::Adrs) -> HashPublic {
+    let mut bytes = [0; PREFIX_LEN];
+    bytes[..N].copy_from_slice(public_parameter);
+    bytes[N..].copy_from_slice(adrs);
+    from_fn(|l| u64::from_le_bytes(bytes[8 * l..8 * l + 8].try_into().unwrap()))
+}
+const _: () = assert!(PREFIX_LANES * 8 == PREFIX_LEN);
+
+/// The lanes of the rows of a chain, `DIGEST_LANES` for each of its three positions.
+const ROW_LANES: usize = 3 * DIGEST_LANES;
 
 /// Reshares the outputs with `rerand`, checks the AND tuples of the batch and opens the reshared
 /// outputs.
@@ -97,21 +108,21 @@ async fn checked_open<const W: usize>(
     party.open(channel, &reshared).await
 }
 
-/// Hashes three chain steps in MPC and opens the row of each chain. The six lanes of `published`
-/// hold the three positions, two lanes each.
+/// Hashes three chain steps in MPC and opens the row of each chain. The `ROW_LANES` lanes of
+/// `published` hold the three positions, `DIGEST_LANES` lanes each.
 async fn masked_batch(
     party: &Party,
     channel: &mut Channel,
-    addresses: impl Fn(usize) -> Vec<Digest>,
+    addresses: impl Fn(usize) -> Vec<PrfInput>,
     public: impl Fn(usize, usize) -> Option<HashPublic>,
 ) -> Result<(Vec<ChainRow>, u64), String> {
     let xs = [addresses(0), addresses(1), addresses(2)];
-    let mut tuples = Tuples::new(party, padded_words(xs[0].len(), 3, 6));
+    let mut tuples = Tuples::new(party, padded_words(xs[0].len(), 3, ROW_LANES));
     let inputs = convert(party, channel, &xs, &mut tuples).await?;
     let words = xs[0].len().div_ceil(LANES);
     let mut state = Replicated::new(party, words);
-    add_inputs(&inputs[0], &mut state, [0, 1]);
-    let mut published = Replicated::<6>::new(party, words);
+    add_inputs(&inputs[0], &mut state, 0);
+    let mut published = Replicated::<ROW_LANES>::new(party, words);
     let mut ands = 0;
     for step in 0..3 {
         ands += circuit::hash(
@@ -122,13 +133,14 @@ async fn masked_batch(
             &mut tuples,
         )
         .await?;
+        let at = DIGEST_LANES * step;
         for (published, lanes) in published.blocks_mut().zip(state.blocks()) {
             for (published, lanes) in published.iter_mut().zip(lanes) {
-                published[2 * step..2 * step + 2].copy_from_slice(&lanes[..2]);
+                published[at..at + DIGEST_LANES].copy_from_slice(&lanes[..DIGEST_LANES]);
             }
         }
         if step < 2 {
-            add_inputs(&inputs[step + 1], &mut published, [2 * step, 2 * step + 1]);
+            add_inputs(&inputs[step + 1], &mut published, at);
         }
     }
     let cpk = checked_open(party, channel, &published, tuples)
@@ -136,7 +148,7 @@ async fn masked_batch(
         .iter()
         .flat_map(|opened| {
             (0..LANES)
-                .map(move |slot| [0, 1, 2].map(|p| lanes_digest(opened[2 * p].0[slot], opened[2 * p + 1].0[slot])))
+                .map(move |slot| [0, 1, 2].map(|p| lanes_digest(&from_fn(|l| opened[DIGEST_LANES * p + l].0[slot]))))
         })
         .take(xs[0].len())
         .collect();
@@ -150,28 +162,24 @@ async fn commitment_batch(
     public_parameter: &Digest,
     keys: &[u32],
 ) -> Result<(Vec<Digest>, u64), String> {
-    let x_0: Vec<Digest> = keys.iter().map(|&e| randomizer_address(e, 0)).collect();
+    let x_0: Vec<PrfInput> = keys.iter().map(|&e| randomizer_address(e)).collect();
     let words = keys.len().div_ceil(LANES);
-    let mut tuples = Tuples::new(party, padded_words(keys.len(), 1, 2));
+    let mut tuples = Tuples::new(party, padded_words(keys.len(), 1, DIGEST_LANES));
     let inputs = convert(party, channel, &[x_0], &mut tuples).await?;
     let mut state = Replicated::new(party, words);
-    add_inputs(&inputs[0], &mut state, [0, 1]);
-    let [p0, p1] = digest_lanes(public_parameter);
-    let public = |instance: usize| {
-        let [a0, a1] = digest_lanes(&randomizer_address(*keys.get(instance)?, 1));
-        Some(([p0, p1, a0, a1], [0, 0]))
-    };
+    add_inputs(&inputs[0], &mut state, 0);
+    let public = |instance: usize| Some(prefix_lanes(public_parameter, &commitment_adrs(*keys.get(instance)?)));
     let ands = circuit::hash(party, channel, &mut state, public, &mut tuples).await?;
-    let mut outputs = Replicated::<2>::new(party, words);
+    let mut outputs = Replicated::<DIGEST_LANES>::new(party, words);
     for (outputs, lanes) in outputs.blocks_mut().zip(state.blocks()) {
         for (outputs, lanes) in outputs.iter_mut().zip(lanes) {
-            outputs.copy_from_slice(&lanes[..2]);
+            outputs.copy_from_slice(&lanes[..DIGEST_LANES]);
         }
     }
     let commitments = checked_open(party, channel, &outputs, tuples)
         .await?
         .iter()
-        .flat_map(|opened| (0..LANES).map(move |slot| lanes_digest(opened[0].0[slot], opened[1].0[slot])))
+        .flat_map(|opened| (0..LANES).map(move |slot| lanes_digest(&from_fn(|l| opened[l].0[slot]))))
         .take(keys.len())
         .collect();
     Ok((commitments, ands))
@@ -191,11 +199,11 @@ fn padded_words(instances: usize, hashes: usize, outputs: usize) -> usize {
 }
 
 /// The estimated bytes of a full chain batch and the padding of its check. A chain hashes 3 times
-/// and reshares 6 output lanes, and the tuples of all held terms coexist with the check vectors `x`
+/// and reshares `ROW_LANES` output lanes, and the tuples of all held terms coexist with the check vectors `x`
 /// and `y` in `Slices::materialize`.
 fn chain_batch_estimate(party: &Party) -> (usize, f64) {
-    let words = tuple_words(party.batch_size, 3, 6);
-    let padded = padded_words(party.batch_size, 3, 6);
+    let words = tuple_words(party.batch_size, 3, ROW_LANES);
+    let padded = padded_words(party.batch_size, 3, ROW_LANES);
     // `lift` gives `x` and `y` one element for each bit of a slice word.
     let vector = 64 * (padded / check::SLICES);
     let bytes = padded * 3 * party.held.len() * size_of::<u64>() + 2 * vector * size_of::<F128>();
@@ -258,7 +266,7 @@ async fn ceremony(
                     return Ok((b, commitments, vec![], ands, channel.rounds));
                 }
                 let chains = &chains[b * batch_size..chains.len().min((b + 1) * batch_size)];
-                let addresses = |position| -> Vec<Digest> {
+                let addresses = |position| -> Vec<PrfInput> {
                     chains
                         .iter()
                         .map(|&(e, chain)| prf_address(e, chain, position))
@@ -298,7 +306,7 @@ async fn ceremony(
     let leaves = cpk
         .chunks(V)
         .zip(keys)
-        .map(|(cpk, &e)| wots::wots_leaf_hash(&public_parameter, e, &from_fn(|chain| cpk[chain][2])))
+        .map(|(cpk, &e)| wots::wots_pk(&public_parameter, e, &from_fn(|chain| cpk[chain][2])))
         .collect();
     Ok((leaves, cpk, commitments, ands, rounds))
 }
@@ -399,7 +407,7 @@ pub async fn seed_gen(
     let vrf_seed = Zeroizing::new(tagged_hash(VRF_SEED, &[&contributions]));
     let operator = Operator {
         id,
-        public_parameter: contributions_hash[..16].try_into().unwrap(),
+        public_parameter: contributions_hash[..N].try_into().unwrap(),
         sk: std::mem::take(&mut keys.sk),
         k_ij: std::mem::take(&mut keys.pairs),
     };
@@ -414,12 +422,17 @@ fn seed_vote(group: &Group, public_parameter: &Digest) -> Key {
     }
 }
 
-fn digest_lanes(digest: &Digest) -> [u64; 2] {
-    load_at(digest, 0)
+/// The little-endian lanes of a value, the last one zero past `N` bytes.
+fn digest_lanes(digest: &Digest) -> [u64; DIGEST_LANES] {
+    let mut bytes = [0; 8 * DIGEST_LANES];
+    bytes[..N].copy_from_slice(digest);
+    from_fn(|l| u64::from_le_bytes(bytes[8 * l..8 * l + 8].try_into().unwrap()))
 }
 
-fn lanes_digest(low: u64, high: u64) -> Digest {
-    load_at(&[low, high], 0)
+/// The value of its little-endian lanes, truncated to `N` bytes.
+fn lanes_digest(lanes: &[u64; DIGEST_LANES]) -> Digest {
+    let bytes: Vec<u8> = lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+    bytes[..N].try_into().unwrap()
 }
 
 /// The MPC sharing of the PRF inputs of a batch: for each position, the value of each held MPC term at each instance.
@@ -428,7 +441,7 @@ type Inputs = Vec<Vec<Vec<Digest>>>;
 /// The conversion of `F(x)` from the signing sharing into the MPC sharing, at each address `x` of each position, as
 /// `doc/dkg.md`, Section 4.3, gives it.
 ///
-/// - Each holder of a signing term `S` computes `f_S(x) = H16(PRF || k_S || x)` in the clear.
+/// - Each holder of a signing term `S` computes `f_S(x) = H18(PRF || k_S || x)` in the clear.
 /// - At `n = 2t - 1` the term `S` is an MPC term and takes `f_S(x)`, as upstream. Nothing moves.
 /// - Else each MPC term `T` in `S` other than `T*_S` takes a fresh mask `r_T` of its own key, and `T*_S` takes the
 ///   correction `c_S = f_S(x) + sum r_T`. The holders of `S` hold every such `T`, so they know all masks.
@@ -443,7 +456,7 @@ type Inputs = Vec<Vec<Vec<Digest>>>;
 async fn convert(
     party: &Party,
     channel: &mut Channel,
-    positions: &[Vec<Digest>],
+    positions: &[Vec<PrfInput>],
     tuples: &mut Tuples,
 ) -> Result<Inputs, String> {
     let (group, id) = (&party.group, party.id);
@@ -452,7 +465,7 @@ async fn convert(
         .prf_seeds
         .iter()
         .map(|seed| {
-            let values = |xs: &Vec<Digest>| xs.iter().map(|x| truncated_hash(PRF, &[seed, x])).collect();
+            let values = |xs: &Vec<PrfInput>| xs.iter().map(|x| truncated_hash(PRF, &[seed, x])).collect();
             positions.iter().map(values).collect()
         })
         .collect();
@@ -463,15 +476,16 @@ async fn convert(
     }
     let conversion = &group.conversion;
     let digests = |words: &[u64]| -> Vec<Digest> {
-        let pairs = words.as_chunks::<2>().0.iter();
-        pairs.map(|&[low, high]| lanes_digest(low, high)).collect()
+        let values = words.as_chunks::<DIGEST_LANES>().0.iter();
+        values.map(lanes_digest).collect()
     };
     // The mask of held MPC term `k` for signing term `s` at each position.
     let masks: Vec<Vec<Option<Vec<Vec<Digest>>>>> = (0..party.held.len())
         .map(|k| {
             let masks = |s: usize| {
                 let draw = |p: usize| {
-                    let words = party.conversion_mask(&party.seeds[k], channel, s, p, 2 * positions[p].len());
+                    let words =
+                        party.conversion_mask(&party.seeds[k], channel, s, p, DIGEST_LANES * positions[p].len());
                     digests(&words)
                 };
                 (0..positions.len()).map(draw).collect()
@@ -520,7 +534,7 @@ async fn convert(
     #[cfg(test)]
     let outgoing = (party.tamper)(channel, outgoing);
     let received = channel.exchange(outgoing).await?;
-    let correction_words: usize = positions.iter().map(|xs| 2 * xs.len()).sum();
+    let correction_words: usize = positions.iter().map(|xs| DIGEST_LANES * xs.len()).sum();
     let mut copies: Vec<Option<Vec<u64>>> = (0..conversion.len())
         .map(|s| own[s].is_some().then(|| words(s, id)))
         .collect();
@@ -540,7 +554,7 @@ async fn convert(
     tuples.input_words += most * correction_words;
     let mut inputs: Inputs = positions
         .iter()
-        .map(|xs| vec![vec![[0; 16]; xs.len()]; party.held.len()])
+        .map(|xs| vec![vec![[0; N]; xs.len()]; party.held.len()])
         .collect();
     for (k, &term) in party.held.iter().enumerate() {
         for s in (0..conversion.len()).filter(|&s| conversion[s].star == term) {
@@ -564,16 +578,17 @@ async fn convert(
     Ok(inputs)
 }
 
-/// Adds the values `values[k][instance]` of the held MPC terms into the lanes `lanes` of their parts. The public part
-/// does not change.
-fn add_inputs<const W: usize>(values: &[Vec<Digest>], blocks: &mut Replicated<W>, lanes: [usize; 2]) {
+/// Adds the values `values[k][instance]` of the held MPC terms into the `DIGEST_LANES` lanes from `first` of their
+/// parts. The public part does not change.
+fn add_inputs<const W: usize>(values: &[Vec<Digest>], blocks: &mut Replicated<W>, first: usize) {
     let instances = values.first().map_or(0, Vec::len);
     for (b, block) in blocks.blocks_mut().enumerate() {
         for slot in (0..LANES).take_while(|slot| b * LANES + slot < instances) {
             for (values, words) in values.iter().zip(&mut block[1..]) {
-                let [low, high] = digest_lanes(&values[b * LANES + slot]);
-                words[lanes[0]].0[slot] ^= low;
-                words[lanes[1]].0[slot] ^= high;
+                let lanes = digest_lanes(&values[b * LANES + slot]);
+                for (l, lane) in lanes.into_iter().enumerate() {
+                    words[first + l].0[slot] ^= lane;
+                }
             }
         }
     }
@@ -655,7 +670,7 @@ async fn party(
 ///
 /// The kind byte is 3. The two layers had the kinds 1 and 2, and the Lean proofs in `formal/` give their vectors. A key
 /// with a VRF tree also votes on its root, with the kind byte 4.
-fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: Option<&[u8; 32]>) -> Key {
+fn tree_vote(cpk: &[ChainRow], commitments: &[Digest], root: &Digest, vrf_root: Option<&lean_vrf::VrfValue>) -> Key {
     let (rows, commitments) = (cpk.as_flattened().as_flattened(), commitments.as_flattened());
     match vrf_root {
         None => tagged_hash(VOTE, &[&[3], rows, commitments, root]),
@@ -723,7 +738,7 @@ pub async fn keygen(
     // The VRF tree over slots `0..vrf_slots`, in the clear: every operator builds the same one.
     let vrf_root = (vrf_slots > 0).then(|| {
         // Upstream takes the seed by value and keeps it in the key, which does not zero it on drop.
-        let key = lean_vrf::VrfKey::pruned(*vrf_seed, 0..vrf_slots).expect("a nonempty slot range");
+        let key = lean_vrf::VrfKey::pruned(*vrf_seed, 0..=vrf_slots - 1).expect("a nonempty slot range");
         key.root()
     });
     let public_parameter = operator.public_parameter;
@@ -964,7 +979,7 @@ pub mod tests {
 
     /// [`local_ceremony`] for any signing group.
     fn group_ceremony(group: &Group, reshare: Reshare, batch_size: usize) -> Vec<(u64, [u64; 2])> {
-        let (public_parameter, keys) = ([9; 16], [5, 9_000]);
+        let (public_parameter, keys) = ([9; N], [5, 9_000]);
         let outcomes = group_operators(group, reshare, batch_size, async |party, all_seeds| {
             let party = Arc::new(party);
             let concurrency = 2 << party.id;
@@ -982,7 +997,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_ceremony_matches_the_trusted_dealer_at_each_batch_size_with_36288_ands_per_hash() {
+    fn a_ceremony_matches_the_trusted_dealer_at_each_batch_size_with_36992_ands_per_hash() {
         // The rounds of a chain batch and of a commitment batch. The commitment batch holds one
         // word of keys, and a full commitment batch of 128 keys takes 100 or 76 rounds.
         let expected_rounds = |reshare, batch_size| match (reshare, batch_size) {
@@ -1000,7 +1015,7 @@ pub mod tests {
                 // so the commitments of the two keys take the hashes of one word.
                 let hashes = 2 * V * 3 + LANES;
                 for (ands, rounds) in local_ceremony(t, reshare, batch_size) {
-                    assert_eq!(ands, hashes as u64 * 36_288);
+                    assert_eq!(ands, hashes as u64 * 36_992);
                     if let Some(expected_rounds) = expected_rounds {
                         assert_eq!(rounds, expected_rounds, "{reshare:?} at {batch_size}");
                     }
@@ -1012,16 +1027,16 @@ pub mod tests {
     /// The chain steps of the circuit equal the chain steps of leanVM, `lean_xmss::internals::chain`, for chains, steps
     /// and leaf indices up to the top bits. The circuit hashes the threshold PRF values of the instances in MPC from the
     /// public lanes of `hash_public`, and the opened outputs must be the upstream steps. The cleartext input
-    /// `P || A || value || LE_128(chain)` of the lanes must give the same steps.
+    /// `P || ADRSc || value` of the lanes must give the same steps.
     #[test]
     fn the_chain_steps_of_the_circuit_match_the_upstream_chain_steps() {
-        let public_parameter = [0xa5; 16];
+        let public_parameter = [0xa5; N];
         let instances: Vec<(u32, usize, usize)> = [0, 9, 0x1_0005, (1 << 31) - 1, u32::MAX]
             .into_iter()
-            .flat_map(|e| [0, 1, 57, 58, 63].map(|chain| (e, chain)))
+            .flat_map(|e| [0, 1, 57, 64, V - 1].map(|chain| (e, chain)))
             .flat_map(|(e, chain)| (0..3).map(move |step| (e, chain, step)))
             .collect();
-        let xs: Vec<Digest> = instances
+        let xs: Vec<PrfInput> = instances
             .iter()
             .map(|&(e, chain, step)| prf_address(e, chain, step))
             .collect();
@@ -1036,14 +1051,11 @@ pub mod tests {
         // The cleartext lanes.
         let all_seeds: Vec<Key> = (0..3u8).map(|k| [k; 32]).collect();
         for ((&(e, chain, step), &x), expected) in instances.iter().zip(&xs).zip(upstream(&all_seeds)) {
-            let ([p0, p1, a0, a1], [s0, s1]) = hash_public(&public_parameter, e, chain, step);
-            let [y0, y1] = digest_lanes(&prawns::prf(&all_seeds, x));
-            let input: Vec<u8> = [p0, p1, a0, a1, y0, y1, s0, s1]
-                .iter()
-                .flat_map(|lane| lane.to_le_bytes())
-                .collect();
-            assert_eq!(input.len(), 64);
-            assert_eq!(keccak(&input)[..16], expected, "e {e}, chain {chain}, step {step}");
+            let prefix = hash_public(&public_parameter, e, chain, step);
+            let mut input: Vec<u8> = prefix.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+            input.extend_from_slice(&prawns::prf(&all_seeds, x));
+            assert_eq!(input.len(), 58);
+            assert_eq!(keccak(&input)[..N], expected, "e {e}, chain {chain}, step {step}");
         }
         for t in [2, 3] {
             let outcomes = local_parties(t, Reshare::Peer, async |party, all_seeds| {
@@ -1053,7 +1065,7 @@ pub mod tests {
                 let inputs = convert(&party, &mut channel, std::slice::from_ref(&xs), &mut tuples)
                     .await
                     .unwrap();
-                add_inputs(&inputs[0], &mut state, [0, 1]);
+                add_inputs(&inputs[0], &mut state, 0);
                 let public = |k: usize| {
                     let &(e, chain, step) = instances.get(k)?;
                     Some(hash_public(&public_parameter, e, chain, step))
@@ -1064,7 +1076,7 @@ pub mod tests {
                 let opened = party.open(&mut channel, &state).await.unwrap();
                 let steps: Vec<Digest> = opened
                     .iter()
-                    .flat_map(|lanes| (0..LANES).map(move |slot| lanes_digest(lanes[0].0[slot], lanes[1].0[slot])))
+                    .flat_map(|lanes| (0..LANES).map(move |slot| lanes_digest(&from_fn(|l| lanes[l].0[slot]))))
                     .take(instances.len())
                     .collect();
                 (steps, upstream(&all_seeds))
@@ -1121,7 +1133,7 @@ pub mod tests {
                 }
                 let party = Arc::new(party);
                 let keys = async || {
-                    let (leaves, ..) = ceremony(&party, [9; 16], &[5, 9_000], 1).await?;
+                    let (leaves, ..) = ceremony(&party, [9; N], &[5, 9_000], 1).await?;
                     Ok((leaves, [7; 32]))
                 };
                 match vote {
@@ -1452,18 +1464,18 @@ pub mod tests {
 
     #[test]
     fn the_tree_vote_hashes_the_tag_the_kind_the_rows_the_commitments_and_the_root() {
-        let digest = |byte: u8| [byte; 16];
+        let digest = |byte: u8| [byte; N];
         let cpk = [[digest(1), digest(2), digest(3)], [digest(4), digest(5), digest(6)]];
         let commitments = [digest(7), digest(8)];
-        let root = lanes_digest(9, 10);
+        let root = lanes_digest(&[9, 10, 11]);
         let expected = [
             vote_head(3),
             (1..=6).flat_map(digest).collect(),
             (7..=8).flat_map(digest).collect(),
-            [9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0].to_vec(),
+            [9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 11, 0].to_vec(),
         ]
         .concat();
-        assert_eq!(expected.len(), 33 + 9 * 16);
+        assert_eq!(expected.len(), 33 + 9 * N);
         assert_eq!(tree_vote(&cpk, &commitments, &root, None), keccak(&expected));
     }
 
@@ -1484,7 +1496,7 @@ pub mod tests {
         for batch_size in [4, 128] {
             for reshare in [Reshare::Collector, Reshare::Peer] {
                 for (ands, rounds) in group_ceremony(&three_of_four(), reshare, batch_size) {
-                    assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_288);
+                    assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_992);
                     assert_eq!(
                         Some(rounds),
                         expected_rounds(reshare, batch_size),
@@ -1505,7 +1517,7 @@ pub mod tests {
         assert!(counts.iter().min() != counts.iter().max(), "{counts:?}");
         for reshare in [Reshare::Collector, Reshare::Peer] {
             for (ands, rounds) in group_ceremony(&group.sign, reshare, 4) {
-                assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_288);
+                assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_992);
                 let expected = if reshare == Reshare::Collector {
                     [189, 91]
                 } else {
@@ -1527,7 +1539,7 @@ pub mod tests {
             }
             let party = Arc::new(party);
             let keys = async || {
-                let (leaves, ..) = ceremony(&party, [9; 16], &[5], 1).await?;
+                let (leaves, ..) = ceremony(&party, [9; N], &[5], 1).await?;
                 Ok((leaves, [7; 32]))
             };
             match vote {
@@ -1555,7 +1567,7 @@ pub mod tests {
         // Each operator in turn computes `c_S` from a wrong `f_S` at one address of each batch, for its copy and the
         // copies that it sends. Its co-holder of `S` holds the true value, so the views of `T*_S` differ.
         let wrong_prf: fn(&mut Party) = |party| {
-            party.corrections = |_, _, _, p, i, c| if (p, i) == (1, 2) { xor(c, [1; 16]) } else { c };
+            party.corrections = |_, _, _, p, i, c| if (p, i) == (1, 2) { xor(c, [1; N]) } else { c };
         };
         for corrupt in 0..4 {
             all_honest_abort(corrupt, wrong_prf, "sends other view values");
@@ -1567,14 +1579,14 @@ pub mod tests {
             party.corrections = |from, _, to, p, i, c| match to != from && (p, i) == (0, 3) {
                 true => {
                     let mut c = c;
-                    c[15] ^= 0x80;
+                    c[N - 1] ^= 0x80;
                     c
                 }
                 false => c,
             };
         };
         let same_shift: fn(&mut Party) = |party| {
-            party.corrections = |from, _, to, _, _, c| if to != from { xor(c, [5; 16]) } else { c };
+            party.corrections = |from, _, to, _, _, c| if to != from { xor(c, [5; N]) } else { c };
         };
         for corrupt in 0..4 {
             assert!(group.conversion.iter().any(|conversion| conversion.sender == corrupt));
@@ -1624,7 +1636,7 @@ pub mod tests {
             BATCH_SIZE,
             async |mut party, all_seeds| {
                 party.session = session;
-                let positions: Vec<Vec<Digest>> =
+                let positions: Vec<Vec<PrfInput>> =
                     (0..3).map(|p| (0..8).map(|e| prf_address(e, 7, p)).collect()).collect();
                 let mut channel = party.network.channel();
                 let mut tuples = Tuples::new(&party, 0);
@@ -1649,7 +1661,7 @@ pub mod tests {
                 assert!(copies.iter().all(|&copy| copy == copies[0]), "term {k} at {p}, {i}");
                 copies[0]
             };
-            let opened = (0..group.terms.len()).map(term).fold([0; 16], xor);
+            let opened = (0..group.terms.len()).map(term).fold([0; N], xor);
             assert_eq!(opened, prawns::prf(all_seeds, x));
         }
     }
@@ -1675,15 +1687,15 @@ pub mod tests {
             let mut received: Vec<(usize, Vec<u64>)> = vec![];
             for (k, &term) in party.held.iter().enumerate() {
                 let corrections = (0..group.conversion.len()).filter(|&s| group.conversion[s].star == term);
-                for (s, words) in corrections.zip(views[k].chunks(2 * 24)) {
+                for (s, words) in corrections.zip(views[k].chunks(DIGEST_LANES * 24)) {
                     if group.conversion[s].receivers.contains(&r) {
                         received.push((s, words.to_vec()));
                     }
                 }
             }
             assert!(!received.is_empty(), "operator {r} receives corrections");
-            let mut sum_c = vec![0; 48];
-            let mut sum_f = vec![0; 48];
+            let mut sum_c = vec![0; DIGEST_LANES * 24];
+            let mut sum_f = vec![0; DIGEST_LANES * 24];
             for (s, words) in &received {
                 // `c_S + f_S` is the conversion mask of the one masked term of `S`, which holds `r`.
                 let f: Vec<u64> = (0..3)
@@ -1694,8 +1706,14 @@ pub mod tests {
                     panic!("one masked term at 3-of-4")
                 };
                 assert!(!group.holds(r, masked), "operator {r} holds the key of its mask");
+                // The mask of a value is its `DIGEST_LANES` words, truncated to `N` bytes.
                 let mask: Vec<u64> = (0..3)
-                    .flat_map(|p| party.conversion_mask(&mpc_key(masked), &channel, *s, p, 16))
+                    .flat_map(|p| party.conversion_mask(&mpc_key(masked), &channel, *s, p, DIGEST_LANES * 8))
+                    .enumerate()
+                    .map(|(w, word)| match w % DIGEST_LANES == DIGEST_LANES - 1 {
+                        true => word & circuit::LAST_LANE_MASK,
+                        false => word,
+                    })
                     .collect();
                 let unmasked: Vec<u64> = words.iter().zip(&f).map(|(c, f)| c ^ f).collect();
                 assert_eq!(unmasked, mask, "operator {r}, signing term {s}");
@@ -1841,7 +1859,7 @@ pub mod tests {
             assert!(!store::key_exists(&dirs[id]) && !store::tree_file(&dirs[id]).exists());
             assert_eq!(mpc_keys.as_ref().unwrap().len(), 3);
             let (group, loaded) = Operator::from_bytes(operator).unwrap();
-            assert_eq!((group.n, group.t, operator.len()), (4, 3, 3 + 16 + 32 * (3 + 4)));
+            assert_eq!((group.n, group.t, operator.len()), (4, 3, 3 + N + 32 * (3 + 4)));
             assert_eq!(operator[..3], [0x80 | 3, id as u8, 4]);
             assert!(mpc_keys.as_ref().unwrap().iter().all(|key| !loaded.sk.contains(key)));
         }
