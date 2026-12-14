@@ -91,7 +91,10 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
     let mut cache: Option<Vec<u8>> = None;
     for (i, dir) in dirs.iter().enumerate() {
         let cache_path = dir.join("cache.ssz");
-        let (public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
+        let (mut public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
+        assert_eq!(public.cache.hash_tree_root, Some(cache_root(&shape)));
+        // The vector keystores do not carry the proposed `cache.hash_tree_root`; the README lists it.
+        public.cache.hash_tree_root = None;
         let bytes = fs::read(&cache_path).unwrap();
         assert!(
             cache.as_ref().is_none_or(|cache| *cache == bytes),
@@ -224,6 +227,8 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
     for (i, dir) in dirs.iter().enumerate() {
         let cache_path = dir.join("cache.ssz");
         let (mut public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
+        assert_eq!(public.cache.hash_tree_root, Some(cache_root(SPARSE)));
+        public.cache.hash_tree_root = None;
         // The store keeps a prefix of slots; this key's tree starts at slot 5.
         public.vrf = Some(crate::keystore::Vrf {
             root: vrf_root,
@@ -296,6 +301,7 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
             &crate::keystore::CacheId {
                 sha256: Sha256::digest(&cache).into(),
                 size: cache.len() as u64,
+                hash_tree_root: None,
             },
             &sparse_ranges(),
         )
@@ -346,6 +352,74 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/erc")
+}
+
+/// The SSZ `hash_tree_root` of the cache of each vector, as `vectors/erc/README.md` and the ERC's assets list it
+/// ("Proposed: SSZ root of each cache"), computed independently with `remerkleable`.
+fn cache_root(shape: &str) -> [u8; 32] {
+    let root = match shape {
+        "2-of-3" => "61393fa0f5da324626cc03a5ff8cd506e79d3e487bfda26ce4e8e7a642f3b780",
+        "3-of-4" => "41369a725b6d4fd05cc61e07ec0e3dadee819815692d4cd14b99e448f0a48b47",
+        "3-of-5" => "9c21fac084e0de2d83df659a4ed41a7a509cab59c0db30cb7e150dc608864e69",
+        "sparse-3-of-4" => "5896c6f389f726c0df2b684c75d70bd1bd72cbe09e8f3acfdfa236850dde65eb",
+        other => panic!("no vector {other}"),
+    };
+    hex::decode(root).unwrap().try_into().unwrap()
+}
+
+/// The committed vector caches give the README's roots, and every leaf's commitment proof, 50 + 32 d bytes, verifies
+/// against that constant with a header built from the keystore alone; a changed byte anywhere in a proof, or a proof
+/// for the neighbouring leaf, does not.
+#[test]
+fn the_erc_vector_caches_give_their_roots_and_commitment_proofs() {
+    use crate::cache::{self, Cache, Header};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/erc");
+    let mut proofs = 0;
+    for shape in ["2-of-3", "3-of-4", "3-of-5", "sparse-3-of-4"] {
+        let keystore = Keystore::read(&dir.join(format!("{shape}/keystore-0-scrypt.json"))).unwrap();
+        let public = keystore.public().unwrap();
+        let ranges = public.leaves.ranges().unwrap();
+        let root = cache_root(shape);
+        let id = crate::keystore::CacheId {
+            hash_tree_root: Some(root),
+            ..public.cache
+        };
+        let cache = Cache::open(&dir.join(format!("{shape}/cache.ssz")), &public.pubkey, &id, &ranges).unwrap();
+        assert_eq!(cache.hash_tree_root(), root, "{shape}");
+        let header = Header {
+            ranges: ranges.clone(),
+            public_parameter: wots::pk_parameter(&public.pubkey),
+            root: wots::pk_root(&public.pubkey),
+        };
+        let leaves: Vec<u32> = ranges.leaves().collect();
+        for (k, &leaf) in leaves.iter().enumerate() {
+            let proof = cache.proof(leaf).unwrap().bytes();
+            assert_eq!(proof.len(), cache::proof_size(ranges.count()));
+            assert_eq!(
+                cache::verify_commitment(&header, &root, leaf, &proof),
+                Ok(cache.commitment(leaf))
+            );
+            for at in [0, cache::PROOF_FIXED - 1, proof.len() - 1] {
+                let mut bad = proof.clone();
+                bad[at] ^= 1;
+                assert!(cache::verify_commitment(&header, &root, leaf, &bad).is_err());
+            }
+            let other = leaves[(k + 1) % leaves.len()];
+            assert!(cache::verify_commitment(&header, &root, other, &proof).is_err());
+            proofs += 1;
+        }
+        // Another cache's root refuses the open.
+        let other = crate::keystore::CacheId {
+            hash_tree_root: Some([7; 32]),
+            ..public.cache
+        };
+        let error = Cache::open(&dir.join(format!("{shape}/cache.ssz")), &public.pubkey, &other, &ranges).err();
+        assert_eq!(
+            error,
+            Some("the SSZ root of the cache is not the cache.hash_tree_root of the keystore".into())
+        );
+    }
+    assert_eq!(proofs, 63);
 }
 
 #[test]

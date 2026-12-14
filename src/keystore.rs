@@ -109,11 +109,28 @@ pub struct VrfField {
     pub slots: LeafRange,
 }
 
-/// The `cache` of a keystore: the SHA-256 of the public cache in hex and its size in bytes.
+/// The `cache` of a keystore: the SHA-256 of the public cache in hex, its size in bytes and, if known, its SSZ
+/// `hash_tree_root` in hex (the ERC's proposed field, which a signer-only open requires).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CacheField {
     pub sha256: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_tree_root: Option<String>,
+}
+
+impl CacheField {
+    fn id(&self) -> Result<CacheId, String> {
+        Ok(CacheId {
+            sha256: hex_bytes(&self.sha256, "cache.sha256")?,
+            size: self.size,
+            hash_tree_root: self
+                .hash_tree_root
+                .as_deref()
+                .map(|root| hex_bytes(root, "cache.hash_tree_root"))
+                .transpose()?,
+        })
+    }
 }
 
 /// The `leaves` of a keystore: its ranges.
@@ -317,11 +334,13 @@ pub struct Vrf {
     pub slots: (u32, u32),
 }
 
-/// The public cache that a keystore names: its SHA-256 and its size.
+/// The public cache that a keystore names: its SHA-256, its size and, if the keystore has it, its SSZ
+/// `hash_tree_root`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheId {
     pub sha256: [u8; 32],
     pub size: u64,
+    pub hash_tree_root: Option<[u8; 32]>,
 }
 
 /// The clear fields of a keystore, decoded. The leaves are checked only by [`Leaves::ranges`], step 3 of Loading.
@@ -642,6 +661,7 @@ impl Keystore {
             cache: CacheField {
                 sha256: hex::encode(public.cache.sha256),
                 size: public.cache.size,
+                hash_tree_root: public.cache.hash_tree_root.map(hex::encode),
             },
             context: public.context.map(hex::encode),
         }
@@ -693,10 +713,7 @@ impl Keystore {
             leaves: self.leaves.clone(),
             layout: self.layout.clone(),
             vrf,
-            cache: CacheId {
-                sha256: hex_bytes(&self.cache.sha256, "cache.sha256")?,
-                size: self.cache.size,
-            },
+            cache: self.cache.id()?,
             context: self.context.as_deref().map(|c| hex_bytes(c, "context")).transpose()?,
         })
     }
@@ -714,10 +731,7 @@ impl Keystore {
             threshold: fields.threshold,
             operators: fields.operators,
             leaves: fields.leaves.ranges()?,
-            cache: CacheId {
-                sha256: hex_bytes(&fields.cache.sha256, "cache.sha256")?,
-                size: fields.cache.size,
-            },
+            cache: fields.cache.id()?,
         })
     }
 
@@ -803,6 +817,7 @@ mod tests {
             cache: CacheId {
                 sha256: [5; 32],
                 size: 1 << 20,
+                hash_tree_root: None,
             },
             context: None,
         }

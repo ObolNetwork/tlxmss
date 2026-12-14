@@ -74,13 +74,16 @@ pub const ERC_SCHEMA_3DAB0A8A: &str = r##"{
     }
 }"##;
 
-/// The ERC schema with the two fixes this crate proposes: `pubkey` and `vrf.root` are 36 bytes (72 hex characters),
+/// The ERC schema with the fixes this crate proposes, and its proposed optional `cache.hash_tree_root`: `pubkey` and `vrf.root` are 36 bytes (72 hex characters),
 /// as the ERC's table and `lean_vrf::VRF_VALUE_LEN` have them, not 32.
 pub fn fixed_schema() -> Value {
     let mut schema: Value = serde_json::from_str(ERC_SCHEMA_3DAB0A8A).unwrap();
     let properties = &mut schema["definitions"]["ThresholdKeystore"]["properties"];
     properties["pubkey"]["pattern"] = "^[0-9a-f]{72}$".into();
     properties["vrf"]["properties"]["root"]["pattern"] = "^[0-9a-f]{72}$".into();
+    // The ERC's proposed `cache.hash_tree_root`, optional.
+    properties["cache"]["properties"]["hash_tree_root"] =
+        serde_json::json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" });
     schema
 }
 

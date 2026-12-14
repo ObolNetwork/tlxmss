@@ -49,8 +49,23 @@
 //! `y_3` with [`wots::Levels`] and checks the root against the public key.
 //!
 //! This is the `Cache` of the threshold keystore ERC (its `LeafRange`, `CacheHeader` and `CacheLeaf` are `Range`,
-//! `Header` and `Key` here). The ERC gives the list of leaves the limit `2^32`; it only enters a `hash_tree_root` of the
-//! whole cache, which nothing computes, and tlxmss builds at most `wots::MAX_KEYS = 2^31` leaves.
+//! `Header` and `Key` here). The ERC gives the list of leaves the limit `2^32`, which enters only the `hash_tree_root`
+//! of the whole cache; tlxmss builds at most `wots::MAX_KEYS = 2^31` leaves, so the file layout is the same.
+//!
+//! **The SSZ root and commitment proofs** (the ERC's proposed `cache.hash_tree_root`). [`export`] and [`Cache::open`]
+//! compute the `hash_tree_root` of `Cache` in the same pass as the SHA-256, from the same bytes. The list of `L` keys
+//! is merkleized as a dense tree of depth `d = ceil(log2 L)` over the key roots (padded with zero subtrees), extended by
+//! the zero-subtree roots of heights `d` to 31 to the limit `2^32`, with `L` mixed in; the root is then
+//! `SHA256(header_root || list_root)`. The key at list position `k` is at generalized index `6·2^32 + k`, and its
+//! commitment is that key's right child.
+//!
+//! A commitment proof ([`CommitmentProof`]) for leaf `e` at position `k` is the 18-byte commitment, the 32-byte root of
+//! the key's rows and exactly `d` sibling roots bottom-up: `50 + 32 d` bytes, 530 for 16,952 leaves and 658 for
+//! 312,336. [`verify_commitment`] rebuilds the key root as `SHA256(rows_root || commitment padded to 32 bytes)`, climbs
+//! with the bits of `k`, adds the zero subtrees and `L` and hashes with a header root that the caller computes from
+//! trusted fields (the keystore's ranges and public key), never from the supplier of the proof. A proof shows
+//! membership only: that the commitment is the one in the cache of that root. That the cache is right is what the
+//! ceremony's full check shows.
 //!
 //! [`Cache::open`] runs step 4 of the ERC's Loading: the size against the keystore's `cache.size`, the scheme and the
 //! parameter set of the header, its ranges against the keystore's `leaves`, its `P` and root against `pubkey`, and,
@@ -85,6 +100,158 @@ const _: () = assert!(PARAMETER_SET.len() <= NAME_LIMIT);
 
 /// The keys that a load reads and hashes at once.
 const BLOCK: usize = 1024;
+
+/// The bytes of a commitment proof before its siblings: the commitment and the root of the rows.
+pub const PROOF_FIXED: usize = N + 32;
+
+/// The most bytes of a commitment proof, for a list of `2^32` keys.
+pub const PROOF_MAX: usize = PROOF_FIXED + 32 * LIST_DEPTH;
+
+/// The depth of the list of keys under its limit `2^32`.
+const LIST_DEPTH: usize = 32;
+
+/// The depth `ceil(log2 count)` of the dense tree of `count` keys, 0 for one key.
+pub fn depth(count: u64) -> usize {
+    match count {
+        0 | 1 => 0,
+        count => (64 - (count - 1).leading_zeros()) as usize,
+    }
+}
+
+/// The bytes of a commitment proof for a key of `count` leaves.
+pub fn proof_size(count: u64) -> usize {
+    PROOF_FIXED + 32 * depth(count)
+}
+
+/// `SHA256(left || right)`.
+fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(left);
+    hash.update(right);
+    hash.finalize().into()
+}
+
+/// The roots of the zero subtrees of heights 0 to 32.
+fn zero_hashes() -> [[u8; 32]; LIST_DEPTH + 1] {
+    let mut zeros = [[0; 32]; LIST_DEPTH + 1];
+    for h in 1..=LIST_DEPTH {
+        zeros[h] = hash_pair(&zeros[h - 1], &zeros[h - 1]);
+    }
+    zeros
+}
+
+/// The SSZ root of the rows of a key, from its serialization (the rows, then the commitment).
+fn rows_root(key: &[u8]) -> [u8; 32] {
+    let rows: Vec<[u8; 32]> = key[..ROW_SIZE * V]
+        .chunks(ROW_SIZE)
+        .map(|row| merkleize(&from_fn::<[u8; 32], 3, _>(|k| chunk(&row[N * k..N * k + N]))))
+        .collect();
+    merkleize(&rows)
+}
+
+/// The SSZ root of a key from the root of its rows and its commitment.
+fn record_root(rows_root: &[u8; 32], commitment: &Digest) -> [u8; 32] {
+    hash_pair(rows_root, &chunk(commitment))
+}
+
+/// The SSZ root of a key from its serialization.
+fn key_root(key: &[u8]) -> [u8; 32] {
+    record_root(&rows_root(key), key[ROW_SIZE * V..KEY_SIZE].try_into().unwrap())
+}
+
+/// The dense tree of the key roots `records`, padded with zero subtrees to depth [`depth`]: the levels of heights 1 to
+/// `d` (the last holds the one node of height `d`), and the node of height `d` itself.
+fn dense_tree(records: Vec<[u8; 32]>) -> (Vec<Vec<[u8; 32]>>, [u8; 32]) {
+    let zeros = zero_hashes();
+    let d = depth(records.len() as u64);
+    let mut levels: Vec<Vec<[u8; 32]>> = Vec::with_capacity(d);
+    let mut level = records;
+    for h in 0..d {
+        let next: Vec<[u8; 32]> = level
+            .chunks(2)
+            .map(|pair| hash_pair(&pair[0], pair.get(1).unwrap_or(&zeros[h])))
+            .collect();
+        levels.push(std::mem::replace(&mut level, next));
+    }
+    let top = level.first().copied().unwrap_or(zeros[0]);
+    // The level of height 0, the key roots, is not kept: a proof rebuilds two of them from the file.
+    if !levels.is_empty() {
+        levels.remove(0);
+        levels.push(level);
+    }
+    (levels, top)
+}
+
+/// The `hash_tree_root` of a `Cache` from its header root and the node of height `d` of its `count` keys.
+fn cache_root(header_root: &[u8; 32], top: &[u8; 32], count: u64) -> [u8; 32] {
+    let zeros = zero_hashes();
+    let node = (depth(count)..LIST_DEPTH).fold(*top, |node, h| hash_pair(&node, &zeros[h]));
+    hash_pair(header_root, &mix_in_length(&node, count as usize))
+}
+
+/// The proof that a commitment is the one of a leaf in the cache of a `hash_tree_root`: the commitment, the root of
+/// the rows of its key and the `d` sibling roots from the key up to height `d`, bottom-up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitmentProof {
+    pub commitment: Digest,
+    pub rows_root: [u8; 32],
+    pub branch: Vec<[u8; 32]>,
+}
+
+impl CommitmentProof {
+    /// `commitment || rows_root || branch`.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(PROOF_FIXED + 32 * self.branch.len());
+        bytes.extend_from_slice(&self.commitment);
+        bytes.extend_from_slice(&self.rows_root);
+        self.branch.iter().for_each(|node| bytes.extend_from_slice(node));
+        bytes
+    }
+
+    /// The proof of `bytes` for a key of `count` leaves: exactly [`proof_size`] bytes.
+    pub fn parse(bytes: &[u8], count: u64) -> Result<CommitmentProof, String> {
+        let size = proof_size(count);
+        if bytes.len() != size {
+            return Err(format!(
+                "a commitment proof for {count} leaves has {size} bytes, not {}",
+                bytes.len()
+            ));
+        }
+        Ok(CommitmentProof {
+            commitment: bytes[..N].try_into().unwrap(),
+            rows_root: bytes[N..PROOF_FIXED].try_into().unwrap(),
+            branch: bytes[PROOF_FIXED..]
+                .chunks(32)
+                .map(|node| node.try_into().unwrap())
+                .collect(),
+        })
+    }
+}
+
+/// The commitment of `leaf` from the proof `proof`, if it proves it in the cache of `header` whose `hash_tree_root` is
+/// `root`. `header` must be built from trusted fields: the keystore's ranges and the halves of its public key. It
+/// refuses a leaf the ranges do not cover and a proof of another length than [`proof_size`].
+pub fn verify_commitment(header: &Header, root: &[u8; 32], leaf: u32, proof: &[u8]) -> Result<Digest, String> {
+    let k = header
+        .ranges
+        .offset(leaf)
+        .ok_or_else(|| format!("leaf {leaf} has no key"))? as u64;
+    let count = header.ranges.count();
+    let proof = CommitmentProof::parse(proof, count)?;
+    let mut node = record_root(&proof.rows_root, &proof.commitment);
+    for (h, sibling) in proof.branch.iter().enumerate() {
+        node = match k >> h & 1 {
+            0 => hash_pair(&node, sibling),
+            _ => hash_pair(sibling, &node),
+        };
+    }
+    match cache_root(&header.hash_tree_root(), &node, count) == *root {
+        true => Ok(proof.commitment),
+        false => Err(format!(
+            "the commitment proof of leaf {leaf} does not give the cache root"
+        )),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
@@ -272,21 +439,29 @@ pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<CacheI
     let offsets = [8u32, keys_start(header.ranges.as_slice().len()) as u32].map(u32::to_le_bytes);
     write(&offsets.concat()).map_err(error)?;
     write(&header.bytes()).map_err(error)?;
+    let mut records = Vec::with_capacity(header.ranges.count() as usize);
     for leaf in header.ranges.leaves() {
-        write(&key_bytes(&tree.cpk(leaf), &tree.commitment(leaf))).map_err(error)?;
+        let key = key_bytes(&tree.cpk(leaf), &tree.commitment(leaf));
+        records.push(key_root(&key));
+        write(&key).map_err(error)?;
     }
     let file = writer.into_inner().map_err(|e| error(e.into_error()))?;
     file.sync_all().map_err(error)?;
+    let count = records.len() as u64;
+    let (_, top) = dense_tree(records);
     Ok(CacheId {
         sha256: hash.finalize().into(),
         size,
+        hash_tree_root: Some(cache_root(&header.hash_tree_root(), &top, count)),
     })
 }
 
 /// An open cache, with the Merkle levels that its chain ends give and the commitments of its keys. It reads the rows of
 /// a key from the file when a signing needs them, but never a commitment: the commitments are those of the scan that
 /// checked the SHA-256, kept in memory, so a write to the file after the open (the open descriptor does not stop one)
-/// cannot admit another `ρ_e` for a leaf. 18 bytes per leaf: 282,384 bytes for 15,688 leaves.
+/// cannot admit another `ρ_e` for a leaf. 18 bytes per leaf: 282,384 bytes for 15,688 leaves. It also keeps the SSZ
+/// tree of its keys from height 1 up (32 bytes per leaf), so it serves a commitment proof with two key reads and no
+/// scan.
 pub struct Cache {
     file: File,
     pub ranges: Ranges,
@@ -297,12 +472,19 @@ pub struct Cache {
     commitments: Vec<Digest>,
     /// The SHA-256 of the file that the scan checked.
     sha256: [u8; 32],
+    /// The SSZ `hash_tree_root` of the file, from the same scan.
+    hash_tree_root: [u8; 32],
+    /// The levels of heights 1 to `d` of the dense tree of the key roots ([`dense_tree`]).
+    levels_ssz: Vec<Vec<[u8; 32]>>,
+    /// The node of height `d`.
+    top: [u8; 32],
 }
 
 impl Cache {
     /// Opens the cache that a keystore names, step 4 of the ERC's Loading. It reads the file once: its size must be
     /// `id.size` and its SHA-256 `id.sha256`, its header must have this crate's scheme and parameter set, the ranges
-    /// `leaves` and the `P` and root of `public_key`, and the tree of its chain ends must have that root.
+    /// `leaves` and the `P` and root of `public_key`, and the tree of its chain ends must have that root. It computes
+    /// the SSZ `hash_tree_root` in the same pass, which must be `id.hash_tree_root` if that is set.
     pub fn open(path: &Path, public_key: &PublicKey, id: &CacheId, leaves: &Ranges) -> Result<Cache, String> {
         let error = |error: std::io::Error| format!("{}: {error}", path.display());
         let file = File::open(path).map_err(error)?;
@@ -349,6 +531,7 @@ impl Cache {
         let leaf_indices: Vec<u32> = header.ranges.leaves().collect();
         let mut leaves = Vec::with_capacity(keys);
         let mut commitments = Vec::with_capacity(keys);
+        let mut records = Vec::with_capacity(keys);
         let mut block = vec![0; BLOCK.min(keys) * KEY_SIZE];
         for start in (0..keys).step_by(BLOCK) {
             let count = BLOCK.min(keys - start);
@@ -361,6 +544,9 @@ impl Cache {
                     .chunks(KEY_SIZE)
                     .map(|key| -> Digest { key[ROW_SIZE * V..KEY_SIZE].try_into().unwrap() }),
             );
+            records.extend(parallel::map_collect(count, |k| {
+                key_root(&block[k * KEY_SIZE..(k + 1) * KEY_SIZE])
+            }));
             leaves.extend(parallel::map_collect(count, |k| {
                 let key = &block[k * KEY_SIZE..];
                 let end = |chain: usize| {
@@ -374,6 +560,11 @@ impl Cache {
         if <[u8; 32]>::from(hash.finalize()) != id.sha256 {
             return Err("the SHA-256 of the cache is not the cache.sha256 of the keystore".into());
         }
+        let (tree, top) = dense_tree(records);
+        let hash_tree_root = cache_root(&header.hash_tree_root(), &top, keys as u64);
+        if id.hash_tree_root.is_some_and(|root| root != hash_tree_root) {
+            return Err("the SSZ root of the cache is not the cache.hash_tree_root of the keystore".into());
+        }
         let levels = wots::Levels::new(&public_parameter, &header.ranges, leaves);
         if levels.root() != header.root {
             return Err("the chain ends of the cache do not give the root of the key".into());
@@ -385,6 +576,9 @@ impl Cache {
             levels,
             commitments,
             sha256: id.sha256,
+            hash_tree_root,
+            levels_ssz: tree,
+            top,
         })
     }
 
@@ -429,6 +623,59 @@ impl Cache {
 
     pub fn path(&self, leaf: u32) -> Vec<u8> {
         self.levels.path(leaf)
+    }
+
+    /// The SSZ `hash_tree_root` of the file, as the open computed it.
+    pub fn hash_tree_root(&self) -> [u8; 32] {
+        self.hash_tree_root
+    }
+
+    /// The SSZ root of the key at list position `k`: its rows from the file, its commitment from memory.
+    fn key_root_at(&self, k: usize) -> ([u8; 32], [u8; 32]) {
+        let rows = rows_root(&self.read(self.keys_offset + KEY_SIZE * k, ROW_SIZE * V));
+        (rows, record_root(&rows, &self.commitments[k]))
+    }
+
+    /// The commitment proof of `leaf` against [`Cache::hash_tree_root`], from the retained tree and the rows of two keys.
+    /// It refuses a leaf the cache does not cover, and fails if the rows read do not give the retained node: the file
+    /// changed after the open.
+    pub fn proof(&self, leaf: u32) -> Result<CommitmentProof, String> {
+        let k = self
+            .ranges
+            .offset(leaf)
+            .ok_or_else(|| format!("leaf {leaf} has no key"))?;
+        let count = self.keys();
+        let zeros = zero_hashes();
+        let (rows_root, own) = self.key_root_at(k);
+        let mut branch = Vec::with_capacity(depth(count as u64));
+        let changed = || "the cache file changed after it was opened".to_string();
+        match self.levels_ssz.first() {
+            None if own != self.top => return Err(changed()),
+            None => {}
+            Some(first) => {
+                let sibling = match k ^ 1 < count {
+                    true => self.key_root_at(k ^ 1).1,
+                    false => zeros[0],
+                };
+                let pair = match k & 1 {
+                    0 => hash_pair(&own, &sibling),
+                    _ => hash_pair(&sibling, &own),
+                };
+                if pair != first[k >> 1] {
+                    return Err(changed());
+                }
+                branch.push(sibling);
+            }
+        }
+        for h in 1..depth(count as u64) {
+            let level = &self.levels_ssz[h - 1];
+            branch.push(level.get((k >> h) ^ 1).copied().unwrap_or(zeros[h]));
+        }
+        Ok(CommitmentProof {
+            commitment: self.commitments[k],
+            rows_root,
+            branch,
+        })
     }
 }
 
@@ -546,6 +793,78 @@ pub mod tests {
         }
     }
 
+    /// The depth and proof size of a key of `count` leaves: 530 bytes for the devnet key, 658 for three years.
+    #[test]
+    fn a_proof_has_50_bytes_and_one_sibling_per_level_of_the_dense_tree() {
+        let sizes = [
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (8, 3),
+            (9, 4),
+            (16_952, 15),
+            (312_336, 19),
+            (1 << 31, 31),
+            (1 << 32, 32),
+        ];
+        for (count, d) in sizes {
+            assert_eq!((depth(count), proof_size(count)), (d, PROOF_FIXED + 32 * d), "{count}");
+        }
+        assert_eq!((proof_size(16_952), proof_size(312_336), PROOF_MAX), (530, 658, 1074));
+    }
+
+    /// Exported caches of 1, 8 (a power of two) and 24 leaves over three ranges: the export and the open give the same
+    /// root, every leaf's proof verifies against it, a proof is refused for another root, leaf or header, and a proof
+    /// served after the file changed under the open cache fails.
+    #[test]
+    fn a_cache_serves_a_commitment_proof_of_every_leaf() {
+        for ranges in [Ranges::prefix(1).unwrap(), Ranges::prefix(8).unwrap(), three_ranges()] {
+            let (dirs, caches) = exported(1, &ranges);
+            let (path, id) = &caches[0];
+            let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
+            let cache = Cache::open(path, &pk, id, &ranges).unwrap();
+            let root = id.hash_tree_root.unwrap();
+            assert_eq!(cache.hash_tree_root(), root);
+            let header = Header {
+                ranges: ranges.clone(),
+                public_parameter: wots::pk_parameter(&pk),
+                root: wots::pk_root(&pk),
+            };
+            for leaf in ranges.leaves() {
+                let proof = cache.proof(leaf).unwrap();
+                assert_eq!(proof.branch.len(), depth(ranges.count()));
+                let bytes = proof.bytes();
+                assert_eq!(CommitmentProof::parse(&bytes, ranges.count()), Ok(proof));
+                assert_eq!(
+                    verify_commitment(&header, &root, leaf, &bytes),
+                    Ok(cache.commitment(leaf))
+                );
+                assert!(verify_commitment(&header, &[0; 32], leaf, &bytes).is_err());
+                let other_header = Header {
+                    root: [9; N],
+                    ..header.clone()
+                };
+                assert!(verify_commitment(&other_header, &root, leaf, &bytes).is_err());
+                // One sibling more or less.
+                assert!(verify_commitment(&header, &root, leaf, &[&bytes[..], &[0; 32]].concat()).is_err());
+                if bytes.len() > PROOF_FIXED {
+                    assert!(verify_commitment(&header, &root, leaf, &bytes[..bytes.len() - 32]).is_err());
+                }
+            }
+            assert!(verify_commitment(&header, &root, 1 << 31, &cache.proof(0).unwrap().bytes()).is_err());
+            assert!(cache.proof(1 << 31).is_err());
+            // A changed row under the open cache.
+            let mut bytes = fs::read(path).unwrap();
+            bytes[keys_start(ranges.as_slice().len()) + 1] ^= 1;
+            fs::write(path, &bytes).unwrap();
+            let first = ranges.leaves().next().unwrap();
+            assert_eq!(
+                cache.proof(first).err(),
+                Some("the cache file changed after it was opened".into())
+            );
+        }
+    }
+
     /// Loading, step 4: each check of the cache. A changed file is opened both with the keystore's `cache` and with
     /// the SHA-256 and size of the changed file, so that the checks after the hash are reached.
     #[test]
@@ -561,6 +880,7 @@ pub mod tests {
             let own = CacheId {
                 sha256: Sha256::digest(changed).into(),
                 size: changed.len() as u64,
+                hash_tree_root: None,
             };
             let errors = (
                 Cache::open(path, &pk, id, &ranges).err(),
