@@ -87,7 +87,7 @@ bytes.
 
 ## Leaf records (leaf guard)
 
-One file `leafguard-{first}` per range in the records directory, written whole to a temporary file, synced, renamed
+One file `leafguard-{first}` per partition in the records directory, written whole to a temporary file, synced, renamed
 and the directory synced; `leafguard.lock` holds the single-writer lock ([`src/guard.rs`](../src/guard.rs)).
 
 | Bytes | Field |
@@ -95,15 +95,20 @@ and the directory synced; `leafguard.lock` holds the single-writer lock ([`src/g
 | 8 | magic `TLXMSSLG` |
 | 4 | version `0` |
 | 36 | group public key |
-| 4, 4, 4 | operator index, first and last leaf of the range |
-| 1 | pending (awaits its recovery fence) |
+| 32 | SHA-256 of the cache the signer opened (the pinned one for a pinned open) |
+| 4 | version of the randomizer search (`wots::GRIND_VERSION`) |
+| 4, 4, 4 | operator index, first and last leaf of the partition |
+| 1 | state: 0 enabled, 1 pending (awaits its recovery fence), 2 exhausted |
+| 4 | floor, the recovery cursor (up to the partition's exclusive end) |
 | 4 | base of the window |
 | 8 | used bits of the 64 leaves from the base |
 | 1, 4, 36 | has-last, last signed leaf, its root |
 | 36 × 64 | the roots of the window |
 | 32 | SHA-256 of all of the above |
 
-2,450 bytes in all. A record of another key, operator or range, a bad checksum or another size refuses to open. The
+2,490 bytes in all, one record per partition: the key's ranges split at the regions of the layouts
+(`layout::partitions`). A record of another key, cache, search version, operator or partition, a bad checksum or
+another size refuses to open. The
 networked signer (`tlxmss serve`) also keeps `acknowledgement{leaf}` and `certificate{leaf}` files of 36 bytes, the
 root; a recovery imports the acknowledgements.
 
