@@ -1,5 +1,5 @@
 //! This module runs the seed generation and the tree of the leanXMSS note in MPC. The tree is the single XMSS tree of
-//! height 32 of leanXMSS at leanVM 549c90a (bindings-v0.23.0, `N = 18`, `V = 72`), over the leaves of its ranges.
+//! height 32 of leanXMSS at leanVM bf2fbc09 (bindings-v0.24.0-beta.1, `N = 20`, `V = 80`), over the leaves of its ranges.
 //!
 //! - `seed_gen` gives the public parameter `P`, the term seeds of the threshold PRF and the pair keys of the signing
 //!   masks. It uses one commit-reveal, as Section 2.1 of the note asks, and an echo.

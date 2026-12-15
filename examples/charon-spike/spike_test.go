@@ -81,7 +81,7 @@ func openSigners(t *testing.T, sh shape, recordsDir string) []*Signer {
 	return signers
 }
 
-// rootFor is a signing root of 32 bytes and the 4 zero bytes that pad it to the 36 bytes that leanXMSS signs.
+// rootFor is a signing root of 32 bytes and the 8 zero bytes that pad it to the 40 bytes that leanXMSS signs.
 func rootFor(instance int64, salt string) [RootSize]byte {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], uint64(instance))

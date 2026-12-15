@@ -473,13 +473,13 @@ impl ThresholdSigner {
         self.server.id
     }
 
-    /// Signs the 36-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
+    /// Signs the 40-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
     /// acknowledge the root, so a silent operator outside the first `Q` costs no time.
     pub fn submit(&self, leaf: u32, root: Message) -> Ticket {
         self.submit_with_quorum(leaf, root, &[])
     }
 
-    /// Signs the 36-byte `root` at `leaf` with `quorum`, `t` operators that include this one. It refuses at once a
+    /// Signs the 40-byte `root` at `leaf` with `quorum`, `t` operators that include this one. It refuses at once a
     /// request that it cannot sign, and else runs the signing on the threads of the signer.
     pub fn submit_with_quorum(&self, leaf: u32, root: Message, quorum: &[usize]) -> Ticket {
         let request = Session::Sign {

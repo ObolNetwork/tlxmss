@@ -1,5 +1,5 @@
 //! This module implements the leanXMSS signature of [EIP-8450], from leanVM [`lean_xmss`]: one XMSS tree of height
-//! `LOG_LIFETIME = 32` over WOTS+C keys of `V = 72` chains of `N = 18`-byte values (144-bit leanXMSS).
+//! `LOG_LIFETIME = 32` over WOTS+C keys of `V = 80` chains of `N = 20`-byte values (160-bit leanXMSS).
 //!
 //! - `pp` is the public parameter `P`, and `e` is the leaf index of a one-time key.
 //! - [`Levels`] builds a tree of the keys of a few ranges of leaves only, with a public surrogate node beside each node
@@ -13,7 +13,7 @@
 //!   checks this.
 //!
 //! [EIP-8450]: https://eips.ethereum.org/EIPS/eip-8450
-//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss
 
 use std::array::from_fn;
 
@@ -134,7 +134,7 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
 /// - leanVM uses the address type 8. This function uses [`ADRS_SURROGATE`].
 /// - leanVM keeps one range of leaves. [`Levels`] keeps the ranges of the key, up to `ranges::MAX_RANGES`.
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/tree.rs
 pub fn surrogate(pp: &Digest, level: usize, j: u32) -> Digest {
     th(pp, &adrs(ADRS_SURROGATE, 0, level as u32, j), &[])
 }
@@ -152,7 +152,7 @@ pub fn levels(pp: &Digest, leaves: Vec<Digest>) -> Vec<Vec<Digest>> {
 /// The authentication path of key `k` in the levels of a prefix, as [`levels`] gives them: the sibling at each level
 /// from the leaf up. It follows `Tree::path` of [`tree.rs`].
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/tree.rs
 pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
     (0..LOG_LIFETIME)
         .flat_map(|level| levels[level][(k >> level) ^ 1])
@@ -167,7 +167,7 @@ pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
 ///   the edge of a range that does not start or end on an even leaf.
 /// - For the prefix of `2^k` leaves, the levels are those of the first keys: `nodes[l]` is the dense level `0..`.
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/tree.rs
 pub struct Levels {
     pub nodes: Vec<Vec<Digest>>,
     pub spans: Spans,
@@ -235,7 +235,7 @@ pub const GRIND_VERSION: u32 = 0;
 /// randomizer and the position of each chain. It is a function of `secret`, `P`, the root, `e` and `message` alone, so
 /// each signer finds the same randomizer. The digest it grinds is leanVM's, `H(R | P | root | FRAME | M | BE32(e))`.
 ///
-/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss/src/wots.rs
+/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/wots.rs
 pub fn grind(
     pp: &Digest,
     root: &Digest,
@@ -264,7 +264,7 @@ const _: () = assert!(PREFIX_LEN + N + MESSAGE_LEN == 102);
 /// This function follows `wots_sign` of [`wots.rs`]. It gives the randomizer and the chain values, the bytes of a
 /// signature between the leaf index and the path.
 ///
-/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss/src/wots.rs
+/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/wots.rs
 pub async fn wots_sign(
     pp: &Digest,
     root: &Digest,
@@ -441,7 +441,7 @@ pub mod tests {
     }
 
     /// A one-time signature of a key in the clear, with the path of a tree of 4 keys, passes the leanVM verifier under
-    /// `root || P` at 1,894 bytes, and fails for another message, and the digits that `grind` gives are the codeword of
+    /// `root || P` at 2,264 bytes, and fails for another message, and the digits that `grind` gives are the codeword of
     /// leanVM's digest.
     #[tokio::test]
     async fn a_signature_of_a_tree_of_the_first_keys_passes_the_upstream_verifier() {

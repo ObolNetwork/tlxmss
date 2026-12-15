@@ -134,7 +134,7 @@ func (s *Signer) Close() {
 	s.h = nil
 }
 
-// Round1Share returns this operator's 18-byte round-1 share of rho at leaf for quorum, masked under context.
+// Round1Share returns this operator's 20-byte round-1 share of rho at leaf for quorum, masked under context.
 func (s *Signer) Round1Share(leaf uint32, quorum []int, context [ContextSize]byte) ([ValueSize]byte, error) {
 	defer cgoTime.since(time.Now())
 

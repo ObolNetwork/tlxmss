@@ -4,7 +4,7 @@
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
 > [!NOTE]
-> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM bindings-v0.23.0 (549c90a): one tree of height 32 over WOTS keys of 72 chains of 18-byte values, FIPS 205 compressed addresses in `Th`, a 36-byte public key and message and a 1,894-byte signature, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates (Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM bindings-v0.24.0-beta.1 (bf2fbc09): one tree of height 32 over WOTS keys of 80 chains of 20-byte values, FIPS 205 compressed addresses in `Th`, a 40-byte public key and message and a 2,264-byte signature, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates (Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
 
 This note gives the MPC building blocks that the protocol uses, and a toy example for understanding.
 
@@ -25,7 +25,7 @@ This note gives the MPC building blocks that the protocol uses, and a toy exampl
 | $n = 2t - 1$                                                  | operators $P_0, \dots, P_{n-1}$                                                                              |
 | $t - 1$                                                       | corrupt operators at most, malicious, security with unanimous abort [GL05](https://eprint.iacr.org/2002/040) |
 | $\mathbb F_2$                                                 | the field of the circuit                                                                                     |
-| $\mathbb F_{128}$                                             | the field of the check, the leanVM field $\mathbb F_{64}[y]/(y^2 + xy + 1)$                                  |
+| $\mathbb F_{192}$                                             | the field of the check, the leanVM field $\mathbb F_{64}[y]/(y^3 + y + 1)$ (`F192`; `F128` before leanVM 0.24) |
 | $\mathbb F$                                                   | either of the two, in a building block that works over both. Both have characteristic 2, so $+$ is XOR and $- = +$   |
 | $\mathrm{GF}(2^8) = \mathbb F_2[x]/(x^8 + x^4 + x^3 + x + 1)$ | the field of the examples, elements written as integers ($x = 2$, $2^{-1} = 141$, $3^{-1} = 246$)            |
 | $\alpha_i = i + 1$                                            | the evaluation point of $P_i$                                                                                |
@@ -46,7 +46,7 @@ This note gives the MPC building blocks that the protocol uses, and a toy exampl
 - A coalition of $t - 1$ operators lacks exactly one term, the term equal to itself.
 - The three sharings have these uses.
   - $[\negthinspace[ \cdot ]\negthinspace]$ is the sharing of every wire.
-  - $\langle \cdot \rangle$ needs $n$ distinct points, so it exists over $\mathbb F_{128}$ only and is used in the check only.
+  - $\langle \cdot \rangle$ needs $n$ distinct points, so it exists over $\mathbb F_{192}$ only and is used in the check only.
   - $`\{\cdot\}`$ is the output of a multiplication and is reshared in the next round.
 - For 2-of-3, a term is one operator, written $k$ for $`\{k\}`$, held by the two operators other than $P_k$.
 
@@ -620,11 +620,11 @@ $\mathsf{Coin}(\rho, k) \to r_0, \dots, r_{k-1}$ public. One round.
 ```math
 (r_0, \dots, r_{k-1}) = \mathsf{OpenSh}\big( \mathsf{Conv}( \mathsf{Rand}(\rho, 1) ) \big).
 ```
-Here $\mathsf{Rand}(\rho, 1)$ gives $k$ elements of $\mathbb F_{128}$, and $\mathsf{OpenSh}$ opens all in the same round. These are $k$ calls of $\mathsf{Coin}$ of [GS20, Prot. 6](https://eprint.iacr.org/2020/134), and each call gives one element, as $F_{\mathrm{coin}}$ of [GS20, Functionality 5](https://eprint.iacr.org/2020/134) does. No two coins share $\rho$, and the $k$ values of one coin take different positions of its stream, so each value comes from an independent call to $F_{\mathrm{coin}}$.
+Here $\mathsf{Rand}(\rho, 1)$ gives $k$ elements of $\mathbb F_{192}$, and $\mathsf{OpenSh}$ opens all in the same round. These are $k$ calls of $\mathsf{Coin}$ of [GS20, Prot. 6](https://eprint.iacr.org/2020/134), and each call gives one element, as $F_{\mathrm{coin}}$ of [GS20, Functionality 5](https://eprint.iacr.org/2020/134) does. No two coins share $\rho$, and the $k$ values of one coin take different positions of its stream, so each value comes from an independent call to $F_{\mathrm{coin}}$.
 
 The first coin of the check has $d + d'$ values, and each later coin has one value. An operator aborts when one of the 7 slice coins is $0$, and when the last coin $r$ is $0$ or $1$ [GS20, Prot. 15](https://eprint.iacr.org/2020/134), step 6.
 
-A halving coin can be $0$ or $1$, as in the Lean model. [GS20, Prot. 11 and 12](https://eprint.iacr.org/2020/134) take it outside these nodes, and this is a difference. A uniform coin still misses a wrong step with probability at most $2 / 2^{128}$.
+A halving coin can be $0$ or $1$, as in the Lean model. [GS20, Prot. 11 and 12](https://eprint.iacr.org/2020/134) take it outside these nodes, and this is a difference. A uniform coin still misses a wrong step with probability at most $2 / 2^{192}$.
 
 #### Security
 
@@ -643,7 +643,7 @@ The view $h_T$ of a held term is the list of the bits that 1.6 appends to it. Th
 
 - An operator aborts at the end of that round unless each received value equals the value of its own view of $T$.
 - So two honest holders with different copies abort before any secret-dependent value opens, with the pair-wise consistency of [BGIN20, §2.3.1](https://eprint.iacr.org/2020/1451) and the order of [BGIN20, §4.2](https://eprint.iacr.org/2020/1451).
-- Two views of the same length that differ in one bit have the same value for at most $d' / 2^{128}$ of the fresh weights, because the value is a multilinear polynomial in $r$. The honest holders of a term run the same public program, so their views of it have the same length.
+- Two views of the same length that differ in one bit have the same value for at most $d' / 2^{192}$ of the fresh weights, because the value is a multilinear polynomial in $r$. The honest holders of a term run the same public program, so their views of it have the same length.
 - [BGIN20, §2.3.1](https://eprint.iacr.org/2020/1451) and [CGH+18, Prot. 3.3](https://eprint.iacr.org/2018/570) compare a hash of the views. The value under the weights of a coin in place of the hash is a difference, and it needs no hash call.
 - Only the holders of $T$ get its value.
 
@@ -850,7 +850,7 @@ A ceremony generates only the keys of the leaves that the key covers: a sorted l
 
 ### 3.2 Rounds and bandwidth
 
-A batch of 128 chains has $L = 72$ AND layers and $m = 24$ halvings. Its check covers $`N = N_{\mathrm{and}} + N_{\mathrm{out}} \approx 1.4 \cdot 10^7`$ tuple bits, $`N_{\mathrm{and}} = 128 \cdot 3 \cdot 36{,}992`$ from the AND gates and $`N_{\mathrm{out}} = 128 \cdot 9 \cdot 64`$ from the $\mathsf{Rerand}$ of the nine output lanes. A chain step hashes `P || ADRSc || y`, 58 bytes: lanes 0 to 4 are public, the value `y` takes lanes 5 and 6 and the low 16 bits of lane 7, whose public part holds the first padding byte, and the output, truncated to 18 bytes by a public mask, is lanes 0 and 1 and the low 16 bits of lane 2. (At leanVM 2af6d8f a step was `P || A || y || LE128(chain)` with `y` in two lanes, $36{,}288$ gates.)
+A batch of 128 chains has $L = 72$ AND layers and $m = 24$ halvings. Its check covers $`N = N_{\mathrm{and}} + N_{\mathrm{out}} \approx 1.4 \cdot 10^7`$ tuple bits, $`N_{\mathrm{and}} = 128 \cdot 3 \cdot 36{,}992`$ from the AND gates and $`N_{\mathrm{out}} = 128 \cdot 9 \cdot 64`$ from the $\mathsf{Rerand}$ of the nine output lanes. A chain step hashes `P || ADRSc || y`, 62 bytes: lanes 0 to 4 and the low 16 bits of lane 5 are public, the value `y` takes the high 48 bits of lane 5, lane 6 and the low 48 bits of lane 7, whose public part holds the first padding byte, and the output, truncated to 20 bytes by a public mask, is lanes 0 and 1 and the low 32 bits of lane 2. Each part shifts its value lanes by 16 bits into place, a linear step. (At bindings-v0.23.0, `P || ADRSc || y` was 58 bytes with `y` from the start of lane 5, the same three secret lanes and gates.) (At leanVM 2af6d8f a step was `P || A || y || LE128(chain)` with `y` in two lanes, $36{,}288$ gates.)
 
 | phase      | building blocks                                                                                                       | rounds                        |
 | ---------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
@@ -904,7 +904,7 @@ The security argument follows the steps of [GS20](https://eprint.iacr.org/2020/1
 | check     | the check securely computes $F_{\mathrm{multVerify}}$ with abort                                                        | [GS20, Lemma 11](https://eprint.iacr.org/2020/134) |
 | one batch | a batch securely computes its outputs with abort in the $`\{F_{\mathrm{mult}}, F_{\mathrm{multVerify}}\}`$-hybrid model | [GS20, Thm. 2](https://eprint.iacr.org/2020/134)   |
 
-The check misses a wrong tuple with probability at most $(d + 2(m+1)) / (2^{128} - 2) < 2^{-121}$, for $d = 18$ coins and $m = 24$ halvings. Two views of a term with the same length and a different bit pass the comparison of 1.9 with probability at most $d' / 2^{128} < 2^{-123}$, for $d' \le 24$ weights.
+The check misses a wrong tuple with probability at most $(d + 2(m+1)) / (2^{192} - 2) < 2^{-185}$, for $d = 18$ coins and $m = 24$ halvings. Two views of a term with the same length and a different bit pass the comparison of 1.9 with probability at most $d' / 2^{192} < 2^{-187}$, for $d' \le 24$ weights.
 
 If the $M$ PRG keys of the pairs of a session id and a seed or a pair key that has a part of an honest operator are independent and uniform, two of them are the same 128-bit AES key with probability at most $M^2 / 2^{129}$. This bound is no lifetime budget. The coalition fixes its other keys alone, so they can be equal, and they hide nothing from it.
 
@@ -1079,7 +1079,7 @@ an additive attack, which holds for the replicated sharing of any adversary stru
 value; and that $n$ points fix a product of degree $2m$. A corrupt operator's Shamir share enters only its own
 additive term $\lambda_i x_i y_i$, so any deviation there is an additive error, as in GS20. None of this needs $n =
 2m + 1$, which only makes $\deg XY = n - 1$ tight; at $n > 2m + 1$ the products are overdetermined, and nothing reads
-the spare points. The bound $(d + 2(R+1))/(2^{128} - 2)$ is unchanged [arg].
+the spare points. The bound $(d + 2(R+1))/(2^{192} - 2)$ is unchanged [arg].
 
 The code needed three changes for this: the collector rotation runs over $n - m$ holders (with $t$ it never reached the
 third holder at 3-of-4, which only skewed the loads), the peer terms have $m$ members, and $\mathsf{OpenSh}$
@@ -1100,10 +1100,18 @@ deviation aborts.
 
 ### 4.6 Traffic and time at 3-of-4
 
-At leanVM bindings-v0.23.0 ($N = 18$, $V = 72$), the model gives 1,277,696 B per leaf per operator in collector mode:
+At leanVM bindings-v0.24.0-beta.1 ($N = 20$, $V = 80$), the model gives 1,419,028 B per leaf per operator in collector
+mode: 1,393,000 B for the $80 \cdot 3 \cdot 36{,}992 + 36{,}992$ AND gates of a leaf at 1.25 bits per AND per operator,
+11,568 B for $\mathsf{Rerand}$, 5,784 B for $\mathsf{OpenRep}$ (723 output lanes a leaf) and 8,676 B for the
+corrections. A run of `bench/run.py --t 3 --n 4 --leaves 256 --concurrency 4` (at `nice -n 19`, commit `eda4f57`)
+measures 1,423,845 B per leaf on average (min 1,420,637, max 1,427,053), 0.34% above the model and 1.112 times the
+run at bindings-v0.23.0, with the same rounds (199 / 101). The check over $\mathbb F_{192}$ sends 1.5 times its
+bytes over $\mathbb F_{128}$ (9,408 B against 6,272 B a batch of 128 chains at 3-of-4), still a small part of a batch.
+
+At leanVM bindings-v0.23.0 ($N = 18$, $V = 72$), the model gave 1,277,696 B per leaf per operator in collector mode:
 1,254,260 B for the $72 \cdot 3 \cdot 36{,}992 + 36{,}992$ AND gates of a leaf at 1.25 bits per AND per operator, 10,416 B
 for $\mathsf{Rerand}$, 5,208 B for $\mathsf{OpenRep}$ (651 output lanes a leaf) and 7,812 B for the corrections. A run of
-`bench/run.py --t 3 --n 4 --leaves 256 --concurrency 4` measures 1,280,614 B per leaf on average (min 1,277,726, max
+`bench/run.py --t 3 --n 4 --leaves 256 --concurrency 4` measured 1,280,614 B per leaf on average (min 1,277,726, max
 1,283,502), 0.23% above the model and 1.153 times the run of the build at $N = 16$, $V = 64$ below, with the same
 rounds (199 / 101).
 

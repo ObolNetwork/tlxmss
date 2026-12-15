@@ -471,7 +471,7 @@ impl Tree {
         tree
     }
 
-    /// The size of the tree file of a key of `ranges`, as a ceremony stages it: `3906` bytes for each leaf and 18 for
+    /// The size of the tree file of a key of `ranges`, as a ceremony stages it: `4820` bytes for each leaf and 20 for
     /// each stored node of the levels.
     pub fn size(ranges: &Ranges) -> u64 {
         Tree::layout(ranges).2

@@ -2,24 +2,24 @@
 //! operators hold alike, in an SSZ file that a keystore names by its SHA-256.
 //!
 //! The file is the SSZ serialization of the container below, format v0: it changes without migration until a key runs
-//! on a public devnet, and is versioned from then on. `N = 18` and `V = 72` are the parameters of
-//! leanXMSS at leanVM bindings-v0.23.0.
+//! on a public devnet, and is versioned from then on. `N = 20` and `V = 80` are the parameters of
+//! leanXMSS at leanVM bindings-v0.24.0-beta.1.
 //!
 //! ```text
 //! class Range(Container):           # 16 bytes
 //!     first: uint64                 # the first leaf of the range
 //!     last: uint64                  # its last leaf, inclusive
 //!
-//! class Header(Container):          # 102 + 16 r bytes for r ranges
+//! class Header(Container):          # 98 + 16 r bytes for r ranges
 //!     scheme: ByteList[32]          # b"leanxmss-threshold-prawns-v0", keystore::SCHEME
-//!     parameter_set: ByteList[32]   # b"leanXMSS:n18:h32:w4v72T147", the signed context of leanXMSS
+//!     parameter_set: ByteList[32]   # b"leanXMSS:h32w4T160", the signed context of leanXMSS
 //!     ranges: List[Range, 16]       # the leaves of the key, canonical (ranges::Ranges)
-//!     public_parameter: Bytes18     # P
-//!     root: Bytes18                 # the Merkle root of the tree
+//!     public_parameter: Bytes20     # P
+//!     root: Bytes20                 # the Merkle root of the tree
 //!
-//! class Key(Container):             # 3,906 bytes
-//!     rows: Vector[Vector[Bytes18, 3], 72]  # per chain y_1 ^ F(X_1), y_2 ^ F(X_2), y_3, as store::Tree holds them
-//!     commitment: Bytes18           # c_e, the commitment of F(A_rnd(e))
+//! class Key(Container):             # 4,820 bytes
+//!     rows: Vector[Vector[Bytes20, 3], 80]  # per chain y_1 ^ F(X_1), y_2 ^ F(X_2), y_3, as store::Tree holds them
+//!     commitment: Bytes20           # c_e, the commitment of F(A_rnd(e))
 //!
 //! class Cache(Container):
 //!     header: Header
@@ -32,19 +32,19 @@
 //!
 //! ```text
 //! 0        uint32 8                 offset of the header
-//! 4        uint32 110 + 16 r        offset of the keys
-//! 8        uint32 48                offset of the scheme, from the start of the header
-//! 12       uint32 76                offset of the parameter set
-//! 16       uint32 102               offset of the ranges
-//! 20       Bytes18                  P
-//! 38       Bytes18                  root
-//! 56       28 bytes                 the scheme
-//! 84       26 bytes                 the parameter set
-//! 110      r × (uint64, uint64)     the ranges
-//! 110+16r  n × Key                  the keys, n the count of leaves of the ranges
+//! 4        uint32 106 + 16 r        offset of the keys
+//! 8        uint32 52                offset of the scheme, from the start of the header
+//! 12       uint32 80                offset of the parameter set
+//! 16       uint32 98                offset of the ranges
+//! 20       Bytes20                  P
+//! 40       Bytes20                  root
+//! 60       28 bytes                 the scheme
+//! 88       18 bytes                 the parameter set
+//! 106      r × (uint64, uint64)     the ranges
+//! 106+16r  n × Key                  the keys, n the count of leaves of the ranges
 //! ```
 //!
-//! The key of leaf `e` is at byte `110 + 16 r + 3906 · offset(e)`, with `offset(e)` its row among the leaves of the
+//! The key of leaf `e` is at byte `106 + 16 r + 4820 · offset(e)`, with `offset(e)` its row among the leaves of the
 //! ranges ([`Ranges::offset`]). The file leaves out the Merkle levels: [`Cache::open`] rebuilds them from the chain ends
 //! `y_3` with [`wots::Levels`] and checks the root against the public key.
 //!
@@ -59,8 +59,8 @@
 //! `SHA256(header_root || list_root)`. The key at list position `k` is at generalized index `6·2^32 + k`, and its
 //! commitment is that key's right child.
 //!
-//! A commitment proof ([`CommitmentProof`]) for leaf `e` at position `k` is the 18-byte commitment, the 32-byte root of
-//! the key's rows and exactly `d` sibling roots bottom-up: `50 + 32 d` bytes, 530 for 16,952 leaves and 658 for
+//! A commitment proof ([`CommitmentProof`]) for leaf `e` at position `k` is the 20-byte commitment, the 32-byte root of
+//! the key's rows and exactly `d` sibling roots bottom-up: `52 + 32 d` bytes, 532 for 16,952 leaves and 660 for
 //! 312,336. [`verify_commitment`] rebuilds the key root as `SHA256(rows_root || commitment padded to 32 bytes)`, climbs
 //! with the bits of `k`, adds the zero subtrees and `L` and hashes with a header root that the caller computes from
 //! trusted fields (the keystore's ranges and public key), never from the supplier of the proof. A proof shows
@@ -376,7 +376,7 @@ pub fn key_hash_tree_root(rows: &[ChainRow], commitment: &Digest) -> [u8; 32] {
     merkleize(&[merkleize(&rows), chunk(commitment)])
 }
 
-/// A basic value or a `Bytes18` as one chunk, padded with zeros.
+/// A basic value or a `Bytes20` as one chunk, padded with zeros.
 fn chunk(bytes: &[u8]) -> [u8; 32] {
     let mut chunk = [0; 32];
     chunk[..bytes.len()].copy_from_slice(bytes);
@@ -461,7 +461,7 @@ pub fn export(tree: &Tree, public_key: &PublicKey, path: &Path) -> Result<CacheI
 /// An open cache, with the Merkle levels that its chain ends give and the commitments of its keys. It reads the rows of
 /// a key from the file when a signing needs them, but never a commitment: the commitments are those of the scan that
 /// checked the SHA-256, kept in memory, so a write to the file after the open (the open descriptor does not stop one)
-/// cannot admit another `ρ_e` for a leaf. 18 bytes per leaf: 282,384 bytes for 15,688 leaves. It also keeps the SSZ
+/// cannot admit another `ρ_e` for a leaf. 20 bytes per leaf: 313,760 bytes for 15,688 leaves. It also keeps the SSZ
 /// tree of its keys from height 1 up (32 bytes per leaf), so it serves a commitment proof with two key reads and no
 /// scan.
 pub struct Cache {

@@ -11,7 +11,7 @@
 //!
 //! The module differs from the prototype in these points.
 //!
-//! - The Shamir shares use GF(2^128) as the leanVM field `F192 = F64[y]/(y^2 + x y + 1)`.
+//! - The Shamir shares use GF(2^192) as the leanVM field `F192 = F64[y]/(y^3 + y + 1)`.
 //! - A gate covers one 64-bit lane of a circuit layer for all instances of the batch.
 //! - The streams use AES-128 in place of Keccak-256 with labeled tags. The AES key hashes the tag `rss-prss`, a PRSS
 //!   key and the session id, and a stream depends on the channel, its round and an index.

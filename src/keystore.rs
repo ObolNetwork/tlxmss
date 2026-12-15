@@ -2,8 +2,8 @@
 //! (`ethereum/ERCs`, `ERCS/erc-0000.md`, "Threshold Post-Quantum Validator Keystore"): a JSON file in the shape of
 //! ERC-2335 and ERC-8519, version 5, with the scheme `leanxmss-threshold-prawns-v0` ([`SCHEME`]).
 //!
-//! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.23.0 (`N = 18`, `V = 72`,
-//!   36-byte public key, 1,894-byte signatures), signed with PRAWNS. The formats are v0: they change without
+//! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`,
+//!   40-byte public key, 2,264-byte signatures), signed with PRAWNS. The formats are v0: they change without
 //!   migration until a key runs on a public devnet, and are versioned from then on.
 //! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64),
 //!   AES-256-CTR under the first half of the decryption key, and the checksum `SHA256(dk[32..64] || ciphertext)`.
@@ -40,7 +40,7 @@ use crate::wots::{self, Digest, N, PublicKey};
 /// The keystore version of ERC-8519.
 pub const VERSION: u64 = 5;
 
-/// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.23.0 (`N = 18`, `V = 72`), signed with
+/// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`), signed with
 /// PRAWNS. The public cache names it in its header too. The formats are v0: they change without migration until a key
 /// runs on a public devnet, and are versioned from then on.
 pub const SCHEME: &str = "leanxmss-threshold-prawns-v0";
@@ -77,7 +77,7 @@ pub struct Keystore {
     #[serde(default)]
     pub description: String,
     pub scheme: String,
-    /// The group public key `root || P` in hex, 36 bytes.
+    /// The group public key `root || P` in hex, 40 bytes.
     pub pubkey: String,
     /// No ERC-8517 path derives a key share, so it is empty.
     pub path: String,
@@ -102,7 +102,7 @@ pub struct Keystore {
     pub context: Option<String>,
 }
 
-/// The `vrf` of a keystore: the root of the VRF tree in hex (`lean_vrf::VRF_VALUE_LEN` = 36 bytes) and its slots.
+/// The `vrf` of a keystore: the root of the VRF tree in hex (`lean_vrf::VRF_VALUE_LEN` = 40 bytes) and its slots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VrfField {
     pub root: String,
@@ -176,7 +176,7 @@ const SHARE_FIXED_SIZE: usize = 3 + N + 3 * 4;
 ///     threshold: uint8
 ///     operators: uint8
 ///     index: uint8
-///     public_parameter: Bytes18
+///     public_parameter: Bytes20
 ///     term_seeds: List[Bytes32, MAX_TERMS]     # k_T of each held term T, in canonical term order
 ///     pair_keys: List[Bytes32, MAX_OPERATORS]  # k_{index,j} for each j, zero at j = index
 ///     vrf_seed: List[Bytes32, 1]               # the group's VRF seed, if the key has a VRF tree
@@ -979,7 +979,7 @@ mod tests {
     }
 
     /// The keystore satisfies the ERC's JSON schema, but for the two patterns of 64 hex characters that the ERC gives
-    /// the 36-byte `pubkey` and `vrf.root`; with those fixed it satisfies it whole.
+    /// the 40-byte `pubkey` and `vrf.root`; with those fixed it satisfies it whole.
     #[test]
     fn the_keystore_satisfies_the_json_schema_of_the_erc() {
         use crate::keystore::schema::{ERC_SCHEMA_3DAB0A8A, fixed_schema, validate};

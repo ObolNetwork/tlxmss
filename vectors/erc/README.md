@@ -13,15 +13,15 @@ loader that orders the term seeds wrongly fails that vector.
 | --- | --- |
 | `keystore-{i}-scrypt.json` | the keystore of operator `i`, KDF scrypt with `n = 1024`, `r = 8`, `p = 1` |
 | `keystore-{i}-pbkdf2.json` | the keystore of operator `i`, KDF PBKDF2-HMAC-SHA256 with `c = 1024` |
-| `cache.ssz` | the public cache, the same file at every operator (62,638 bytes: 142 + 16 × 3,906) |
-| `signature.json` | `pubkey`, `leaf` 0, the 36-byte `message` and the 1,894-byte `signature`, in hex |
+| `cache.ssz` | the public cache, the same file at every operator (77,258 bytes: 138 + 16 × 4,820) |
+| `signature.json` | `pubkey`, `leaf` 0, the 40-byte `message` and the 2,264-byte `signature` (its leaf index little-endian), in hex |
 
 - **Password.** The password is that of the ERC-8519 vectors, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, which ERC-2335 processing turns into
   `7465737470617373776f7264f09f9491`.
 - **KDF cost.** The KDF parameters are deliberately cheap, so that a test decrypts all 24 keystores in well under a
   second. They are not a recommendation. Real keystores use at least ERC-8519's `n = 2^18` or `c = 2^18`.
-- **Message.** The message is the ASCII `threshold leanXMSS ERC test vector!!`. The signature verifies with the
-  unmodified leanXMSS verifier (`lean_xmss::verify` of leanVM `bindings-v0.23.0`) under `pubkey`.
+- **Message.** The message is the 40 ASCII bytes `threshold leanXMSS ERC test vector: 40 B`. The signature verifies with the
+  unmodified leanXMSS verifier (`lean_xmss::verify` of leanVM `bindings-v0.24.0-beta.1`, bf2fbc09; leanVM 0.24 does not interoperate with 0.23) under `pubkey`.
 - **Signing quorums.** The first `t` operators and the last `t` operators produce the same signature.
 
 ## Inputs
@@ -32,7 +32,7 @@ Every input is `SHA256("tlxmss-erc-vector/" ‖ label)`, with these labels, `{sh
 | --- | --- |
 | seed `k_T` of term `T` | `{shape}/term/{sorted members, comma-separated}`, e.g. `3-of-4/term/0,2` |
 | pair key `k_ij`, `i < j` | `{shape}/pair/{i},{j}`; `k_ji = k_ij`, and `k_ii` is zero |
-| public parameter `P` | the first 18 bytes of `{shape}/public-parameter` |
+| public parameter `P` | the first 20 bytes of `{shape}/public-parameter` |
 | VRF seed | `3-of-4/vrf-seed` |
 | salt (32 bytes) | `{shape}/operator/{i}/{kdf}/salt`, with `kdf` being `scrypt` or `pbkdf2` |
 | IV (16 bytes) | the first 16 bytes of `{shape}/operator/{i}/{kdf}/iv` |
@@ -64,7 +64,7 @@ A 3-of-4 key that tests the ERC's "Derived trees" section, made the same way as 
   above, beside both ends of a range.
 - **VRF.** The seed is `sparse-3-of-4/vrf-seed` and the slots are `{"first": 5, "last": 20}`. The tree doesn't start
   at slot 0.
-- **Files.** `keystore-{i}-scrypt.json` (scrypt only), `cache.ssz` (58,732 bytes: 142 + 15 × 3,906) and
+- **Files.** `keystore-{i}-scrypt.json` (scrypt only), `cache.ssz` (72,438 bytes: 138 + 15 × 4,820) and
   `signature.json` at leaf 5, whose sibling at height 0 is a surrogate. There is also `derived.json`, with:
   - `public_parameter`;
   - every surrogate the key tree uses at heights 0 to 3, as `{level, j, value}`, `j` being the absolute node index;
@@ -72,7 +72,8 @@ A 3-of-4 key that tests the ERC's "Derived trees" section, made the same way as 
 
 The leaf ranges, the VRF interval and the root were checked with an independent implementation written from the
 ERC's text alone. That implementation is not part of these vectors. Its check covered the key root of all four
-caches, the VRF roots of the two VRF keys, the surrogates and both VRF proofs.
+caches, the VRF roots of the two VRF keys, the surrogates and both VRF proofs. That check was of the bindings-v0.23.0 vectors and has
+not been repeated for these.
 
 The generator of this key is `sparse_vectors` in tlxmss's `src/erc_vectors.rs`. It uses tlxmss's dealer, with
 `lean_vrf::VrfKey::pruned` for the VRF tree.
@@ -80,17 +81,18 @@ The generator of this key is `sparse_vectors` in tlxmss's `src/erc_vectors.rs`. 
 ## Proposed: SSZ root of each cache
 
 These are values for the ERC's proposed `cache.hash_tree_root`: the SSZ `hash_tree_root` of `Cache`, with the leaf
-list limit `2**32`. They are not in the keystores. The header root and the root of the first leaf record were also
-computed by tlxmss's `Header::hash_tree_root` and `key_hash_tree_root`, which agree. Each whole-cache root was
-computed twice, by a hand-written implementation and by the `remerkleable` SSZ library with the ERC's container
-definitions, which also re-encodes each file byte for byte.
+list limit `2**32`. Each keystore carries its cache's root in the optional `cache.hash_tree_root`, which the ERC's
+schema allows (it has no `additionalProperties: false`) and tools MUST NOT require. Each root was computed twice: by
+tlxmss (`Cache::open`, `Header::hash_tree_root`, `key_hash_tree_root`) and by a hand-written Python implementation of
+SSZ that reads the file bytes alone; they agree. (The `remerkleable` cross-check of the earlier bindings-v0.23.0
+vectors was not repeated.)
 
 | Cache | `hash_tree_root` | header root | first leaf record root |
 | --- | --- | --- | --- |
-| `2-of-3` | `61393fa0f5da324626cc03a5ff8cd506e79d3e487bfda26ce4e8e7a642f3b780` | `15568f3ce31b5830133fa1203518405e2202a42a01407d52a8250759d5a8cd72` | `5af462a9e54dfae070814075c3134c9f9cd2ac884ea58a1dad9f0b59ae86f258` |
-| `3-of-4` | `41369a725b6d4fd05cc61e07ec0e3dadee819815692d4cd14b99e448f0a48b47` | `455659648cd3086997dbdc4e985f27992a37605d9951f592acb26a091f795719` | `f54f81747f1afd952e4df87f373bb4063561a3e5c0952541137cf406b05ae218` |
-| `3-of-5` | `9c21fac084e0de2d83df659a4ed41a7a509cab59c0db30cb7e150dc608864e69` | `1f34567cb2388b3b244baa9b47708ab18d0c1fd17e6ee75d45a51ace05533183` | `deb74a3ba9d635fe2e5db72b007da90fb42bca4d8674099a11e131af1005f641` |
-| `sparse-3-of-4` | `5896c6f389f726c0df2b684c75d70bd1bd72cbe09e8f3acfdfa236850dde65eb` | `522bef7e2df4cc14c73fb7e7beddb1a77df4c186e7d69eecee6196f5efa167f1` | `bd43bf494b4e315e9daed92376d3e12727eebc95f76250ba939182a8f75c9a2d` |
+| `2-of-3` | `ca8934dc4a4cf9d6c7416164d62b70c108e342fab540476b9b3ecb7ff3fefb08` | `62434158ee75b9c2092c30b1d4176986eb79925bd93691bb79f30f802f5715dc` | `289ccdad775d79baefd96c7424b621c2b606dcc8676abdf20f1edb06dd8991ac` |
+| `3-of-4` | `d55c7151f7aeeebc72b9fc2d5ee72de8e79c99949a07b796b58fc643aa8edb09` | `d9d84f0d1b393fc59526de88d6a9ae8df1458394cdeb3fc63a4c5be7f7971e92` | `0d0e5b39714d99644ffd63e416f2998ad36a20152f95d8089f921c4da456706a` |
+| `3-of-5` | `0e522258fad92143f2c22c67295aea709780dc63ce9cf8643247f5b81833c2c8` | `7cbe6d7f7452431fb75c672facb09e86a9427022a1aa6cdf25649c3be76eef05` | `158c57ce25ad5c4e1dacd5f62a8c3ce773965994662e32c5ee4d63c2abe495de` |
+| `sparse-3-of-4` | `aaba2fd0df6e353a2d4fffededd84e5827cce0ef09e7cc78bea32847fc745278` | `6f0e7f51303aea69020ccc1419024964caf9146a84085ed0e746d2630eb0c5ce` | `8b80ab7c9190fcff5179e281c071545f25235a93d7be0c999fa5ca51d2473661` |
 
 ## Not yet covered
 
@@ -104,7 +106,7 @@ All vectors are positive. These cases are missing:
 
 ## Schema notes
 
-The keystores satisfy the ERC's JSON schema. The ERC schema's `pubkey` and `vrf.root` patterns are now
-`^[0-9a-f]{72}$`, for 36 bytes. They were written against an earlier schema whose `{64}` patterns tlxmss's
-`src/keystore/schema.rs` corrects. The vectors were also checked against the schema with Python's `jsonschema` 4.23.0
-(draft 7), with the schema extracted from the ERC markdown.
+The keystores satisfy the ERC's JSON schema with `pubkey` and `vrf.root` patterns of `^[0-9a-f]{80}$`, for the
+40 bytes of leanVM bindings-v0.24.0-beta.1, and the proposed `cache.hash_tree_root` pattern; tlxmss's
+`src/keystore/schema.rs` applies them to the ERC schema it embeds (written for `{64}`). The earlier vectors were also
+checked with Python's `jsonschema` 4.23.0 (draft 7); that check was not repeated for these.

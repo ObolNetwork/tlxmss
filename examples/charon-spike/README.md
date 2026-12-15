@@ -9,7 +9,7 @@ results are in the **3-of-4** section below.
 
 ## What it shows
 
-charon's QBFT decides a value `(signing root, leaf)`. When a node sends its COMMIT, it attaches its PRAWNS round-1 share of `ρ_e = F(A_rnd(e))`. On decide, each node combines `ρ_e` from the shares on the decided COMMITs and checks it against `c_e`. Then one round-2 exchange gives the chain values, which combine into a standard 1,894 B leanXMSS signature. The signature is checked with the unmodified `lean_xmss::verify`.
+charon's QBFT decides a value `(signing root, leaf)`. When a node sends its COMMIT, it attaches its PRAWNS round-1 share of `ρ_e = F(A_rnd(e))`. On decide, each node combines `ρ_e` from the shares on the decided COMMITs and checks it against `c_e`. Then one round-2 exchange gives the chain values, which combine into a standard 2,264 B leanXMSS signature. The signature is checked with the unmodified `lean_xmss::verify`.
 
 Compared with "QBFT, then round 1, then round 2", this removes one message hop after the decision. The validator client is called only once per duty, for round 2, provided either charon holds the share or the VC hands out round-1 shares ahead of time (integration item 1). Because the round-1 context now binds the QBFT round (see the security section), that means shares for rounds 1..k of each duty, not one share per leaf.
 
@@ -45,7 +45,7 @@ Builds without the tag (`go build ./...`, `go vet .`) don't need Rust: `doc.go` 
 | `round1_share(leaf, J, context[32]) -> [u8;16]` | `Eval_i(A_rnd(e))` with masks `H16(MASK_ROUND1 ‖ k_ij ‖ x ‖ context ‖ J)`. `MASK_ROUND1 = tag("tlxmss-mask-round1")` is a new tag block, added to the tag-distinctness test. The share is message-independent and writes no record. |
 | `combine_round1(leaf, J, shares) -> ρ` | XOR, then the `c_e` check. An operator outside J can combine. |
 | `round2_shares(leaf, root, J, ρ) -> bytes` | Checks ρ against `c_e`, then `store::record(records, "acknowledgement{leaf}", root)`, which is durable and refuses another root. Only then does it grind (cached) and run `Eval` at the chain positions, with masks `MASK` bound to `root`, exactly as `prawns::eval`. Output is 18 B per chain below position 3, about 730 B on average (40.6 of the 72 chains). |
-| `combine_round2(leaf, root, J, ρ, shares) -> [u8;1894]` | Grinds (cached), unmasks with the cache rows, appends the cache path, and verifies with `lean_xmss::verify` before returning. |
+| `combine_round2(leaf, root, J, ρ, shares) -> [u8;2264]` | Grinds (cached), unmasks with the cache rows, appends the cache path, and verifies with `lean_xmss::verify` before returning. |
 
 Other Rust changes:
 - `wots::grind` (sync) is split out of `wots_sign`, which now calls it. Behaviour is unchanged.
@@ -82,7 +82,7 @@ Everything is in `spike.go`.
 
 These are the original 2-of-3 results, with the original lettering; the 3-of-4 section uses the lettering (a)–(f) of the 3-of-4 brief. All of these tests now also run at 3-of-4; see the **3-of-4** section.
 
-- **(a) `TestHappyPath`**: 6 leaves with the piggyback flow and 6 with the two-round baseline. All 3 nodes get the same 1,894 B signature, which verifies and fails for another message. Every COMMIT carries shares in piggyback mode and none in baseline mode.
+- **(a) `TestHappyPath`**: 6 leaves with the piggyback flow and 6 with the two-round baseline. All 3 nodes get the same 2,264 B signature, which verifies and fails for another message. Every COMMIT carries shares in piggyback mode and none in baseline mode.
 - **(b) `TestSharesOnlyOnCommit`**: no violations in any of these scenarios:
   - Round-1 COMMITs lost between peers. Every node prepares in round 1, round 2 starts from ROUND-CHANGEs that carry the prepared certificate, and the decision is in round 2 using round-2 shares. Round-1 shares were released but never combined.
   - A non-leader isolated in round 1. It decides from the DECIDED message that answers its ROUND-CHANGE, using the shares on the nested COMMITs.

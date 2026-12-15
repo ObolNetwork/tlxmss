@@ -237,7 +237,7 @@ pub unsafe extern "C" fn tlxmss_signer_free(signer: *mut TlxmssSigner) {
 }
 
 /// The operator number, the threshold, the count of operators and of leaves (of all ranges, [`tlxmss_signer_ranges`]),
-/// and the 36-byte public key.
+/// and the 40-byte public key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_info(
     signer: *const TlxmssSigner,
@@ -551,7 +551,7 @@ pub unsafe extern "C" fn tlxmss_signer_ranges(
     }
 }
 
-/// The 18-byte round-1 part of this operator at `leaf` for `quorum`, under the 32-byte `context`.
+/// The 20-byte round-1 part of this operator at `leaf` for `quorum`, under the 32-byte `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round1_share(
     signer: *const TlxmssSigner,
@@ -578,7 +578,7 @@ pub unsafe extern "C" fn tlxmss_round1_share(
     }
 }
 
-/// The 18-byte `rho` from the round-1 parts of `quorum`, 18 bytes each in the order of `quorum`, checked against
+/// The 20-byte `rho` from the round-1 parts of `quorum`, 20 bytes each in the order of `quorum`, checked against
 /// the commitment of `leaf`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combine_round1(
@@ -600,7 +600,7 @@ pub unsafe extern "C" fn tlxmss_combine_round1(
     }
 }
 
-/// The round-2 part of this operator for the 36-byte `root` at `leaf`, at most 1,296 bytes, into `share` of
+/// The round-2 part of this operator for the 40-byte `root` at `leaf`, at most 1,600 bytes, into `share` of
 /// `share_cap` bytes, with its length in `*share_len`. It records `root` at `leaf` first, and refuses another root.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round2_shares(
@@ -636,7 +636,7 @@ pub unsafe extern "C" fn tlxmss_round2_shares(
     }
 }
 
-/// The 1,894-byte signature of `root` at `leaf` from the round-2 parts of `quorum`, each of `share_len` bytes,
+/// The 2,264-byte signature of `root` at `leaf` from the round-2 parts of `quorum`, each of `share_len` bytes,
 /// concatenated in the order of `quorum`. It checks the signature with the leanVM verifier.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combine_round2(
@@ -789,7 +789,7 @@ pub unsafe extern "C" fn tlxmss_combiner_free(combiner: *mut TlxmssCombiner) {
     }
 }
 
-/// The threshold, the count of operators and of leaves (of all ranges, [`tlxmss_combiner_ranges`]), and the 36-byte
+/// The threshold, the count of operators and of leaves (of all ranges, [`tlxmss_combiner_ranges`]), and the 40-byte
 /// public key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combiner_info(
@@ -834,7 +834,7 @@ pub unsafe extern "C" fn tlxmss_combiner_ranges(
     }
 }
 
-/// [`OK`] if the 18-byte `rho` is the value of the commitment `c_e` of `leaf`, [`FAILED`] if not, [`REFUSED`] for a
+/// [`OK`] if the 20-byte `rho` is the value of the commitment `c_e` of `leaf`, [`FAILED`] if not, [`REFUSED`] for a
 /// leaf with no key.
 /// The SSZ `hash_tree_root` of the combiner's cache, as the open computed and checked it, to `root` (32 bytes).
 #[unsafe(no_mangle)]
@@ -854,7 +854,7 @@ pub unsafe extern "C" fn tlxmss_combiner_cache_root(
     }
 }
 
-/// The commitment proof of `leaf` against the cache root ([`Combiner::commitment_proof`]) to `proof`: the 18-byte
+/// The commitment proof of `leaf` against the cache root ([`Combiner::commitment_proof`]) to `proof`: the 20-byte
 /// commitment, the 32-byte root of the key's rows and `ceil(log2 L)` sibling roots bottom-up, at most [`PROOF_MAX`]
 /// bytes. It writes the length to `*proof_len`, and is [`BUFFER`] if `proof_cap` is smaller. [`REFUSED`] for a leaf
 /// with no key.
@@ -958,7 +958,7 @@ pub unsafe extern "C" fn tlxmss_combiner_combine_round2(
     }
 }
 
-/// 1 if the signature of `signature_len` bytes of the 36-byte `message` passes the leanVM verifier under the 36-byte
+/// 1 if the signature of `signature_len` bytes of the 40-byte `message` passes the leanVM verifier under the 40-byte
 /// `public_key`, else 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_verify(

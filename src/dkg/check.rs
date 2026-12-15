@@ -5,7 +5,7 @@
 //! - `de_linearization` joins all tuples into one inner-product tuple with the coins `tau`. `dimension_reduction`
 //!   halves this tuple `R` times, and `randomization` masks and opens the last tuple.
 //! - A step reshares two additive values in peer mode, applies `conv`, and takes its challenge from a coin.
-//! - With ideal coins, a wrong tuple passes with a probability of at most `(d + 2 (R + 1)) / (2^128 - 2)` for `d` coins
+//! - With ideal coins, a wrong tuple passes with a probability of at most `(d + 2 (R + 1)) / (2^192 - 2)` for `d` coins
 //!   and `R` halving steps. `doc/dkg.md`, Section 3.3, adds the advantage against AES-128.
 //!
 //! The module differs from the prototype in these points.

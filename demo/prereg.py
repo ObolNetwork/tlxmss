@@ -7,8 +7,8 @@ Leaf layout (the one-offs of gasper-v0, src/layout.rs):
   leaves 2..2+N   pre-signed voluntary exits, the next one-offs
   later leaves    duties, by a counter
 
-leanXMSS signs 36 bytes: each 32-byte signing root is padded with 4 zero bytes, as compute_signing_root of the pq
-branch does.
+leanXMSS signs 40 bytes: each 32-byte signing root is padded with 8 zero bytes, as compute_signing_root of the pq
+branch does (pq-orbit eda0e51e).
 
 Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::verify`) and, if importable, with
 py-lean-pq's `xmss_verify`.
@@ -85,9 +85,9 @@ def keccak256(b: bytes) -> bytes:
 
 
 def pop_root(xmss_pubkey: bytes, bls_pubkey: bytes, chain_id: int) -> bytes:
-    """EIP-8483's proof of possession (ethereum/EIPs edba685d; sys-asm#60): leaf 0 signs
-    keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey), with
-    POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). Checked against the contract's vectors."""
+    """EIP-8483's proof of possession (sys-asm#62, 31048c87, src/common/pq_pop.eas): the message is
+    m0 = keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey) and m1 = 8 zero bytes, with
+    POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). The VRF root is not signed."""
     domain = keccak256(b"leanXMSS registration proof of possession v1")
     return keccak256(domain + chain_id.to_bytes(32, "big") + bls_pubkey + xmss_pubkey)
 
@@ -164,7 +164,7 @@ def main() -> None:
 
         ok = vrf_ok
         for leaf, what, root in plan:
-            msg = root + bytes(4)
+            msg = root + bytes(8)
             t0 = time.time()
             sig = bytes.fromhex(run([a.bin, "sign", "--admin", admin, "--leaf", str(leaf), "--msg", msg.hex()]))
             ms = (time.time() - t0) * 1000
@@ -176,15 +176,17 @@ def main() -> None:
                     py = True
                 except Exception:
                     py = False
-            ok &= cli and py is not False and len(sig) == 1894
+            ok &= cli and py is not False and len(sig) == 2264
             if leaf == 0:
-                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 36 + 36 + 1,894 = 2,014 B).
-                calldata = bls_pubkey + pk + vrf_root + sig
+                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 40 + 40 +
+                # 2,264 = 2,392 B). leanVM writes the leaf index of a signature little-endian; sys-asm#62 reads the
+                # proof's big-endian, so the proof is BE32(leaf) ++ the 2,260 bytes after the index.
+                calldata = bls_pubkey + pk + vrf_root + leaf.to_bytes(4, "big") + sig[4:]
                 open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
 
         # A used leaf must refuse another message.
-        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 36], capture_output=True, text=True)
+        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 40], capture_output=True, text=True)
         refused = clash.returncode != 0 or "another message" in (clash.stdout + clash.stderr)
         print(f"second message at leaf 1 refused: {refused}")
         ok &= refused

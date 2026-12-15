@@ -242,7 +242,7 @@ pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char
 pub struct TlxmssDkgSizes {
     /// The leaves of the ranges.
     pub leaves: u64,
-    /// The bytes of the tree that the ceremony writes to the staging directory: 3,906 for each leaf and 18 for each
+    /// The bytes of the tree that the ceremony writes to the staging directory: 4,820 for each leaf and 20 for each
     /// stored node. The key share and the other staged files are a few kilobytes more.
     pub staged_tree_bytes: u64,
     /// The bytes of the public cache that the export writes to the output directory.
@@ -636,7 +636,7 @@ pub const KDF_SCRYPT: u32 = 0;
 pub const KDF_PBKDF2: u32 = 1;
 
 /// Writes the key share of the staging directory `dir` of a finished ceremony to a keystore under `password`, and its
-/// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 36-byte
+/// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 40-byte
 /// public key to `public_key` if it is not null. The folders of `keystore` and `cache` must be apart from `dir`, as in
 /// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes. The keystore has no
 /// `layout`; [`tlxmss_dkg_export_layout`] sets one.

@@ -384,7 +384,7 @@ impl Combiner {
     }
 
     /// The commitment proof of `leaf` against [`Combiner::cache_root`], [`crate::cache::CommitmentProof::bytes`]:
-    /// `50 + 32 d` bytes for `d = ceil(log2 L)` and `L` leaves. It refuses a leaf with no key, and fails if the cache
+    /// `52 + 32 d` bytes for `d = ceil(log2 L)` and `L` leaves. It refuses a leaf with no key, and fails if the cache
     /// file changed after the open.
     pub fn commitment_proof(&self, leaf: u32) -> Result<Vec<u8>, StepError> {
         let PublicTree::Cache(cache) = &self.tree else {
