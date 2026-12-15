@@ -1100,8 +1100,8 @@ deviation aborts.
 
 ### 4.6 Traffic and time at 3-of-4
 
-At leanVM bindings-v0.24.0-beta.1 ($N = 20$, $V = 80$), the model gives 1,419,028 B per leaf per operator in collector
-mode: 1,393,000 B for the $80 \cdot 3 \cdot 36{,}992 + 36{,}992$ AND gates of a leaf at 1.25 bits per AND per operator,
+At leanVM bindings-v0.24.0-beta.1 ($N = 20$, $V = 80$), the model gives 1,419,008 B per leaf per operator in collector
+mode: 1,392,980 B for the $80 \cdot 3 \cdot 36{,}992 + 36{,}992$ AND gates of a leaf at 1.25 bits per AND per operator,
 11,568 B for $\mathsf{Rerand}$, 5,784 B for $\mathsf{OpenRep}$ (723 output lanes a leaf) and 8,676 B for the
 corrections. A run of `bench/run.py --t 3 --n 4 --leaves 256 --concurrency 4` (at `nice -n 19`, commit `eda4f57`)
 measures 1,423,845 B per leaf on average (min 1,420,637, max 1,427,053), 0.34% above the model and 1.112 times the

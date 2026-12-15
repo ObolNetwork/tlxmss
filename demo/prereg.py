@@ -53,6 +53,11 @@ def merkleize(chunks: list[bytes]) -> bytes:
     return layer[0]
 
 
+def bytes_root(b: bytes) -> bytes:
+    """hash_tree_root of a ByteVector: its 32-byte chunks, the last padded with zeros, merkleized (Bytes40: two)."""
+    return merkleize([b[i:i + 32].ljust(32, b"\0") for i in range(0, len(b), 32)])
+
+
 def compute_domain(domain_type: bytes, fork_version: bytes, genesis_validators_root: bytes) -> bytes:
     fork_data_root = merkleize([fork_version.ljust(32, b"\0"), genesis_validators_root])
     return domain_type + fork_data_root[:28]
@@ -65,14 +70,14 @@ def compute_signing_root(object_root: bytes, domain: bytes) -> bytes:
 def preregistration_root(pubkey: bytes, withdrawal_credentials: bytes, vrf_root: bytes) -> bytes:
     """ValidatorPreregistrationRequest {pubkey, withdrawal_credentials, vrf_root}, signed as in EIP-8205's
     is_valid_preregistration_signature (genesis domain), with the pq branch's vrf_root added."""
-    obj = merkleize([pubkey, withdrawal_credentials, vrf_root])
+    obj = merkleize([bytes_root(pubkey), withdrawal_credentials, bytes_root(vrf_root)])
     return compute_signing_root(obj, compute_domain(DOMAIN_PREREGISTRATION, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
 
 
 def exit_root(pubkey: bytes) -> bytes:
     """PROVISIONAL. VoluntaryExitRequest {pubkey} under a genesis-version domain, so a pre-signed exit never expires
     (as EIP-7044 did for BLS exits)."""
-    obj = merkleize([pubkey])
+    obj = merkleize([bytes_root(pubkey)])
     return compute_signing_root(obj, compute_domain(DOMAIN_VOLUNTARY_EXIT, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
 
 
