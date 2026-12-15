@@ -173,7 +173,6 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The key of the derived trees: an unaligned sparse 3-of-4 key with a VRF tree that starts at slot 5.
-
 const SPARSE: &str = "sparse-3-of-4";
 const SPARSE_LEAF: u32 = 5;
 const SPARSE_VRF: (u32, u32) = (5, 20);
@@ -312,8 +311,8 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
             .collect()
     });
     assert_eq!(levels.root(), wots::pk_root(&pubkey));
-    for level in 0..4usize {
-        for &(first, last) in &levels.spans[level] {
+    for (level, spans) in levels.spans.iter().enumerate().take(4) {
+        for &(first, last) in spans {
             for j in first..=last {
                 let covered = sparse_ranges().as_slice().iter().any(|&(f, l)| {
                     let (lo, hi) = ((j as u64) << level, ((j as u64 + 1) << level) - 1);
@@ -352,7 +351,7 @@ fn root() -> PathBuf {
 }
 
 /// The SSZ `hash_tree_root` of the cache of each vector, as `vectors/erc/README.md` and the ERC's assets list it
-/// ("Proposed: SSZ root of each cache"), computed independently with `remerkleable`.
+/// ("Proposed: SSZ root of each cache"), cross-checked against an independent Python SSZ implementation that reads the file bytes alone.
 fn cache_root(shape: &str) -> [u8; 32] {
     let root = match shape {
         "2-of-3" => "ca8934dc4a4cf9d6c7416164d62b70c108e342fab540476b9b3ecb7ff3fefb08",

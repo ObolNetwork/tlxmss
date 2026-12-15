@@ -78,7 +78,7 @@ the keystore has it, and the pinned root for a pinned open, whatever the keystor
 the cache runs steps 1 to 3 and 5, and in place of step 4 requires a pin from the operator-signed lock and the
 keystore's `cache.hash_tree_root` equal to the pinned root; a keystore without the field does not support proofs, and
 the open says so. It delegates the rebuild of the key tree from the chain ends to the ceremony, where every operator
-validated the full cache and signed both digests. It then takes each commitment by proof:
+validated the full cache and signed both digests. This follows the ERC's *proposed* signer-only Loading; until that is adopted it is a tlxmss profile outside the ERC's Loading steps, not ERC-conformant. It then takes each commitment by proof:
 
 - round 1 needs no commitment, and marks the leaf as one whose proof the signer asks for;
 - round 2 without a verified commitment is `NoCommitment` (`TLXMSS_NO_COMMITMENT`), returned before the leaf record is

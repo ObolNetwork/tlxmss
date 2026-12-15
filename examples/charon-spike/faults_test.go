@@ -256,15 +256,17 @@ func requireRecords(t *testing.T, dir string, honest []int, decided Proposal, re
 }
 
 // guardRoot reads the root that the leaf guard of the records directory holds at leaf, as src/guard.rs lays out a
-// record: magic, version, public key, operator, first, last, pending, base, used bits, has-last, last leaf, last root,
-// the roots of the window of 64 leaves, and a SHA-256.
+// record: magic, version, public key, signer-input digest, grind version, operator, first, last, state, floor, base,
+// used bits, has-last, last leaf, last root, the roots of the window of 64 leaves, and a SHA-256.
 func guardRoot(dir string, leaf uint32) ([]byte, bool, error) {
 	const (
-		firstAt   = 8 + 4 + PublicKeySize + 4
-		baseAt    = firstAt + 8 + 1
-		usedAt    = baseAt + 4
-		hasLastAt = usedAt + 8
-		rootsAt   = hasLastAt + 1 + 4 + RootSize
+		operatorAt = 8 + 4 + PublicKeySize + 32 + 4
+		firstAt    = operatorAt + 4
+		stateAt    = operatorAt + 12
+		baseAt     = stateAt + 1 + 4
+		usedAt     = baseAt + 4
+		hasLastAt  = usedAt + 8
+		rootsAt    = hasLastAt + 1 + 4 + RootSize
 	)
 
 	paths, err := filepath.Glob(filepath.Join(dir, "leafguard-*"))

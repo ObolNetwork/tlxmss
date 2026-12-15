@@ -82,7 +82,7 @@ The generator of this key is `sparse_vectors` in tlxmss's `src/erc_vectors.rs`. 
 
 These are values for the ERC's proposed `cache.hash_tree_root`: the SSZ `hash_tree_root` of `Cache`, with the leaf
 list limit `2**32`. Each keystore carries its cache's root in the optional `cache.hash_tree_root`, which the ERC's
-schema allows (it has no `additionalProperties: false`) and tools MUST NOT require. Each root was computed twice: by
+schema allows (it has no `additionalProperties: false`). Tools MUST NOT require it, except in the ERC's proposed signer-only Loading. Each root was computed twice: by
 tlxmss (`Cache::open`, `Header::hash_tree_root`, `key_hash_tree_root`) and by a hand-written Python implementation of
 SSZ that reads the file bytes alone; they agree. (The `remerkleable` cross-check of the earlier bindings-v0.23.0
 vectors was not repeated.)
