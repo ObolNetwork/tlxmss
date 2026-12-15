@@ -824,25 +824,25 @@ mod tests {
     }
 
     /// The SSZ `ThresholdShare` against bytes laid out by hand (an independent Python script with `struct` and
-    /// `hashlib`): `[2, 3, 1]`, `P`, the offsets 33, 97 and 193, then the keys.
+    /// `hashlib`): `[2, 3, 1]`, `P`, the offsets 35, 99 and 195, then the keys.
     #[test]
     fn the_share_is_the_ssz_threshold_share_of_the_erc() {
         let bytes = share(Some([12; 32])).bytes();
-        assert_eq!(bytes.len(), 225);
+        assert_eq!(bytes.len(), 227);
         assert_eq!(
             hex::encode(&bytes[..SHARE_FIXED_SIZE]),
-            "0203010707070707070707070707070707070707072100000061000000c1000000"
+            "02030107070707070707070707070707070707070707072300000063000000c3000000"
         );
         let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
         assert_eq!(
             sha(&bytes),
-            "7af64945925dd20aba3e803d5ec5ed735bde9fb298bbde8c94f61aed6df24f02"
+            "f8957bcc453895e25c430443714a8c3c9c9319dd9d6f3aa0f8529f6088b16432"
         );
         assert_eq!(Share::parse(&bytes).unwrap(), share(Some([12; 32])));
         let bytes = share(None).bytes();
         assert_eq!(
             sha(&bytes),
-            "b4a9ea70f788276618313cff89790616fb1876d5c20fc36fc83b649bc5c99c0d"
+            "265df9250b5feb5cf336141728c1b29e2fa00673e4e4e0535f3d49d82f262b14"
         );
         assert_eq!(Share::parse(&bytes).unwrap(), share(None));
 
@@ -855,7 +855,7 @@ mod tests {
             bytes
         };
         let damaged = Err("the secret of the keystore is not an SSZ ThresholdShare".to_string());
-        assert_eq!(Share::parse(&with_offset(0, 34)), damaged);
+        assert_eq!(Share::parse(&with_offset(0, 36)), damaged);
         assert_eq!(Share::parse(&with_offset(1, 200)), damaged);
         assert_eq!(Share::parse(&with_offset(2, 190)), damaged);
         assert_eq!(Share::parse(&[&full[..], &[0]].concat()), damaged);
@@ -916,7 +916,7 @@ mod tests {
                     },
                 ),
             ] {
-                assert_eq!(share.bytes().len(), 193 + 32 * share.vrf_seed.is_some() as usize);
+                assert_eq!(share.bytes().len(), 195 + 32 * share.vrf_seed.is_some() as usize);
                 let keystore = Keystore::new(&share, &public, "a password", kdf);
                 let path = dir.join(format!("keystore{k}{}.json", share.vrf_seed.is_some()));
                 keystore.write(&path).unwrap();
@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(keys, expected);
         assert_eq!(
             value["vrf"],
-            json!({"root": hex::encode([4; 36]), "slots": {"first": 0, "last": 63}})
+            json!({"root": hex::encode([4; 40]), "slots": {"first": 0, "last": 63}})
         );
         assert_eq!(value["cache"], json!({"sha256": hex::encode([5; 32]), "size": 1 << 20}));
         assert_eq!(
@@ -1067,7 +1067,7 @@ mod tests {
         changed.pubkey = format!("0x{}", changed.pubkey);
         assert_eq!(
             changed.public().err(),
-            Some("the pubkey is not 36 bytes of lowercase hex".into())
+            Some("the pubkey is not 40 bytes of lowercase hex".into())
         );
     }
 

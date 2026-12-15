@@ -23,17 +23,43 @@ pub const LAST_LANE_MASK: u64 = match N % 8 {
     bytes => (1 << (8 * bytes)) - 1,
 };
 
-/// The public lanes of a `Th` input, `P || ADRSc`, before its value.
-pub const PREFIX_LANES: usize = PREFIX_LEN / 8;
+/// The lanes of a `Th` input that hold `P || ADRSc`, the last one in part if `PREFIX_LEN` is not a multiple of 8.
+pub const PREFIX_LANES: usize = PREFIX_LEN.div_ceil(8);
+
+/// The lane where the value of a one-value `Th` input starts, and the bit of that lane where it starts.
+const VALUE_LANE: usize = PREFIX_LEN / 8;
+const VALUE_SHIFT: u32 = 8 * (PREFIX_LEN % 8) as u32;
+
+/// The lanes that hold the value of a one-value `Th` input, `P || ADRSc || y`: the secret lanes of a chain step.
+const VALUE_LANES: usize = (PREFIX_LEN + N).div_ceil(8) - VALUE_LANE;
 
 /// The byte of the first padding bit of a one-value `Th` input, `P || ADRSc || y`.
 const PAD_AT: usize = PREFIX_LEN + N;
 
-// The value starts on a lane and the input with its padding fits one block, so the value lanes follow the prefix.
-const _: () = assert!(PREFIX_LEN.is_multiple_of(8) && PAD_AT < hash::RATE - 1 && PREFIX_LANES + DIGEST_LANES <= 16);
+// The input with its padding fits one block, and the value lanes are rate lanes.
+const _: () = assert!(PAD_AT < hash::RATE - 1 && VALUE_LANE + VALUE_LANES <= hash::RATE / 8);
+// leanVM bindings-v0.24.0: `P || ADRSc` is 42 bytes, so the 20-byte value starts two bytes into lane 5.
+const _: () = assert!(PREFIX_LANES == 6 && VALUE_LANE == 5 && VALUE_SHIFT == 16 && VALUE_LANES == 3);
 
-/// The public lanes of a one-value `Th` input, `P || ADRSc` as little-endian lanes.
+/// The public lanes of a one-value `Th` input, `P || ADRSc` as little-endian lanes, zero past `PREFIX_LEN`.
 pub type HashPublic = [u64; PREFIX_LANES];
+
+/// The lanes `VALUE_LANE..` of a one-value `Th` input from the `DIGEST_LANES` lanes of its value: the value shifted by
+/// `PREFIX_LEN mod 8` bytes. A shift is linear, so each part of a sharing takes it alone.
+fn value_lanes(value: &[Word; DIGEST_LANES]) -> [Word; VALUE_LANES] {
+    let shift = |word: Word, f: fn(u64) -> u64| Word(word.0.map(f));
+    from_fn(|j| {
+        let low = match j < DIGEST_LANES {
+            true => shift(value[j], |x| x.checked_shl(VALUE_SHIFT).unwrap_or(0)),
+            false => Word::ZERO,
+        };
+        let high = match (j, VALUE_SHIFT) {
+            (0, _) | (_, 0) => Word::ZERO,
+            _ => shift(value[j - 1], |x| x >> (64 - VALUE_SHIFT)),
+        };
+        low ^ high
+    })
+}
 
 /// A lane that records only whether its value can depend on a secret input. `plans` runs the
 /// circuit on these lanes to find the AND gates that need messages.
@@ -261,7 +287,7 @@ impl Circuit<25> for Keccak {
 
 /// The circuit of one chain step and its secret lanes, the lanes of the value.
 fn chain_step() -> (Keccak, [bool; 25]) {
-    let value = PREFIX_LANES..PREFIX_LANES + DIGEST_LANES;
+    let value = VALUE_LANE..VALUE_LANE + VALUE_LANES;
     (Keccak { outputs: DIGEST_LANES }, from_fn(|l| value.contains(&l)))
 }
 
@@ -283,8 +309,8 @@ pub fn gates() -> usize {
 
 /// Hashes one value `y` for each instance, `Th(P, ADRSc, y)` of leanXMSS: a chain step or a commitment. The value
 /// comes in the first [`DIGEST_LANES`] lanes and the hash, truncated to `N` bytes, goes out in them. The state holds
-/// `P || ADRSc || y` and the Keccak padding, and only `y`, in the lanes after the prefix, is secret: the last of them
-/// also holds the first padding byte, in its public part.
+/// `P || ADRSc || y` and the Keccak padding, and only the lanes of `y` are secret: the first of them also holds the
+/// last bytes of `ADRSc`, and the last the first padding byte, in their public part.
 pub async fn hash(
     party: &Party,
     channel: &mut Channel,
@@ -297,7 +323,7 @@ pub async fn hash(
         for lanes in block.iter_mut() {
             let value: [Word; DIGEST_LANES] = from_fn(|l| lanes[l]);
             *lanes = [Word::ZERO; 25];
-            lanes[PREFIX_LANES..PREFIX_LANES + DIGEST_LANES].copy_from_slice(&value);
+            lanes[VALUE_LANE..VALUE_LANE + VALUE_LANES].copy_from_slice(&value_lanes(&value));
         }
         for slot in 0..LANES {
             let prefix = public(LANES * word + slot).unwrap_or_default();

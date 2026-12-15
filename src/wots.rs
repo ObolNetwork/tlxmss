@@ -43,9 +43,9 @@ pub const ADRS_SURROGATE: u8 = 16;
 pub const ADRS_COMMITMENT: u8 = 17;
 
 /// The address type of the start of the randomizer search, `R_0 = Trunc_n(H(P || ADRSc(ADRS_GRIND_BASE, e, 0, 0) ||
-/// F(A_rnd(e)) || m))`, 94 bytes. Its address type separates it from every `Th` input of leanXMSS (58, 76 or 1,336
+/// F(A_rnd(e)) || m))`, 102 bytes. Its address type separates it from every `Th` input of leanXMSS (62, 82 or 1,642
 /// bytes, an address of an upstream type after `P`), and its length from the first randomizer and the message digest
-/// (118 and 122 bytes).
+/// (116 and 124 bytes).
 pub const ADRS_GRIND_BASE: u8 = 18;
 
 /// The address type of the input of the threshold PRF at position `j` of chain `i` of key `e`, `ADRSc(ADRS_PRF_CHAIN,
@@ -259,7 +259,7 @@ fn grind_base_input(pp: &Digest, e: u32, secret: &Digest, message: &Message) -> 
         .update(message);
     hasher
 }
-const _: () = assert!(PREFIX_LEN + N + MESSAGE_LEN == 94);
+const _: () = assert!(PREFIX_LEN + N + MESSAGE_LEN == 102);
 
 /// This function follows `wots_sign` of [`wots.rs`]. It gives the randomizer and the chain values, the bytes of a
 /// signature between the leaf index and the path.
@@ -340,7 +340,7 @@ pub mod tests {
             ADRS_GRIND_BASE,
         ] {
             let input = [&pp[..], &adrs(typ, u32::MAX, u32::MAX, u32::MAX)].concat();
-            assert_eq!(input[18..27], [0; 9]);
+            assert_eq!(input[N..N + 9], [0; 9]);
             assert_eq!(input.len(), PREFIX_LEN);
         }
     }
@@ -461,7 +461,7 @@ pub mod tests {
             let wots = wots_sign(&pp, &root, &[7; N], e, &message, reveal).await.unwrap();
             let signature = signature(e, &wots, &path(&levels, e as usize));
             assert_eq!((pk.len(), signature.len()), (PUB_KEY_SIZE, SIG_SIZE));
-            assert_eq!((PUB_KEY_SIZE, SIG_SIZE), (36, 1894));
+            assert_eq!((PUB_KEY_SIZE, SIG_SIZE), (40, 2264));
             assert!(verify(&pk, &message, &signature));
             assert!(!verify(&pk, &[9; MESSAGE_LEN], &signature));
         }

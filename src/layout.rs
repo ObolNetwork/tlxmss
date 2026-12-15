@@ -48,8 +48,8 @@
 //! The counted attestation class ([`RareClass::Attestation`], class 4) stays in the layout, for keys that trade the
 //! window for a counter, but it is off by default for both roles; [`Layout::with_classes`] or
 //! [`Layout::with_class_leaves`] enables it. A key that counts its attestations runs out when its selections exceed
-//! the class: with `C` candidates for an orbit of 2,048 a validator expects `min(1, 2048 / C)` draws an epoch, and
-//! with `C <= 2048` it is drawn every epoch. pq-orbit has no aggregation, so orbit-v0 has no aggregate class. The PTC
+//! the class: with `C` candidates for an orbit of 1,024 a validator expects `min(1, 1024 / C)` draws an epoch, and
+//! with `C <= 1024` it is drawn every epoch. pq-orbit has no aggregation, so orbit-v0 has no aggregate class. The PTC
 //! class has its own size, [`default_ptc_leaves`]: the attesters of an epoch are capped, so PTC seats come at most one
 //! in 8 epochs for each.
 //!
@@ -255,7 +255,7 @@ pub type Counters = [u32; CLASSES];
 
 /// The default count of leaves of the PTC class of an orbit-v0 key of `lifetime_epochs`: the next power of two of
 /// `ceil(lifetime / 8)`, from [`MIN_CLASS_LEAVES`] to [`CLASS_REGION`]. pq-orbit caps the attesters of an epoch at
-/// 8,192 (a core of 6,144 and an orbit of 2,048), 256 a slot, and the PTC of a slot takes at most 32 distinct seats
+/// 8,192 (`CORE_SIZE` 7,168 and `ORBIT_SIZE` 1,024 at pq-orbit eda0e51e), 256 a slot, and the PTC of a slot takes at most 32 distinct seats
 /// from them, so an attester expects at most one PTC duty in 8 epochs whatever the validator count: 1,575 in the
 /// 12,600 epochs of a devnet key, so 2,048 leaves, and 32,768 for 3 years. gasper-v0 keeps [`default_class_leaves`],
 /// as its attesters are not capped.

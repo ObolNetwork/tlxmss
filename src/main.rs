@@ -154,7 +154,7 @@ enum Command {
         )]
         threshold: Option<usize>,
     },
-    #[command(about = "Signs a 36-byte message at a leaf and prints the signature")]
+    #[command(about = "Signs a 40-byte message at a leaf and prints the signature")]
     Sign {
         #[arg(long, help = "The admin host:port of an operator")]
         admin: String,
@@ -167,7 +167,7 @@ enum Command {
         quorum: Vec<usize>,
         #[arg(
             long,
-            help = "The 36-byte message in hex (an Ethereum signing root is 32 bytes and 4 zero bytes)"
+            help = "The 40-byte message in hex (an Ethereum signing root is 32 bytes and 8 zero bytes)"
         )]
         msg: Hex,
     },

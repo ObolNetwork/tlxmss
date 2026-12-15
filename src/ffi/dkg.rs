@@ -1035,8 +1035,8 @@ mod tests {
             let stats = ceremony.stats(id);
             assert_eq!(stats.status, DONE);
             assert!(stats.bytes_sent > 0 && stats.rounds > 0);
-            // 16 keys of 72 chains in batches of 128 chains, then one commitment batch.
-            assert_eq!((stats.batches_done, stats.batches_total), (10, 10));
+            // 16 keys of 80 chains in batches of 128 chains, then one commitment batch.
+            assert_eq!((stats.batches_done, stats.batches_total), (11, 11));
         }
         let out = temp_dir();
         let exported: Vec<_> = (0..n)
@@ -1101,8 +1101,8 @@ mod tests {
                 "{err}"
             );
         }
-        // 12 keys of 72 chains in batches of 128 chains, then one commitment batch.
-        assert_eq!(ceremony.stats(0).batches_total, 8);
+        // 12 keys of 80 chains in batches of 128 chains, then one commitment batch.
+        assert_eq!(ceremony.stats(0).batches_total, 9);
         let out = temp_dir();
         let exported: Vec<_> = (0..3)
             .map(|id| {
@@ -1415,19 +1415,19 @@ mod tests {
             sizes,
             TlxmssDkgSizes {
                 leaves: 16_952,
-                staged_tree_bytes: 66_827_430,
-                cache_bytes: 110 + 16 * 6 + 3_906 * 16_952,
-                chain_batches: (72 * 16_952u64).div_ceil(128),
+                staged_tree_bytes: 82_389_660,
+                cache_bytes: 106 + 16 * 6 + 4_820 * 16_952,
+                chain_batches: (80 * 16_952u64).div_ceil(128),
                 commitment_batches: 16_952u64.div_ceil(128),
             }
         );
         let code = unsafe { tlxmss_dkg_sizes(ranges.as_ptr(), ranges.len(), 256, &mut sizes, null_mut(), 0) };
         assert_eq!(
             (code, sizes.chain_batches),
-            (crate::ffi::OK, (72 * 16_952u64).div_ceil(256))
+            (crate::ffi::OK, (80 * 16_952u64).div_ceil(256))
         );
-        // The default devnet orbit-v0 key: with 1 MiB of headroom it fits an empty 64 MiB mount by 179,010 bytes; the
-        // gasper-v0 key above does not.
+        // The default devnet orbit-v0 key: with 1 MiB of headroom it needs 82,271,756 bytes, more than an empty 64 MiB
+        // mount (Docker's default /dev/shm) at N = 20, as does the gasper-v0 key above.
         let orbit = crate::layout::Layout::orbit_v0(0, crate::layout::Role::Core, DEVNET_LIFETIME_EPOCHS)
             .key_ranges(0, DEVNET_LIFETIME_EPOCHS)
             .unwrap();
@@ -1438,6 +1438,6 @@ mod tests {
             .collect();
         let code = unsafe { tlxmss_dkg_sizes(orbit.as_ptr(), orbit.len(), 0, &mut sizes, null_mut(), 0) };
         assert_eq!(code, crate::ffi::OK);
-        assert_eq!((sizes.leaves, sizes.staged_tree_bytes), (16_712, 65_881_278));
+        assert_eq!((sizes.leaves, sizes.staged_tree_bytes), (16_712, 81_223_180));
     }
 }

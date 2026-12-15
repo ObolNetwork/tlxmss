@@ -159,12 +159,12 @@ pub type Tag = [u8; 32];
 
 /// The tag block of `name`, the ASCII name padded on the right with `_` to 32 bytes.
 ///
-/// - Bytes 18 to 26 of each `Th` input `P || ADRSc || x` are the layer and the tree of the compressed address, zero
+/// - Bytes 20 to 28 of each `Th` input `P || ADRSc || x` are the layer and the tree of the compressed address, zero
 ///   at layer 0 and tree 0, as leanXMSS has them. A tag block has no zero byte, so no `Th` input starts with a tag
-///   block. A tag of 18 bytes or fewer could equal the start of a `Th` input, so a tag block is longer.
-/// - leanXMSS hashes two inputs that `Th` does not frame, both of a fixed length: the first randomizer (118 bytes,
-///   starting with the secret `SK.prf`) and the message digest (122 bytes, starting with the randomizer). The inputs
-///   of the threshold PRF (86 bytes) and of the masks (126 bytes) have neither length.
+///   block. A tag of 20 bytes or fewer could equal the start of a `Th` input, so a tag block is longer.
+/// - leanXMSS hashes two inputs that `Th` does not frame, both of a fixed length: the first randomizer (116 bytes,
+///   starting with the secret `SK.prf`) and the message digest (124 bytes, starting with the randomizer). The inputs
+///   of the threshold PRF (86 bytes) and of the masks (130 bytes) have neither length.
 pub const fn tag(name: &[u8]) -> Tag {
     assert!(name.len() <= 32, "a tag name has more than 32 bytes");
     let mut block = [b'_'; 32];
@@ -193,7 +193,7 @@ pub fn truncated_hash(tag: &Tag, parts: &[&[u8]]) -> Digest {
 
 /// The bytes of an input of the threshold PRF, `PRF || k_T || x`.
 const PRF_INPUT_LEN: usize = 32 + 32 + wots::ADRS_LEN;
-const _: () = assert!(PRF_INPUT_LEN == 86 && 32 + 32 + wots::ADRS_LEN + MESSAGE_LEN + 4 == 126);
+const _: () = assert!(PRF_INPUT_LEN == 86 && 32 + 32 + wots::ADRS_LEN + MESSAGE_LEN + 4 == 130);
 
 /// The XOR of `H18(PRF || k_T || x)` over the seeds `k_T`. With the seeds of all terms, it is the threshold PRF `F(x)`.
 pub fn prf(seeds: &[Key], x: PrfInput) -> Digest {

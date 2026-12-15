@@ -29,8 +29,8 @@ pub const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑
 pub const SCRYPT: Kdf = Kdf::Scrypt { log_n: 10, r: 8, p: 1 };
 pub const PBKDF2: Kdf = Kdf::Pbkdf2 { c: 1024 };
 
-/// The message that each key signs at leaf 0, 36 ASCII bytes.
-pub const MESSAGE: &[u8; MESSAGE_LEN] = b"threshold leanXMSS ERC test vector!!";
+/// The message that each key signs at leaf 0, 40 ASCII bytes.
+pub const MESSAGE: &[u8; MESSAGE_LEN] = b"threshold leanXMSS ERC test vector: 40 B";
 
 /// The leaf of the signature.
 pub const LEAF: u32 = 0;
@@ -91,10 +91,8 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
     let mut cache: Option<Vec<u8>> = None;
     for (i, dir) in dirs.iter().enumerate() {
         let cache_path = dir.join("cache.ssz");
-        let (mut public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
+        let (public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
         assert_eq!(public.cache.hash_tree_root, Some(cache_root(&shape)));
-        // The vector keystores do not carry the proposed `cache.hash_tree_root`; the README lists it.
-        public.cache.hash_tree_root = None;
         let bytes = fs::read(&cache_path).unwrap();
         assert!(
             cache.as_ref().is_none_or(|cache| *cache == bytes),
@@ -228,7 +226,6 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
         let cache_path = dir.join("cache.ssz");
         let (mut public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
         assert_eq!(public.cache.hash_tree_root, Some(cache_root(SPARSE)));
-        public.cache.hash_tree_root = None;
         // The store keeps a prefix of slots; this key's tree starts at slot 5.
         public.vrf = Some(crate::keystore::Vrf {
             root: vrf_root,
@@ -358,16 +355,16 @@ fn root() -> PathBuf {
 /// ("Proposed: SSZ root of each cache"), computed independently with `remerkleable`.
 fn cache_root(shape: &str) -> [u8; 32] {
     let root = match shape {
-        "2-of-3" => "61393fa0f5da324626cc03a5ff8cd506e79d3e487bfda26ce4e8e7a642f3b780",
-        "3-of-4" => "41369a725b6d4fd05cc61e07ec0e3dadee819815692d4cd14b99e448f0a48b47",
-        "3-of-5" => "9c21fac084e0de2d83df659a4ed41a7a509cab59c0db30cb7e150dc608864e69",
-        "sparse-3-of-4" => "5896c6f389f726c0df2b684c75d70bd1bd72cbe09e8f3acfdfa236850dde65eb",
+        "2-of-3" => "ca8934dc4a4cf9d6c7416164d62b70c108e342fab540476b9b3ecb7ff3fefb08",
+        "3-of-4" => "d55c7151f7aeeebc72b9fc2d5ee72de8e79c99949a07b796b58fc643aa8edb09",
+        "3-of-5" => "0e522258fad92143f2c22c67295aea709780dc63ce9cf8643247f5b81833c2c8",
+        "sparse-3-of-4" => "aaba2fd0df6e353a2d4fffededd84e5827cce0ef09e7cc78bea32847fc745278",
         other => panic!("no vector {other}"),
     };
     hex::decode(root).unwrap().try_into().unwrap()
 }
 
-/// The committed vector caches give the README's roots, and every leaf's commitment proof, 50 + 32 d bytes, verifies
+/// The committed vector caches give the README's roots, and every leaf's commitment proof, 52 + 32 d bytes, verifies
 /// against that constant with a header built from the keystore alone; a changed byte anywhere in a proof, or a proof
 /// for the neighbouring leaf, does not.
 #[test]

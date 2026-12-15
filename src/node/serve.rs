@@ -597,7 +597,7 @@ pub fn create_records(dir: &Path) -> std::io::Result<()> {
 }
 
 /// The refusal of a message of another size than [`MESSAGE_LEN`].
-const MESSAGE_SIZE: &str = "the message must be 36 bytes";
+const MESSAGE_SIZE: &str = "the message must be 40 bytes";
 
 /// Signs `(leaf, message)` with the quorum, once `records` holds the certificate of the pair, and checks the signature
 /// with the upstream verifier.
@@ -763,7 +763,7 @@ mod tests {
             let short = (acknowledge(dir, &network, 8, &[], 3).await, certified(dir, 8, &[]));
             (first, second, certified(dir, 7, &[2; MESSAGE_LEN]), signature, short)
         });
-        let short = (Err("the message must be 36 bytes".to_string()), uncertified(8));
+        let short = (Err("the message must be 40 bytes".to_string()), uncertified(8));
         let expected = (Ok(vec![]), refused(), uncertified(7), uncertified(9), short);
         assert_eq!(outcomes, vec![expected; 3]);
     }

@@ -97,7 +97,7 @@ pub const NAME_LIMIT: usize = 32;
 /// The size of the rows and the commitment of one key.
 pub const KEY_SIZE: usize = ROW_SIZE * V + N;
 
-const _: () = assert!(HEADER_FIXED_SIZE == 48 && KEY_SIZE == 3906 && SCHEME.len() <= NAME_LIMIT);
+const _: () = assert!(HEADER_FIXED_SIZE == 52 && KEY_SIZE == 4820 && SCHEME.len() <= NAME_LIMIT);
 const _: () = assert!(PARAMETER_SET.len() <= NAME_LIMIT);
 
 /// The keys that a load reads and hashes at once.
@@ -808,7 +808,7 @@ pub mod tests {
     /// The SSZ bytes and roots of a small header and key, against values from an independent Python script with
     /// `hashlib` that follows the SSZ spec: the scheme and parameter set as `ByteList[32]` (one chunk, the length mixed
     /// in), the ranges `[0, 7], [2^24 + 100, 2^24 + 107]` (the list merkleized to its limit of 16, with its length mixed
-    /// in), rows byte `k` is `k mod 251`, the commitment is `0xc0..0xd1`.
+    /// in), rows byte `k` is `k mod 251`, the commitment is `0xc0..0xd3`.
     #[test]
     fn the_ssz_layout_and_hash_tree_root_match_a_hand_computed_vector() {
         let header = Header {
@@ -851,9 +851,9 @@ pub mod tests {
         assert_eq!(hex::encode(key_hash_tree_root(&rows, &commitment)), KEY_ROOT);
     }
 
-    const HEADER_BYTES: &str = "300000004c000000660000001111111111111111111111111111111111112222222222222222222222222222222222226c65616e786d73732d7468726573686f6c642d707261776e732d76306c65616e584d53533a6e31383a6833323a7734763732543134370000000000000000070000000000000064000001000000006b00000100000000";
-    const HEADER_ROOT: &str = "8243944eec1f1bb6a36f60d3ce8c106272d09de5b9029f820b2d5431608c0ee5";
-    const KEY_ROOT: &str = "0bb7f178ffa92b7636a5d3188c7c6cb691d183dae7342999f045f1fb5fba023e";
+    const HEADER_BYTES: &str = "340000005000000062000000111111111111111111111111111111111111111122222222222222222222222222222222222222226c65616e786d73732d7468726573686f6c642d707261776e732d76306c65616e584d53533a6833327734543136300000000000000000070000000000000064000001000000006b00000100000000";
+    const HEADER_ROOT: &str = "d820311fa1191a3bea68c933272cf5dc758a67fbbc32100874d1da143243c9bf";
+    const KEY_ROOT: &str = "6cd271a22345d0b19b24b96381f9297e98689e5ff5c214cd12cfa8de0db11355";
 
     /// The ranges of the dealt keys of `exported`: three ranges of 8 leaves, aligned or not, far apart.
     pub fn three_ranges() -> Ranges {
@@ -890,7 +890,7 @@ pub mod tests {
             let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
             let r = ranges.as_slice().len();
             let size = keys_start(r) + ranges.count() as usize * KEY_SIZE;
-            assert_eq!(keys_start(r), 110 + 16 * r);
+            assert_eq!(keys_start(r), 106 + 16 * r);
             assert_eq!((fs::metadata(path).unwrap().len(), id.size), (size as u64, size as u64));
             let sha: [u8; 32] = Sha256::digest(fs::read(path).unwrap()).into();
             assert_eq!(id.sha256, sha);
@@ -908,7 +908,7 @@ pub mod tests {
 
     /// The depth and proof size of a key of `count` leaves: 530 bytes for the devnet key, 658 for three years.
     #[test]
-    fn a_proof_has_50_bytes_and_one_sibling_per_level_of_the_dense_tree() {
+    fn a_proof_has_52_bytes_and_one_sibling_per_level_of_the_dense_tree() {
         let sizes = [
             (1, 0),
             (2, 1),
@@ -923,7 +923,7 @@ pub mod tests {
         for (count, d) in sizes {
             assert_eq!((depth(count), proof_size(count)), (d, PROOF_FIXED + 32 * d), "{count}");
         }
-        assert_eq!((proof_size(16_952), proof_size(312_336), PROOF_MAX), (530, 658, 1074));
+        assert_eq!((proof_size(16_952), proof_size(312_336), PROOF_MAX), (532, 660, 1076));
     }
 
     /// Exported caches of 1, 8 (a power of two) and 24 leaves over three ranges: the export and the open give the same

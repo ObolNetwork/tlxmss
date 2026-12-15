@@ -11,7 +11,7 @@
 //!
 //! The module differs from the prototype in these points.
 //!
-//! - The Shamir shares use GF(2^128) as the leanVM field `F128 = F64[y]/(y^2 + x y + 1)`.
+//! - The Shamir shares use GF(2^128) as the leanVM field `F192 = F64[y]/(y^2 + x y + 1)`.
 //! - A gate covers one 64-bit lane of a circuit layer for all instances of the batch.
 //! - The streams use AES-128 in place of Keccak-256 with labeled tags. The AES key hashes the tag `rss-prss`, a PRSS
 //!   key and the session id, and a stream depends on the channel, its round and an index.
@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Block};
-use primitives::field::F128;
+use primitives::field::F192;
 use primitives::load_at;
 use zeroize::Zeroizing;
 
@@ -136,20 +136,20 @@ pub struct MpcGroup {
     /// `phi[i][k]` weights held term `k` of operator `i` in its Shamir share. It is the value at
     /// `alpha(i)` of the polynomial of degree `m` that is one at zero and zero at the
     /// operators of the term.
-    pub phi: Vec<Vec<F128>>,
+    pub phi: Vec<Vec<F192>>,
     /// `lambda[i]` weights the share of operator `i`. The weighted shares of a polynomial of
     /// degree at most `n - 1`, and so of a product of degree `2m`, add up to its value at zero.
-    pub lambda: Vec<F128>,
+    pub lambda: Vec<F192>,
     /// The rows that give the shares of operators `m + 1` to `n - 1`, and last the secret, from the
     /// shares of operators 0 to `m`.
-    interpolation: Vec<Vec<F128>>,
+    interpolation: Vec<Vec<F192>>,
 }
-fn alpha(i: usize) -> F128 {
-    F128::new(i as u64 + 1, 0)
+fn alpha(i: usize) -> F192 {
+    F192::new(i as u64 + 1, 0, 0)
 }
 
-fn lagrange(node: F128, others: impl Iterator<Item = F128>, at: F128) -> F128 {
-    others.fold(F128::ONE, |product, other| {
+fn lagrange(node: F192, others: impl Iterator<Item = F192>, at: F192) -> F192 {
+    others.fold(F192::ONE, |product, other| {
         product * (at + other) * (node + other).inv()
     })
 }
@@ -279,13 +279,13 @@ impl MpcGroup {
             .map(|i| {
                 let members = |k: usize| (0..n).filter(move |&j| !holds(j, k)).map(alpha);
                 let held = (0..terms.len()).filter(|&k| holds(i, k));
-                held.map(|k| lagrange(F128::ZERO, members(k), alpha(i))).collect()
+                held.map(|k| lagrange(F192::ZERO, members(k), alpha(i))).collect()
             })
             .collect();
-        let lambda = (0..n).map(|i| lagrange(alpha(i), others(n, i), F128::ZERO)).collect();
+        let lambda = (0..n).map(|i| lagrange(alpha(i), others(n, i), F192::ZERO)).collect();
         let points = m + 1;
         let basis =
-            |at: F128| -> Vec<F128> { (0..points).map(|k| lagrange(alpha(k), others(points, k), at)).collect() };
+            |at: F192| -> Vec<F192> { (0..points).map(|k| lagrange(alpha(k), others(points, k), at)).collect() };
         MpcGroup {
             conversion: conversion(&sign, &group),
             product_pairs,
@@ -294,7 +294,7 @@ impl MpcGroup {
             peer_terms,
             phi,
             lambda,
-            interpolation: (points..n).map(alpha).chain([F128::ZERO]).map(basis).collect(),
+            interpolation: (points..n).map(alpha).chain([F192::ZERO]).map(basis).collect(),
             group,
             sign,
         }
@@ -311,8 +311,8 @@ impl MpcGroup {
     }
 
     /// The secret of the shares, if all shares lie on the polynomial of degree `m` of the first `m + 1` shares.
-    fn reconstruct(&self, shares: &[F128]) -> Option<F128> {
-        let at = |basis: &[F128]| basis.iter().zip(shares).fold(F128::ZERO, |sum, (&b, &s)| sum + b * s);
+    fn reconstruct(&self, shares: &[F192]) -> Option<F192> {
+        let at = |basis: &[F192]| basis.iter().zip(shares).fold(F192::ZERO, |sum, (&b, &s)| sum + b * s);
         let (secret, others) = self.interpolation.split_last().unwrap();
         let consistent = others
             .iter()
@@ -366,9 +366,9 @@ impl Terms {
         &mut self.words[k][c * self.length..][..self.length]
     }
 
-    /// The element `v` of `F128` in each held term.
-    pub fn value(&self, v: usize) -> impl Iterator<Item = F128> + '_ {
-        self.words.iter().map(move |term| load_at(term, 2 * v))
+    /// The element `v` of `F192` in each held term.
+    pub fn value(&self, v: usize) -> impl Iterator<Item = F192> + '_ {
+        self.words.iter().map(move |term| load_at(term, LIMBS * v))
     }
 }
 
@@ -394,10 +394,10 @@ impl Additive {
         &mut self.words[c * self.length..][..self.length]
     }
 
-    /// The additive shares of elements of `F128`, in one column.
-    pub fn values(values: impl ExactSizeIterator<Item = F128>) -> Additive {
-        let length = 2 * values.len();
-        let words = values.flat_map(|value| load_at::<F128, [u64; 2]>(&[value], 0));
+    /// The additive shares of elements of `F192`, in one column.
+    pub fn values(values: impl ExactSizeIterator<Item = F192>) -> Additive {
+        let length = LIMBS * values.len();
+        let words = values.flat_map(|value| value.to_limbs());
         Additive {
             words: words.collect(),
             length,
@@ -406,7 +406,11 @@ impl Additive {
 }
 
 /// A Shamir share `<v>` of this operator.
-pub type Shamir = F128;
+pub type Shamir = F192;
+
+/// The words of an element of `F192`.
+pub const LIMBS: usize = size_of::<F192>() / 8;
+const _: () = assert!(LIMBS == 3);
 
 /// The AND tuples of a batch with one copy for each held term, and the view `h_T` of each held
 /// term, the packed bits of its values from each reshare. A filled term has these values in `z`, so a view is the
@@ -460,7 +464,7 @@ pub fn mul(pairs: &[(usize, usize)], x: impl Fn(usize) -> Word, y: impl Fn(usize
 #[cfg(test)]
 pub type Tamper = fn(&Channel, Vec<Vec<u64>>) -> Vec<Vec<u64>>;
 #[cfg(test)]
-pub type Coins = fn(Vec<F128>) -> Vec<F128>;
+pub type Coins = fn(Vec<F192>) -> Vec<F192>;
 #[cfg(test)]
 pub type Corrections = fn(usize, usize, usize, usize, usize, crate::wots::Digest) -> crate::wots::Digest;
 
@@ -593,15 +597,15 @@ impl Party {
     }
 
     /// `conv`, the Shamir share of a value from the held terms of its replicated sharing.
-    pub fn conv(&self, terms: impl IntoIterator<Item = F128>) -> Shamir {
+    pub fn conv(&self, terms: impl IntoIterator<Item = F192>) -> Shamir {
         let phi = &self.group.phi[self.id];
         let terms = terms.into_iter().zip(phi);
-        terms.fold(F128::ZERO, |share, (term, &phi)| share + phi * term)
+        terms.fold(F192::ZERO, |share, (term, &phi)| share + phi * term)
     }
 
     /// `mul` of Shamir shares, `lambda_i` times each local product `x_i y_i`. On vectors a local
     /// product is the inner product.
-    pub fn mul_shamir(&self, products: &[F128]) -> Additive {
+    pub fn mul_shamir(&self, products: &[F192]) -> Additive {
         let lambda = self.group.lambda[self.id];
         Additive::values(products.iter().map(|&product| lambda * product))
     }
@@ -865,25 +869,25 @@ pub mod tests {
 
     #[test]
     fn a_shamir_sharing_of_degree_m_opens_from_all_shares_and_any_single_wrong_share_fails_the_opening() {
-        let element = |rng: &mut StdRng| F128::new(rng.random(), rng.random());
+        let element = |rng: &mut StdRng| F192::new(rng.random(), rng.random(), rng.random());
         let rng = &mut StdRng::seed_from_u64(5);
         for (n, t) in [(3, 2), (5, 3)].into_iter().chain(SHAPES) {
             let group = MpcGroup::new(Group::shape(n, t).unwrap());
             // `conv` of random terms gives a sharing of their sum, and `lambda` opens the product of two sharings.
-            let [x, y]: [Vec<F128>; 2] = from_fn(|_| (0..group.terms.len()).map(|_| element(rng)).collect());
-            let share = |terms: &[F128], i: usize| {
+            let [x, y]: [Vec<F192>; 2] = from_fn(|_| (0..group.terms.len()).map(|_| element(rng)).collect());
+            let share = |terms: &[F192], i: usize| {
                 let held = group.held(i).into_iter().map(|k| terms[k]);
                 held.zip(&group.phi[i])
-                    .fold(F128::ZERO, |sum, (term, &phi)| sum + phi * term)
+                    .fold(F192::ZERO, |sum, (term, &phi)| sum + phi * term)
             };
-            let [xs, ys]: [Vec<F128>; 2] = [&x, &y].map(|terms| (0..n).map(|i| share(terms, i)).collect());
-            let sum = |terms: &[F128]| terms.iter().fold(F128::ZERO, |sum, &term| sum + term);
+            let [xs, ys]: [Vec<F192>; 2] = [&x, &y].map(|terms| (0..n).map(|i| share(terms, i)).collect());
+            let sum = |terms: &[F192]| terms.iter().fold(F192::ZERO, |sum, &term| sum + term);
             assert_eq!(group.reconstruct(&xs), Some(sum(&x)));
-            let product = (0..n).fold(F128::ZERO, |p, i| p + group.lambda[i] * xs[i] * ys[i]);
+            let product = (0..n).fold(F192::ZERO, |p, i| p + group.lambda[i] * xs[i] * ys[i]);
             assert_eq!(product, sum(&x) * sum(&y), "{t}-of-{n}");
             for i in 0..n {
                 let mut wrong = xs.clone();
-                wrong[i] += F128::ONE;
+                wrong[i] += F192::ONE;
                 assert_eq!(group.reconstruct(&wrong), None, "{t}-of-{n}, share {i}");
             }
         }

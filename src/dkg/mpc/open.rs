@@ -22,11 +22,11 @@ use std::array::from_fn;
 use std::iter;
 use std::ops::Range;
 
-use primitives::field::F128;
+use primitives::field::F192;
 use primitives::{cast_slice, hash, load_at};
 
 use crate::dkg::mpc::reshare::Reshare;
-use crate::dkg::mpc::{Additive, LANES, Party, Replicated, Shamir, Tuples, Word, xor_into};
+use crate::dkg::mpc::{Additive, LANES, LIMBS, Party, Replicated, Shamir, Tuples, Word, xor_into};
 use crate::node::net::Channel;
 use crate::prawns::{Tag, tag, tagged_hash};
 
@@ -179,31 +179,31 @@ impl Party {
     }
 
     /// Opens Shamir shares robustly. Each operator sends its shares to all.
-    pub async fn open_shamir(&self, channel: &mut Channel, shares: &[Shamir]) -> Result<Vec<F128>, String> {
+    pub async fn open_shamir(&self, channel: &mut Channel, shares: &[Shamir]) -> Result<Vec<F192>, String> {
         let (n, id, length) = (self.group.n, self.id, 2 * shares.len());
         let received = channel.exchange(vec![cast_slice(shares).to_vec(); n]).await?;
         if let Some(j) = (0..n).find(|&j| j != id && received[j].len() < length) {
             return Err(format!("operator {j} sends a short share"));
         }
-        let column = |v: usize| -> Vec<F128> {
+        let column = |v: usize| -> Vec<F192> {
             let share = |j: usize| {
                 if j == id {
                     shares[v]
                 } else {
-                    load_at(&received[j], 2 * v)
+                    load_at(&received[j], LIMBS * v)
                 }
             };
             (0..n).map(share).collect()
         };
         (0..shares.len())
             .map(|v| self.group.reconstruct(&column(v)))
-            .collect::<Option<Vec<F128>>>()
+            .collect::<Option<Vec<F192>>>()
             .ok_or("an opened value has shares off one polynomial".into())
     }
 
     /// `Coin` of `count` values, `open_shamir(conv(rand(1)))` (Goyal and Song, Protocol 6).
-    pub async fn coin(&self, channel: &mut Channel, count: usize) -> Result<Vec<F128>, String> {
-        let random = self.rand(channel, 1, 2 * count);
+    pub async fn coin(&self, channel: &mut Channel, count: usize) -> Result<Vec<F192>, String> {
+        let random = self.rand(channel, 1, LIMBS * count);
         let shares: Vec<Shamir> = (0..count).map(|v| self.conv(random.value(v))).collect();
         let opened = self.open_shamir(channel, &shares).await?;
         #[cfg(test)]
@@ -270,8 +270,8 @@ mod tests {
             let mut channel = party.network.channel();
             let mut coins = vec![];
             for count in [3, 1] {
-                let random = party.rand(&channel, 1, 2 * count);
-                let terms: Vec<(usize, Vec<F128>)> = (party.held.iter().enumerate())
+                let random = party.rand(&channel, 1, LIMBS * count);
+                let terms: Vec<(usize, Vec<F192>)> = (party.held.iter().enumerate())
                     .map(|(k, &term)| (term, (0..count).map(|v| random.value(v).nth(k).unwrap()).collect()))
                     .collect();
                 coins.push((terms, party.coin(&mut channel, count).await.unwrap()));
@@ -287,7 +287,7 @@ mod tests {
                     .find(|(k, _)| *k == term)
                     .unwrap()
             };
-            let sums: Vec<F128> = (0..count)
+            let sums: Vec<F192> = (0..count)
                 .map(|v| (0..terms).map(|term| held(term).1[v]).sum())
                 .collect();
             assert!(outcomes.iter().all(|coins| coins[c].1 == sums), "coin {c}");

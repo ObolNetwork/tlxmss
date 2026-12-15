@@ -153,7 +153,7 @@ impl KeyShare {
         let (group, operator) = Operator::load(dir);
         let public_key: PublicKey = store::read_pk(dir)
             .try_into()
-            .map_err(|_| "the public key is not 36 bytes")?;
+            .map_err(|_| "the public key is not 40 bytes")?;
         if wots::pk_parameter(&public_key) != operator.public_parameter {
             return Err("the public key and the key share have different P".into());
         }
@@ -739,7 +739,7 @@ mod tests {
             // The secret is the SSZ share of 3 term seeds, 4 pair keys and the VRF seed: no MPC key.
             let share = keystore.decrypt(PASSWORD).unwrap();
             let counts = (share.term_seeds.len(), share.pair_keys.len(), share.vrf_seed.is_some());
-            assert_eq!((counts, share.bytes().len()), ((3, 4, true), 33 + 32 * (3 + 4 + 1)));
+            assert_eq!((counts, share.bytes().len()), ((3, 4, true), 35 + 32 * (3 + 4 + 1)));
         }
         let signers = signers(keys, &dirs, TIMEOUT);
         let quorums: Vec<Vec<usize>> = (0..4).map(|out| (0..4).filter(|&i| i != out).collect()).collect();
@@ -992,7 +992,7 @@ mod tests {
         let debug = format!("{operator:?}");
         assert_eq!(
             debug,
-            "Operator { id: 1, public_parameter: \"070707070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
+            "Operator { id: 1, public_parameter: \"0707070707070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
              redacted keys] }"
         );
         let share = crate::keystore::Share::of(&Group::new(2), &operator, Some(&[0xef; 32]));

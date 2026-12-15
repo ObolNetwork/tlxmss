@@ -4,7 +4,7 @@
 //! These copies are a deviation from the rule to never duplicate leanVM code. They hold only the items that no public
 //! leanVM item replaces.
 //!
-//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/549c90a78fec7eb4a74efc0d5b986fc7f69eac06/crates/lean_xmss
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss
 
 use keccak256::OUT_LEN;
 use lean_xmss::Randomizer;
@@ -20,17 +20,17 @@ pub(crate) const MAX_RANDOMIZER_TRIALS: u64 = 1 << 32;
 const GRIND_BATCH: usize = 64;
 
 // Copied from `wots.rs`.
-/// The randomizer `base + c`, both big endian, modulo `2^(8 RANDOMIZER_LEN)`: a 16-bit word, then a 128-bit one.
+/// The randomizer `base + c`, both big endian, modulo `2^(8 RANDOMIZER_LEN)`: a 32-bit word, then a 128-bit one.
 pub(crate) fn randomizer_plus(base: &Randomizer, c: u64) -> Randomizer {
-    let (high, low) = base.split_first_chunk::<2>().unwrap();
+    let (high, low) = base.split_first_chunk::<4>().unwrap();
     let (low, carry) = u128::from_be_bytes(*low.as_array().unwrap()).overflowing_add(c.into());
-    let high = u16::from_be_bytes(*high).wrapping_add(carry.into());
+    let high = u32::from_be_bytes(*high).wrapping_add(carry.into());
     let mut out = [0; RANDOMIZER_LEN];
-    out[..2].copy_from_slice(&high.to_be_bytes());
-    out[2..].copy_from_slice(&low.to_be_bytes());
+    out[..4].copy_from_slice(&high.to_be_bytes());
+    out[4..].copy_from_slice(&low.to_be_bytes());
     out
 }
-const _: () = assert!(RANDOMIZER_LEN == 16 + 2);
+const _: () = assert!(RANDOMIZER_LEN == 16 + 4);
 
 // Copied from `wots.rs`.
 /// The least `c` below `MAX_RANDOMIZER_TRIALS` whose randomizer `base + c`, as the first [`RANDOMIZER_LEN`] bytes of

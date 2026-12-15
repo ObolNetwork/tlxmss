@@ -1126,7 +1126,7 @@ mod tests {
                 err.len(),
             )
         };
-        assert_eq!((code, proof_len), (BUFFER, 50 + 32 * 3));
+        assert_eq!((code, proof_len), (BUFFER, 52 + 32 * 3));
         let code = unsafe {
             tlxmss_combiner_commitment_proof(
                 combiner,
@@ -1169,7 +1169,7 @@ mod tests {
             })
             .collect();
         let context = [7u8; 32];
-        let mut shares = [0u8; 18 * 3];
+        let mut shares = [0u8; 20 * 3];
         for (k, &signer) in signers.iter().enumerate() {
             let signer = if k == 0 { proved } else { signer };
             let code = unsafe {
@@ -1179,14 +1179,14 @@ mod tests {
                     quorum.as_ptr(),
                     3,
                     context.as_ptr(),
-                    shares[18 * k..].as_mut_ptr(),
+                    shares[20 * k..].as_mut_ptr(),
                     ptr::null_mut(),
                     0,
                 )
             };
             assert_eq!(code, OK);
         }
-        let mut rho = [0u8; 18];
+        let mut rho = [0u8; 20];
         let code = unsafe {
             tlxmss_combiner_combine_round1(
                 combiner,
@@ -1201,12 +1201,12 @@ mod tests {
         };
         assert_eq!(code, OK);
         let round2 = |signer: *const TlxmssSigner| {
-            let (mut part, mut len) = ([0u8; 1296], 0usize);
+            let (mut part, mut len) = ([0u8; 1600], 0usize);
             let code = unsafe {
                 tlxmss_round2_shares(
                     signer,
                     leaf,
-                    [0x31; 36].as_ptr(),
+                    [0x31; 40].as_ptr(),
                     quorum.as_ptr(),
                     3,
                     rho.as_ptr(),

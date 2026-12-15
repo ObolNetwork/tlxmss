@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use std::{fs, iter};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
-use primitives::field::F128;
+use primitives::field::F192;
 use rand::{CryptoRng, Rng};
 use tokio::time::sleep;
 use tracing::info;
@@ -83,14 +83,13 @@ fn hash_public(public_parameter: &Digest, e: u32, chain: usize, step: usize) -> 
     prefix_lanes(public_parameter, &chain_adrs(e, chain, step))
 }
 
-/// The little-endian lanes of `P || A`.
+/// The little-endian lanes of `P || A`, the last one zero past `PREFIX_LEN` bytes.
 fn prefix_lanes(public_parameter: &Digest, adrs: &wots::Adrs) -> HashPublic {
-    let mut bytes = [0; PREFIX_LEN];
+    let mut bytes = [0; 8 * PREFIX_LANES];
     bytes[..N].copy_from_slice(public_parameter);
-    bytes[N..].copy_from_slice(adrs);
+    bytes[N..PREFIX_LEN].copy_from_slice(adrs);
     from_fn(|l| u64::from_le_bytes(bytes[8 * l..8 * l + 8].try_into().unwrap()))
 }
-const _: () = assert!(PREFIX_LANES * 8 == PREFIX_LEN);
 
 /// The lanes of the rows of a chain, `DIGEST_LANES` for each of its three positions.
 const ROW_LANES: usize = 3 * DIGEST_LANES;
@@ -206,7 +205,7 @@ fn chain_batch_estimate(party: &Party) -> (usize, f64) {
     let padded = padded_words(party.batch_size, 3, ROW_LANES);
     // `lift` gives `x` and `y` one element for each bit of a slice word.
     let vector = 64 * (padded / check::SLICES);
-    let bytes = padded * 3 * party.held.len() * size_of::<u64>() + 2 * vector * size_of::<F128>();
+    let bytes = padded * 3 * party.held.len() * size_of::<u64>() + 2 * vector * size_of::<F192>();
     (bytes, padded as f64 / words as f64)
 }
 
@@ -1053,8 +1052,9 @@ pub mod tests {
         for ((&(e, chain, step), &x), expected) in instances.iter().zip(&xs).zip(upstream(&all_seeds)) {
             let prefix = hash_public(&public_parameter, e, chain, step);
             let mut input: Vec<u8> = prefix.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+            input.truncate(PREFIX_LEN);
             input.extend_from_slice(&prawns::prf(&all_seeds, x));
-            assert_eq!(input.len(), 58);
+            assert_eq!(input.len(), 62);
             assert_eq!(keccak(&input)[..N], expected, "e {e}, chain {chain}, step {step}");
         }
         for t in [2, 3] {
@@ -1091,7 +1091,7 @@ pub mod tests {
     fn the_rerand_the_check_and_the_opening_of_a_chain_batch_send_the_same_bytes_in_both_modes() {
         // The bytes that each operator sends in the rerand of the six lanes of 128 chains, in the
         // check and in the opening.
-        for (t, expected) in [(2, (6_144, 3_072, 6_176)), (3, (12_288, 6_272, 24_832))] {
+        for (t, expected) in [(2, (6_144, 4_608, 6_176)), (3, (12_288, 9_408, 24_832))] {
             for reshare in [Reshare::Collector, Reshare::Peer] {
                 let sent = local_parties(t, reshare, async |party, _| {
                     let (words, mut channel) = (BATCH_SIZE / LANES, party.network.channel());
@@ -1472,7 +1472,7 @@ pub mod tests {
             vote_head(3),
             (1..=6).flat_map(digest).collect(),
             (7..=8).flat_map(digest).collect(),
-            [9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 11, 0].to_vec(),
+            [9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0].to_vec(),
         ]
         .concat();
         assert_eq!(expected.len(), 33 + 9 * N);

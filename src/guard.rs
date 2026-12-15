@@ -70,7 +70,7 @@ const ROOTS_AT: usize = HAS_LAST_AT + 1 + 4 + MESSAGE_LEN;
 /// The size of a guard record: magic, version, public key, public data digest, search version, operator, first, last,
 /// state, floor, base, used, has-last, last leaf, last root, the roots of the window, and the SHA-256 of all of it.
 pub const RECORD_SIZE: usize = ROOTS_AT + MESSAGE_LEN * WINDOW as usize + 32;
-const _: () = assert!(RECORD_SIZE == 2490);
+const _: () = assert!(RECORD_SIZE == 2754);
 /// The name of the lock file of a directory.
 const LOCK: &str = "leafguard.lock";
 /// The prefix of the name of a record.
