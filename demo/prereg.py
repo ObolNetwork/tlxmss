@@ -21,6 +21,7 @@ Usage: demo/prereg.py [--bin target/release/tlxmss] [--leaves 16] [--dir DIR]
 """
 
 import argparse
+import re
 import hashlib
 import os
 import shutil
@@ -97,6 +98,15 @@ def pop_root(xmss_pubkey: bytes, bls_pubkey: bytes, chain_id: int) -> bytes:
     return keccak256(domain + chain_id.to_bytes(32, "big") + bls_pubkey + xmss_pubkey)
 
 
+def tlxmss_binary(path: str) -> str:
+    """The resolved path of the tlxmss CLI: an existing executable file named `tlxmss`, so that the demo never runs
+    another program or passes a flag-like path as its first argument."""
+    resolved = os.path.realpath(path)
+    if os.path.basename(resolved) != "tlxmss" or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+        sys.exit(f"--bin must be the tlxmss executable, not {path!r}")
+    return resolved
+
+
 def run(cmd: list[str]) -> str:
     out = subprocess.run(cmd, capture_output=True, text=True)
     if out.returncode != 0:
@@ -115,6 +125,11 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
     assert a.leaves & (a.leaves - 1) == 0 and a.leaves >= 4
+    a.bin = tlxmss_binary(a.bin)
+    if not re.fullmatch(r"(0x)?[0-9a-fA-F]{96}", a.bls_pubkey):
+        sys.exit("--bls-pubkey must be 48 bytes of hex")
+    if not 0 < a.port < 65536 - 100:
+        sys.exit("--port out of range")
 
     try:
         import py_lean_pq

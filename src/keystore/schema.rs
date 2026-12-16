@@ -95,100 +95,47 @@ pub fn validate(schema: &Value, instance: &Value) -> Vec<String> {
 }
 
 fn check(root: &Value, schema: &Value, instance: &Value, at: &str, errors: &mut Vec<String>) {
-    let fail = |errors: &mut Vec<String>, keyword: &str| errors.push(format!("{at}: {keyword}"));
     for (keyword, value) in schema.as_object().expect("a schema is an object") {
         match keyword.as_str() {
             "definitions" | "title" | "properties" | "required" => {}
-            "$ref" => {
-                let name = value
-                    .as_str()
-                    .unwrap()
-                    .strip_prefix("#/definitions/")
-                    .expect("a local $ref");
-                check(root, &root["definitions"][name], instance, at, errors);
-                continue;
-            }
-            "type" => {
-                let ok = match value.as_str().unwrap() {
-                    "object" => instance.is_object(),
-                    "string" => instance.is_string(),
-                    "array" => instance.is_array(),
-                    "integer" => instance.is_u64() || instance.is_i64(),
-                    other => panic!("unknown type {other}"),
-                };
-                if !ok {
-                    fail(errors, "type");
+            "$ref" => check(root, resolve_ref(root, value), instance, at, errors),
+            "items" => check_items(root, value, instance, at, errors),
+            _ => {
+                if !keyword_holds(keyword, value, instance) {
+                    errors.push(format!("{at}: {keyword}"));
                 }
             }
-            "enum" => {
-                if !value.as_array().unwrap().contains(instance) {
-                    fail(errors, "enum");
-                }
-            }
-            "const" => {
-                if value != instance {
-                    fail(errors, "const");
-                }
-            }
-            "pattern" => {
-                // Only the patterns `^[0-9a-f]{N}$` of this schema.
-                let pattern = value.as_str().unwrap();
-                let length: usize = pattern
-                    .strip_prefix("^[0-9a-f]{")
-                    .and_then(|rest| rest.strip_suffix("}$"))
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| panic!("unknown pattern {pattern}"));
-                if let Some(text) = instance.as_str()
-                    && !(text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-                {
-                    fail(errors, "pattern");
-                }
-            }
-            "format" => {
-                assert_eq!(value, "uuid", "unknown format");
-                if let Some(text) = instance.as_str() {
-                    let groups: Vec<&str> = text.split('-').collect();
-                    let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
-                    let hex = groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()));
-                    if lengths != [8, 4, 4, 4, 12] || !hex {
-                        fail(errors, "format");
-                    }
-                }
-            }
-            "minimum" | "maximum" => {
-                if let Some(number) = instance.as_f64() {
-                    let bound = value.as_f64().unwrap();
-                    if (keyword == "minimum" && number < bound) || (keyword == "maximum" && number > bound) {
-                        fail(errors, keyword);
-                    }
-                }
-            }
-            "minItems" | "maxItems" => {
-                if let Some(items) = instance.as_array() {
-                    let bound = value.as_u64().unwrap() as usize;
-                    if (keyword == "minItems" && items.len() < bound) || (keyword == "maxItems" && items.len() > bound)
-                    {
-                        fail(errors, keyword);
-                    }
-                }
-            }
-            "items" => {
-                if let Some(items) = instance.as_array() {
-                    for (k, item) in items.iter().enumerate() {
-                        check(root, value, item, &format!("{at}/{k}"), errors);
-                    }
-                }
-            }
-            other => panic!("the validator does not know the keyword {other}"),
         }
     }
+    check_members(root, schema, instance, at, errors);
+}
+
+fn resolve_ref<'a>(root: &'a Value, reference: &Value) -> &'a Value {
+    let name = reference
+        .as_str()
+        .unwrap()
+        .strip_prefix("#/definitions/")
+        .expect("a local $ref");
+    &root["definitions"][name]
+}
+
+fn check_items(root: &Value, schema: &Value, instance: &Value, at: &str, errors: &mut Vec<String>) {
+    if let Some(items) = instance.as_array() {
+        for (k, item) in items.iter().enumerate() {
+            check(root, schema, item, &format!("{at}/{k}"), errors);
+        }
+    }
+}
+
+fn check_members(root: &Value, schema: &Value, instance: &Value, at: &str, errors: &mut Vec<String>) {
     let Some(object) = instance.as_object() else {
         return;
     };
     if let Some(required) = schema.get("required") {
         for name in required.as_array().unwrap() {
-            if !object.contains_key(name.as_str().unwrap()) {
-                errors.push(format!("{at}/{}: required", name.as_str().unwrap()));
+            let name = name.as_str().unwrap();
+            if !object.contains_key(name) {
+                errors.push(format!("{at}/{name}: required"));
             }
         }
     }
@@ -199,4 +146,53 @@ fn check(root: &Value, schema: &Value, instance: &Value, at: &str, errors: &mut 
             }
         }
     }
+}
+
+/// Whether `instance` satisfies one value keyword of the schema. Keywords that don't apply to its JSON type hold.
+fn keyword_holds(keyword: &str, value: &Value, instance: &Value) -> bool {
+    match keyword {
+        "type" => type_matches(value.as_str().unwrap(), instance),
+        "enum" => value.as_array().unwrap().contains(instance),
+        "const" => value == instance,
+        "pattern" => instance.as_str().is_none_or(|text| is_hex_of_length(text, pattern_length(value))),
+        "format" => {
+            assert_eq!(value, "uuid", "unknown format");
+            instance.as_str().is_none_or(is_uuid)
+        }
+        "minimum" => instance.as_f64().is_none_or(|n| n >= value.as_f64().unwrap()),
+        "maximum" => instance.as_f64().is_none_or(|n| n <= value.as_f64().unwrap()),
+        "minItems" => instance.as_array().is_none_or(|items| items.len() as u64 >= value.as_u64().unwrap()),
+        "maxItems" => instance.as_array().is_none_or(|items| items.len() as u64 <= value.as_u64().unwrap()),
+        other => panic!("the validator does not know the keyword {other}"),
+    }
+}
+
+fn type_matches(name: &str, instance: &Value) -> bool {
+    match name {
+        "object" => instance.is_object(),
+        "string" => instance.is_string(),
+        "array" => instance.is_array(),
+        "integer" => instance.is_u64() || instance.is_i64(),
+        other => panic!("unknown type {other}"),
+    }
+}
+
+/// The length `N` of a pattern `^[0-9a-f]{N}$`, the only patterns of this schema.
+fn pattern_length(pattern: &Value) -> usize {
+    let pattern = pattern.as_str().unwrap();
+    pattern
+        .strip_prefix("^[0-9a-f]{")
+        .and_then(|rest| rest.strip_suffix("}$"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unknown pattern {pattern}"))
+}
+
+fn is_hex_of_length(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    lengths == [8, 4, 4, 4, 12] && groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
