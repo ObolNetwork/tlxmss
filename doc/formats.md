@@ -166,6 +166,34 @@ opened from the files of the ceremony binds the SHA-256 of its commitments inste
 networked signer (`tlxmss serve`) also keeps `acknowledgement{leaf}` and `certificate{leaf}` files of 40 bytes, the
 root; a recovery imports the acknowledgements.
 
+### The one-off record
+
+The one-off region of a layout key (leaves 0 to 15 in `orbit-v0`, 0 to 255 in `gasper-v0`) is one partition, so one
+record of the format above; the format does not change. Its leaves are fixed per kind (`layout::OneOff`):
+
+| Leaf | One-off | Policy |
+| --- | --- | --- |
+| 0 | EIP-8483 registration proof of possession | canonical message: a re-sign is idempotent, another message refused |
+| 1 | EIP-8205 withdrawal-credentials preregistration | signed once: for a key with no binding, again only for the identical binding |
+| 2 | voluntary exit | canonical message: a re-sign is idempotent, another message refused |
+| 3 to 15 | spare: a re-bind of the preregistration, behind an explicit flag | the record keeps the re-bind's root like any leaf |
+| 16 to 255 | spare (`gasper-v0` only), unused | refused for a layout key |
+
+The window of 64 roots from base 0 holds every leaf from 0 to 63, so the record shows the binding at leaf 1, any re-bind
+and the exit. `Signer::one_off_shares` reads it: it refuses a different binding when leaf 1 holds another root, and a
+re-bind (`OneOffRequest::Rebind`) unless leaf 1 holds a different binding and no other re-bind leaf holds this one. A
+re-bind is capped at leaf 15 in both layouts: a leaf of 64 or more would slide the window past the fixed leaves and
+close an unsigned exit. For a key whose keystore names a layout, the generic round 2, the C ABI and the networked
+signer refuse every spare leaf (`KeyShare::check_spare`), so a re-bind needs the flag, which only the Rust API has
+for now. A re-bind does not revoke the earlier binding: whoever holds it can submit it, and resubmit it
+after it expires, so a re-bind only helps if the earlier binding was never published.
+
+One-off signing is meant to run from one keystore copy with its own records, possibly on an admin box, while the
+production signer keeps the duty partitions; each layout region is a separate partition either way. Sign one-offs
+from the same records every time: the policy is only as good as the record it reads. Today a records directory holds
+every partition of the key, so each copy keeps its own directory and uses only its share of it. The records cannot see
+the chain: a tool also refuses a preregistration when the chain shows one, a pending deposit or a validator for the key.
+
 ## Staging directory
 
 The `prawns` folder of a ceremony ([`src/node/store.rs`](../src/node/store.rs)), on tmpfs or under encryption, wiped

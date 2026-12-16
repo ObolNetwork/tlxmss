@@ -2,10 +2,10 @@
 """Pre-registration demo: a dealerless 2-of-3 DKG, then the cluster signs a DV's one-off messages.
 
 Leaf layout (the one-offs of gasper-v0, src/layout.rs):
-  leaf 0          EIP-8483 proof of possession by convention (consensus-specs PR #5941); also emits the calldata
-  leaf 1          the validator preregistration (EIP-8205), the first counted one-off
-  leaves 2..2+N   pre-signed voluntary exits, the next one-offs
-  later leaves    duties, by a counter
+  leaf 0          EIP-8483 proof of possession (consensus-specs PR #5941), fixed; also emits the calldata
+  leaf 1          the validator preregistration (EIP-8205), fixed, signed once
+  leaf 2          the pre-signed voluntary exit, fixed, one canonical message
+  leaves 3..      spare one-offs, for an explicit re-bind of the preregistration only
 
 leanXMSS signs 40 bytes: each 32-byte signing root is padded with 8 zero bytes, as compute_signing_root of the pq
 branch does (pq-orbit eda0e51e).
@@ -17,7 +17,7 @@ The signing roots follow the `pq` branch where it defines them. Two are PROVISIO
 them yet: the proof-of-possession message (a TODO in pq/fork.md) and the exit message (the exit system contract's EIP
 is still "EIPXXXX"). Both are built the same way as the others, under DEMO domains.
 
-Usage: demo/prereg.py [--bin target/release/tlxmss] [--leaves 16] [--exits 4] [--dir DIR]
+Usage: demo/prereg.py [--bin target/release/tlxmss] [--leaves 16] [--dir DIR]
 """
 
 import argparse
@@ -108,14 +108,13 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="target/release/tlxmss")
     ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
-    ap.add_argument("--exits", type=int, default=4, help="pre-signed exits, at leaves 2..")
     ap.add_argument("--bls-pubkey", default="0x" + "aa" * 48, help="the DV's BLS validator pubkey, for EIP-8483")
     ap.add_argument("--chain-id", type=int, default=0x7A69, help="the chain the registration is for")
     ap.add_argument("--vrf-slots", type=int, default=1 << 16, help="the VRF tree covers slots 0..N")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
-    assert a.leaves & (a.leaves - 1) == 0 and 2 + a.exits <= a.leaves
+    assert a.leaves & (a.leaves - 1) == 0 and a.leaves >= 4
 
     try:
         import py_lean_pq
@@ -165,7 +164,7 @@ def main() -> None:
         assert len(bls_pubkey) == 48, "--bls-pubkey is 48 bytes"
         plan = [(0, "EIP-8483 proof of possession", pop_root(pk, bls_pubkey, a.chain_id)),
                 (1, "preregistration", preregistration_root(pk, withdrawal_credentials, vrf_root))]
-        plan += [(2 + k, f"exit {k + 1} (provisional)", exit_root(pk)) for k in range(a.exits)]
+        plan += [(2, "exit (provisional)", exit_root(pk))]
 
         ok = vrf_ok
         for leaf, what, root in plan:

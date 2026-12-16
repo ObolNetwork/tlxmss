@@ -142,6 +142,8 @@ pub struct KeyShare {
     /// The digest that the leaf guard binds its records to: [`signer_inputs`] for a keystore, the commitments of the
     /// files of the ceremony for a `prawns` directory.
     pub(crate) inputs: [u8; 32],
+    /// The name of the leaf layout of a keystore, if it names one.
+    pub(crate) layout: Option<String>,
 }
 
 impl KeyShare {
@@ -165,6 +167,7 @@ impl KeyShare {
             vrf_seed: store::try_read_vrf_seed(dir),
             inputs: tree.commitments_sha256(),
             tree: PublicTree::File(tree),
+            layout: None,
         })
     }
 
@@ -214,6 +217,7 @@ impl KeyShare {
                 public.layout.as_deref(),
             ),
             tree: PublicTree::Cache(cache),
+            layout: public.layout.clone(),
         })
     }
 
@@ -255,6 +259,7 @@ impl KeyShare {
             vrf_seed: share.vrf_seed.map(Zeroizing::new),
             inputs: signer_inputs(&root, &public.cache, &leaves, public.layout.as_deref()),
             tree: PublicTree::Proved(Proved::new(&public.pubkey, leaves, root)),
+            layout: public.layout.clone(),
         })
     }
 
@@ -266,6 +271,10 @@ impl KeyShare {
     /// The operator number, its rank among the operators.
     pub fn id(&self) -> usize {
         self.operator.id
+    }
+
+    pub fn layout(&self) -> Option<&str> {
+        self.layout.as_deref()
     }
 
     pub fn threshold(&self) -> usize {
@@ -290,6 +299,19 @@ impl KeyShare {
     /// sign.
     pub fn covers(&self, leaf: u32) -> bool {
         self.tree.ranges().contains(leaf)
+    }
+
+    /// Refuses a spare one-off leaf (3 up to the end of the one-off region) of a key whose keystore names a layout:
+    /// only an explicit re-bind of the preregistration signs there ([`crate::steps::Signer::one_off_shares`]). The
+    /// steps, the C ABI and the networked signer all check it.
+    pub fn check_spare(&self, leaf: u32) -> Result<(), String> {
+        let end = self.layout().and_then(crate::layout::one_off_end_of);
+        match end.is_some_and(|end| (crate::layout::FIRST_SPARE_LEAF..end).contains(&leaf)) {
+            true => Err(format!(
+                "leaf {leaf} is a spare one-off leaf: only an explicit re-bind of the preregistration signs there"
+            )),
+            false => Ok(()),
+        }
     }
 
     /// The VRF seed that all operators know, if the key has one.

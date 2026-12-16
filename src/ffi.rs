@@ -601,7 +601,8 @@ pub unsafe extern "C" fn tlxmss_combine_round1(
 }
 
 /// The round-2 part of this operator for the 40-byte `root` at `leaf`, at most 1,600 bytes, into `share` of
-/// `share_cap` bytes, with its length in `*share_len`. It records `root` at `leaf` first, and refuses another root.
+/// `share_cap` bytes, with its length in `*share_len`. It records `root` at `leaf` first, and refuses another root,
+/// and a spare one-off leaf of a layout key ([`Signer::round2_shares`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round2_shares(
     signer: *const TlxmssSigner,

@@ -383,6 +383,7 @@ impl Server {
                 if !key.covers(leaf) {
                     return Err(format!("leaf {leaf} has no key"));
                 }
+                key.check_spare(leaf)?;
                 let (n, t) = (self.network.n, key.threshold());
                 ack_quorum(n, t, self.ack_quorum)?;
                 if quorum.is_empty() {
@@ -465,9 +466,10 @@ impl Server {
                 let q = self.quorum_of_acks()?;
                 // An operator with a key refuses a leaf that it does not cover, with an empty acknowledgement.
                 let key = self.key.read().unwrap().clone();
-                let refusal = key
-                    .filter(|key| !key.covers(*leaf))
-                    .map(|_| format!("leaf {leaf} has no key"));
+                let refusal = key.and_then(|key| match key.covers(*leaf) {
+                    false => Some(format!("leaf {leaf} has no key")),
+                    true => key.check_spare(*leaf).err(),
+                });
                 let acknowledgers = acknowledgers_unless(&self.records, &network, *leaf, message, q, refusal).await?;
                 Ok(acknowledgers.iter().map(|&j| j as u8).collect())
             }
@@ -615,6 +617,7 @@ pub async fn sign(
     if !key.covers(leaf) {
         return Err(format!("leaf {leaf} has no key"));
     }
+    key.check_spare(leaf)?;
     let commitment = key.tree.commitment(leaf).expect("the networked signer holds the cache");
     let (cpk, path) = (key.tree.cpk(leaf), key.tree.path(leaf));
     let mut channel = network.channel_among(quorum);

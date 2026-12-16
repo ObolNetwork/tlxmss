@@ -7,7 +7,9 @@
 //! ```text
 //!                                 gasper-v0                         orbit-v0
 //! leaf 0                          proof of possession (EIP-8483)    proof of possession (EIP-8483)
-//! leaves 1 ..                     2^8 - 1 one-offs                  2^4 - 1 one-offs
+//! leaf 1                          preregistration (EIP-8205)        preregistration (EIP-8205)
+//! leaf 2                          voluntary exit                    voluntary exit
+//! leaves 3 ..                     spare, to 2^8 - 1                 spare, to 2^4 - 1
 //! leaves 2^24 .. 2^30 - 1         attestations: epoch e at          as gasper-v0, every role;
 //!                                 A + (e - anchor_epoch), A = 2^24  signed only when selected
 //! leaves 2^30 + k·2^16 ..         rare-duty class k, a dense counter region of 2^16 leaves:
@@ -19,9 +21,14 @@
 //!                                                                                   by default
 //! ```
 //!
-//! - Leaf 0 signs the EIP-8483 proof of possession by convention: the specs verify a signature at any leaf. The
-//!   one-offs after it ([`Layout::one_off_leaf`], such as exits) take the next leaf from a counter, like a rare duty;
-//!   no leaf is fixed for an exit or a preregistration.
+//! - The one-off region has a fixed leaf per kind ([`OneOff`], [`Layout::one_off_leaf`]): leaf 0 the EIP-8483 proof
+//!   of possession, leaf 1 the EIP-8205 withdrawal-credentials preregistration, leaf 2 the voluntary exit; the leaves
+//!   from 3 are spare. The specs verify a signature at any leaf, so the fixed leaves are this layout's rule, not the
+//!   chain's. The proof of possession and the exit sign one canonical message each, so a re-sign is idempotent and the
+//!   leaf guard refuses any other message. The preregistration is signed once by default: at leaf 1 for a key with no
+//!   binding, again only for the identical binding. A re-bind (a different binding) goes to a spare leaf from 3 to
+//!   [`REBIND_LAST_LEAF`] only behind an explicit flag ([`crate::steps::Signer::one_off_shares`]); the earlier binding
+//!   stays valid for whoever holds it, so a re-bind only helps if it was never published ([`REBIND_WARNING`]).
 //! - `anchor_epoch` is the first epoch of the layout, the epoch of the fork that brings post-quantum validator keys. It
 //!   is a parameter, not a constant of this crate, because that fork has no epoch yet; every cluster of a network must
 //!   pass the same value. A duty before it has no leaf.
@@ -105,8 +112,70 @@ pub const GASPER_V0: &str = "gasper-v0";
 /// The name of the layout for the consensus-specs `pq-orbit` branch (core and orbit attesters, no aggregation).
 pub const ORBIT_V0: &str = "orbit-v0";
 
-/// The leaf of the proof of possession (EIP-8483), by convention.
+/// The leaf of the proof of possession (EIP-8483), a canonical message.
 pub const POP_LEAF: u32 = 0;
+
+/// The leaf of the EIP-8205 withdrawal-credentials preregistration, signed once by default.
+pub const PREREGISTRATION_LEAF: u32 = 1;
+
+/// The leaf of the voluntary exit, a canonical message.
+pub const EXIT_LEAF: u32 = 2;
+
+/// The first spare one-off leaf.
+pub const FIRST_SPARE_LEAF: u32 = 3;
+
+/// The last leaf that a re-bind of the preregistration may take, in both layouts: the one-offs of orbit-v0 end here,
+/// and in gasper-v0 a leaf of 64 or more would slide the 64-leaf window of the leaf guard past the fixed leaves.
+pub const REBIND_LAST_LEAF: u32 = ORBIT_ONE_OFF_END - 1;
+
+/// What a re-bind of the preregistration warns: the earlier binding is not revoked.
+pub const REBIND_WARNING: &str = "a re-bind does not revoke the earlier binding: any earlier signed preregistration \
+     stays valid, and whoever holds it can submit it, and resubmit it after it expires; a re-bind only helps if the \
+     earlier binding was never published";
+
+/// A kind of one-off message, each at a fixed leaf of the one-off region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OneOff {
+    /// The EIP-8483 registration proof of possession, at [`POP_LEAF`].
+    ProofOfPossession,
+    /// The EIP-8205 withdrawal-credentials preregistration, at [`PREREGISTRATION_LEAF`].
+    Preregistration,
+    /// The voluntary exit, at [`EXIT_LEAF`].
+    Exit,
+    /// The spare leaf `FIRST_SPARE_LEAF + n`.
+    Spare(u32),
+}
+
+impl OneOff {
+    /// The leaf of the one-off, whatever the layout; `None` for a spare past the leaves of the tree.
+    pub fn leaf(self) -> Option<u32> {
+        match self {
+            OneOff::ProofOfPossession => Some(POP_LEAF),
+            OneOff::Preregistration => Some(PREREGISTRATION_LEAF),
+            OneOff::Exit => Some(EXIT_LEAF),
+            OneOff::Spare(n) => FIRST_SPARE_LEAF.checked_add(n),
+        }
+    }
+
+    /// The one-off of `leaf`, a spare for a leaf from [`FIRST_SPARE_LEAF`].
+    pub fn of_leaf(leaf: u32) -> OneOff {
+        match leaf {
+            POP_LEAF => OneOff::ProofOfPossession,
+            PREREGISTRATION_LEAF => OneOff::Preregistration,
+            EXIT_LEAF => OneOff::Exit,
+            _ => OneOff::Spare(leaf - FIRST_SPARE_LEAF),
+        }
+    }
+}
+
+/// The end of the one-off leaves of the layout named `name`, if this crate knows it.
+pub fn one_off_end_of(name: &str) -> Option<u32> {
+    match name {
+        GASPER_V0 => Some(GASPER_ONE_OFF_END),
+        ORBIT_V0 => Some(ORBIT_ONE_OFF_END),
+        _ => None,
+    }
+}
 
 /// The end of the one-off leaves of gasper-v0, `0..GASPER_ONE_OFF_END` with the proof of possession.
 pub const GASPER_ONE_OFF_END: u32 = 1 << 8;
@@ -388,15 +457,13 @@ impl Layout {
         self.classes[class as usize]
     }
 
-    /// The leaf of the one-off that takes the counter value `counter`, after the proof of possession: `1 + counter`.
-    pub fn one_off_leaf(&self, counter: u32) -> Result<u32, String> {
-        match counter
-            .checked_add(POP_LEAF + 1)
-            .filter(|&leaf| leaf < self.one_off_end())
-        {
+    /// The fixed leaf of the one-off `kind`, refusing a spare past the one-off region of the layout.
+    pub fn one_off_leaf(&self, kind: OneOff) -> Result<u32, String> {
+        match kind.leaf().filter(|&leaf| leaf < self.one_off_end()) {
             Some(leaf) => Ok(leaf),
             None => Err(format!(
-                "the key has used its {} one-off leaves; rotate the key",
+                "{kind:?} is past the one-off leaves of {}, 0 to {}",
+                self.id(),
                 self.one_off_end() - 1
             )),
         }
@@ -783,9 +850,9 @@ mod tests {
         assert!(layout.allocate(&counters, &[signing[0]]).is_err());
     }
 
-    /// A core validator of orbit-v0 attests at epoch-indexed leaves as in gasper-v0; its key has the 15 one-offs after
-    /// the proof of possession and no aggregate class. It may add the counted attestation class, whose leaves are apart
-    /// from the epoch-indexed ones.
+    /// A core validator of orbit-v0 attests at epoch-indexed leaves as in gasper-v0; its key has the 16 one-off leaves
+    /// (the fixed proof of possession, preregistration and exit, then spares) and no aggregate class. It may add the
+    /// counted attestation class, whose leaves are apart from the epoch-indexed ones.
     #[test]
     fn a_core_key_of_orbit_v0_has_epoch_indexed_attestations_and_no_aggregate_class() {
         let layout = Layout::orbit_v0(ANCHOR, Role::Core, LIFE);
@@ -796,9 +863,15 @@ mod tests {
         let ptc = (RareClass::Ptc.base(), RareClass::Ptc.base() + (1 << 15) - 1);
         assert_eq!(ranges.as_slice(), [(0, 15), (a, a + 63), class(0), class(1), ptc]);
         assert_eq!(layout.attestation_leaf(ANCHOR + 1000), Ok(a));
-        assert_eq!(layout.one_off_leaf(0), Ok(1));
-        assert_eq!(layout.one_off_leaf(14), Ok(15));
-        assert!(layout.one_off_leaf(15).is_err());
+        assert_eq!(layout.one_off_leaf(OneOff::ProofOfPossession), Ok(0));
+        assert_eq!(layout.one_off_leaf(OneOff::Preregistration), Ok(1));
+        assert_eq!(layout.one_off_leaf(OneOff::Exit), Ok(2));
+        assert_eq!(layout.one_off_leaf(OneOff::Spare(0)), Ok(3));
+        assert_eq!(layout.one_off_leaf(OneOff::Spare(12)), Ok(15));
+        assert!(layout.one_off_leaf(OneOff::Spare(13)).is_err());
+        assert!(layout.one_off_leaf(OneOff::Spare(u32::MAX)).is_err());
+        assert_eq!(OneOff::of_leaf(15), OneOff::Spare(12));
+        assert_eq!(OneOff::of_leaf(2), OneOff::Exit);
         assert!(layout.rare_leaf(RareClass::Aggregate, 0).is_err());
         assert!(layout.rare_leaf(RareClass::Attestation, 0).is_err());
         assert!(layout.plan(&[0; CLASSES], &[duty(DutyKind::Aggregate, 3)]).is_err());
@@ -823,9 +896,14 @@ mod tests {
         );
         assert!(ranges.contains(both.attestation_leaf(ANCHOR + 1063).unwrap()));
         assert!(ranges.contains(both.rare_leaf(RareClass::Attestation, 0).unwrap()));
-        // gasper-v0 keeps 255 one-offs and has no orbit attestation class.
-        assert_eq!(Layout::gasper_v0(ANCHOR, LIFE).one_off_leaf(254), Ok(255));
-        assert!(Layout::gasper_v0(ANCHOR, LIFE).one_off_leaf(255).is_err());
+        // gasper-v0 has the same fixed one-off leaves, spares to 255, and no orbit attestation class.
+        let gasper = Layout::gasper_v0(ANCHOR, LIFE);
+        assert_eq!(gasper.one_off_leaf(OneOff::Exit), Ok(2));
+        assert_eq!(gasper.one_off_leaf(OneOff::Spare(252)), Ok(255));
+        assert!(gasper.one_off_leaf(OneOff::Spare(253)).is_err());
+        assert_eq!(one_off_end_of("gasper-v0"), Some(256));
+        assert_eq!(one_off_end_of("orbit-v0"), Some(16));
+        assert_eq!(one_off_end_of("other"), None);
         assert!(
             Layout::gasper_v0(ANCHOR, LIFE)
                 .with_classes(1 << 10, &[RareClass::Attestation])
