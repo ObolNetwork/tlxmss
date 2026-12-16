@@ -23,8 +23,10 @@ use std::sync::{PoisonError, RwLock};
 use crate::steps::{Combiner, Mode, Pin, Public, Signer, StepError};
 
 pub mod dkg;
+use crate::guard;
 use crate::ranges::Ranges;
-use crate::wots::{self, Digest};
+use crate::steps::ROUND1_CONTEXT_LEN;
+use crate::wots::{self, Digest, MESSAGE_LEN, N, PUB_KEY_SIZE};
 
 pub const OK: i32 = 0;
 /// A null pointer, a path or password that is not UTF-8, or an argument that [`StepError::Invalid`] rejects.
@@ -42,6 +44,12 @@ pub const PANIC: i32 = 6;
 /// A ceremony ended with a key in its staging directory, but erasing its temporary secrets failed: the caller decides
 /// whether to export the key and destroy the staging storage, or to wipe it and abandon the key.
 pub const ERASURE: i32 = 7;
+/// [`StepError::NoCommitment`]: a signer without a cache holds no verified commitment for the leaf; supply its proof
+/// with [`tlxmss_signer_add_proof`] and retry.
+pub const NO_COMMITMENT: i32 = 8;
+
+/// The most bytes of a commitment proof, [`crate::cache::PROOF_MAX`].
+pub const PROOF_MAX: usize = crate::cache::PROOF_MAX;
 
 /// [`Mode::Provision`]: the first open after the ceremony.
 pub const OPEN_PROVISION: u32 = 1;
@@ -64,6 +72,7 @@ impl From<StepError> for Error {
             StepError::Invalid(reason) => Error(INVALID, reason),
             StepError::Refused(reason) => Error(REFUSED, reason),
             StepError::Failed(reason) => Error(FAILED, reason),
+            StepError::NoCommitment(reason) => Error(NO_COMMITMENT, reason),
         }
     }
 }
@@ -228,7 +237,7 @@ pub unsafe extern "C" fn tlxmss_signer_free(signer: *mut TlxmssSigner) {
 }
 
 /// The operator number, the threshold, the count of operators and of leaves (of all ranges, [`tlxmss_signer_ranges`]),
-/// and the 32-byte public key.
+/// and the 40-byte public key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_info(
     signer: *const TlxmssSigner,
@@ -251,7 +260,7 @@ pub unsafe extern "C" fn tlxmss_signer_info(
                 *threshold = key.threshold() as u32;
                 *operators = key.operators() as u32;
                 *leaves = key.leaves() as u32;
-                out(public_key, 32, "public_key")?.copy_from_slice(&key.public_key());
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&key.public_key());
                 Ok(())
             })
         })
@@ -269,8 +278,9 @@ pub struct TlxmssRange {
 /// The fields of a key that the operator-signed cluster lock pins, as `include/tlxmss.h` declares it.
 #[repr(C)]
 pub struct TlxmssPin {
-    pub public_key: [u8; 32],
+    pub public_key: [u8; PUB_KEY_SIZE],
     pub cache_sha256: [u8; 32],
+    pub cache_root: [u8; 32],
     pub threshold: u32,
     pub operators: u32,
     pub ranges: *const TlxmssRange,
@@ -292,6 +302,7 @@ unsafe fn pin(pin: *const TlxmssPin) -> Result<Pin, Error> {
     Ok(Pin {
         public_key: pin.public_key,
         cache_checksum: pin.cache_sha256,
+        cache_root: pin.cache_root,
         threshold: pin.threshold as usize,
         operators: pin.operators as usize,
         ranges,
@@ -337,13 +348,100 @@ pub unsafe extern "C" fn tlxmss_signer_open_pinned(
     }
 }
 
-/// Raises the floor of the leaf guard of the range of `floor`: the leaves of that range below `floor` are closed,
-/// durably, as for a fresh start. It never lowers a floor. On a range that awaits its recovery fence it installs the
-/// fence: the range takes both rounds again, from `floor`.
+/// Loads the key share of a keystore **without its cache**: a signer-only open ([`Signer::open_proved`]). `expected` is
+/// required and gives the cache's `hash_tree_root`; a keystore without `cache.hash_tree_root`, or with another, is
+/// [`LOAD`]. The signer takes each commitment by proof ([`tlxmss_signer_add_proof`]).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tlxmss_signer_open_proved(
+    keystore: *const c_char,
+    password: *const u8,
+    password_len: usize,
+    records: *const c_char,
+    mode: u32,
+    expected: *const TlxmssPin,
+    out: *mut *mut TlxmssSigner,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            let (keystore, password) = (text(keystore, "keystore")?, self::password(password, password_len)?);
+            let records = text(records, "records")?;
+            let (expected, mode) = (pin(expected)?, self::mode(mode)?);
+            if out.is_null() {
+                return Err(invalid("out is null"));
+            }
+            let signer = Signer::open_proved(Path::new(keystore), password, Path::new(records), &expected, mode)
+                .map_err(|reason| Error(LOAD, reason))?;
+            *out = Box::into_raw(Box::new(TlxmssSigner(RwLock::new(Some(Box::new(signer))))));
+            Ok(())
+        })
+    }
+}
+
+/// The SSZ `hash_tree_root` of the signer's cache (computed, or pinned for a signer-only open) to `root`, and whether
+/// the signer takes commitments by proof to `proved` (1) or reads the cache (0). [`REFUSED`] for a key from the files
+/// of the ceremony, which have no root.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_cache_root(
+    signer: *const TlxmssSigner,
+    root: *mut u8,
+    proved: *mut u32,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                if proved.is_null() {
+                    return Err(invalid("proved is null"));
+                }
+                let held = signer
+                    .cache_root()
+                    .ok_or_else(|| Error(REFUSED, "the key has no cache root".into()))?;
+                out(root, 32, "root")?.copy_from_slice(&held);
+                *proved = signer.proved() as u32;
+                Ok(())
+            })
+        })
+    }
+}
+
+/// Gives a signer without a cache the commitment proof of `leaf` ([`Signer::add_proof`]): [`REFUSED`] for a leaf it did
+/// not ask a proof for, one its guard closes or one with no key, or a signer that reads the cache; [`FAILED`] for a
+/// proof that does not verify against the pinned root. Neither changes a record or a kept commitment.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_add_proof(
+    signer: *const TlxmssSigner,
+    leaf: u32,
+    proof: *const u8,
+    proof_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                if proof_len > PROOF_MAX {
+                    return Err(invalid(&format!("a proof has at most {PROOF_MAX} bytes")));
+                }
+                let proof = bytes(proof, proof_len, "proof")?;
+                Ok(signer.add_proof(leaf, proof)?)
+            })
+        })
+    }
+}
+
+/// Raises the floor of the leaf guard of the partition that starts at `first` to `cursor` (from `first` to the
+/// partition's exclusive end): the leaves of that partition below `cursor` are closed, durably, as for a fresh start.
+/// At the exclusive end the partition is exhausted. It never lowers a floor. On a partition that awaits its recovery
+/// fence it installs the fence: that partition takes both rounds again, from `cursor`; the others are unaffected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_raise_floor(
     signer: *const TlxmssSigner,
-    floor: u32,
+    first: u32,
+    cursor: u32,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
@@ -352,34 +450,84 @@ pub unsafe extern "C" fn tlxmss_signer_raise_floor(
             with_signer(signer, |signer| {
                 signer
                     .guard()
-                    .raise_floor(floor)
+                    .raise_floor(first, cursor.into())
                     .map_err(|reason| Error(REFUSED, reason))
             })
         })
     }
 }
 
-/// The guard state of the range of `leaf`: `*pending` gets 1 while the range awaits its recovery fence, else 0, and
-/// `*base` the lowest leaf that is not closed.
+/// The guard state of the partition of `leaf`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlxmssGuardState {
+    /// The partition, `first` to `last`.
+    pub first: u32,
+    pub last: u32,
+    /// [`GUARD_ENABLED`], [`GUARD_PENDING`] or [`GUARD_EXHAUSTED`].
+    pub state: u32,
+    /// The recovery cursor installed: every leaf below it is closed. Up to `last + 1`.
+    pub floor: u32,
+    /// The lowest leaf that is not closed (the bottom of the window), at least `floor`.
+    pub base: u32,
+}
+
+/// A partition that signs.
+pub const GUARD_ENABLED: u32 = 0;
+/// A partition that awaits its recovery fence.
+pub const GUARD_PENDING: u32 = 1;
+/// A partition whose floor is its exclusive end.
+pub const GUARD_EXHAUSTED: u32 = 2;
+
+/// The guard state of the partition of `leaf`, to `*state`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_signer_guard_state(
     signer: *const TlxmssSigner,
     leaf: u32,
-    pending: *mut u32,
-    base: *mut u32,
+    state: *mut TlxmssGuardState,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
             with_signer(signer, |signer| {
-                if pending.is_null() || base.is_null() {
-                    return Err(invalid("an output is null"));
+                if state.is_null() {
+                    return Err(invalid("state is null"));
                 }
-                let state = signer.guard().state(leaf).map_err(|reason| Error(REFUSED, reason))?;
-                *pending = u32::from(state.pending);
-                *base = state.base;
+                let region = signer.guard().state(leaf).map_err(|reason| Error(REFUSED, reason))?;
+                *state = TlxmssGuardState {
+                    first: region.first,
+                    last: region.last,
+                    state: match region.state {
+                        guard::State::Enabled => GUARD_ENABLED,
+                        guard::State::Pending => GUARD_PENDING,
+                        guard::State::Exhausted => GUARD_EXHAUSTED,
+                    },
+                    floor: region.floor as u32,
+                    base: region.base as u32,
+                };
                 Ok(())
+            })
+        })
+    }
+}
+
+/// The partitions of the leaf guard: the ranges of the key split at the regions of the layouts, one record each.
+/// `*len` gets their count and `partitions` of `cap` entries gets them, ascending. [`BUFFER`] if `cap` is too small,
+/// with `*len` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_partitions(
+    signer: *const TlxmssSigner,
+    partitions: *mut TlxmssRange,
+    cap: usize,
+    len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                write_pairs(&signer.guard().partitions(), partitions, cap, len, "partitions")
             })
         })
     }
@@ -403,7 +551,7 @@ pub unsafe extern "C" fn tlxmss_signer_ranges(
     }
 }
 
-/// The 16-byte round-1 part of this operator at `leaf` for `quorum`, under the 32-byte `context`.
+/// The 20-byte round-1 part of this operator at `leaf` for `quorum`, under the 32-byte `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round1_share(
     signer: *const TlxmssSigner,
@@ -418,16 +566,19 @@ pub unsafe extern "C" fn tlxmss_round1_share(
     unsafe {
         call(err, err_len, || {
             with_signer(signer, |signer| {
-                let (quorum, context) = (quorum(quorum_ids, quorum_len)?, array::<32>(context, "context")?);
+                let (quorum, context) = (
+                    quorum(quorum_ids, quorum_len)?,
+                    array::<ROUND1_CONTEXT_LEN>(context, "context")?,
+                );
                 let part = signer.round1_share(leaf, &quorum, &context)?;
-                out(share, 16, "share")?.copy_from_slice(&part);
+                out(share, N, "share")?.copy_from_slice(&part);
                 Ok(())
             })
         })
     }
 }
 
-/// The 16-byte `rho` from the round-1 parts of `quorum`, 16 bytes each in the order of `quorum`, checked against
+/// The 20-byte `rho` from the round-1 parts of `quorum`, 20 bytes each in the order of `quorum`, checked against
 /// the commitment of `leaf`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combine_round1(
@@ -449,8 +600,9 @@ pub unsafe extern "C" fn tlxmss_combine_round1(
     }
 }
 
-/// The round-2 part of this operator for the 32-byte `root` at `leaf`, at most 1,024 bytes, into `share` of
-/// `share_cap` bytes, with its length in `*share_len`. It records `root` at `leaf` first, and refuses another root.
+/// The round-2 part of this operator for the 40-byte `root` at `leaf`, at most 1,600 bytes, into `share` of
+/// `share_cap` bytes, with its length in `*share_len`. It records `root` at `leaf` first, and refuses another root,
+/// and a spare one-off leaf of a layout key ([`Signer::round2_shares`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round2_shares(
     signer: *const TlxmssSigner,
@@ -468,7 +620,7 @@ pub unsafe extern "C" fn tlxmss_round2_shares(
     unsafe {
         call(err, err_len, || {
             with_signer(signer, |signer| {
-                let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
+                let (root, rho) = (array::<MESSAGE_LEN>(root, "root")?, array::<N>(rho, "rho")?);
                 let quorum = quorum(quorum_ids, quorum_len)?;
                 if share_len.is_null() {
                     return Err(invalid("share_len is null"));
@@ -485,7 +637,7 @@ pub unsafe extern "C" fn tlxmss_round2_shares(
     }
 }
 
-/// The 1,556-byte signature of `root` at `leaf` from the round-2 parts of `quorum`, each of `share_len` bytes,
+/// The 2,264-byte signature of `root` at `leaf` from the round-2 parts of `quorum`, each of `share_len` bytes,
 /// concatenated in the order of `quorum`. It checks the signature with the leanVM verifier.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combine_round2(
@@ -522,15 +674,25 @@ pub unsafe extern "C" fn tlxmss_combine_round2(
 
 /// Writes `held` to `ranges` of `cap` entries, and their count to `*len`.
 unsafe fn write_ranges(held: &Ranges, ranges: *mut TlxmssRange, cap: usize, len: *mut usize) -> Result<(), Error> {
+    unsafe { write_pairs(held.as_slice(), ranges, cap, len, "ranges") }
+}
+
+/// Writes the `(first, last)` pairs `held` to `ranges` of `cap` entries and their count to `*len`.
+unsafe fn write_pairs(
+    held: &[(u32, u32)],
+    ranges: *mut TlxmssRange,
+    cap: usize,
+    len: *mut usize,
+    what: &str,
+) -> Result<(), Error> {
     if len.is_null() {
         return Err(invalid("len is null"));
     }
-    let held = held.as_slice();
     unsafe { *len = held.len() };
     if cap < held.len() {
         return Err(Error(
             BUFFER,
-            format!("the key has {} ranges, the buffer {cap}", held.len()),
+            format!("the key has {} {what}, the buffer {cap}", held.len()),
         ));
     }
     if ranges.is_null() {
@@ -554,12 +716,12 @@ unsafe fn combine_round1(
 ) -> Result<(), Error> {
     unsafe {
         let quorum = quorum(quorum_ids, quorum_len)?;
-        let shares: Vec<Digest> = bytes(shares, 16 * quorum.len(), "shares")?
-            .chunks(16)
+        let shares: Vec<Digest> = bytes(shares, N * quorum.len(), "shares")?
+            .chunks(N)
             .map(|share| share.try_into().unwrap())
             .collect();
         let value = public.combine_round1(leaf, &quorum, &shares)?;
-        out(rho, 16, "rho")?.copy_from_slice(&value);
+        out(rho, N, "rho")?.copy_from_slice(&value);
         Ok(())
     }
 }
@@ -578,7 +740,7 @@ unsafe fn combine_round2(
     signature: *mut u8,
 ) -> Result<(), Error> {
     unsafe {
-        let (root, rho) = (array::<32>(root, "root")?, array::<16>(rho, "rho")?);
+        let (root, rho) = (array::<MESSAGE_LEN>(root, "root")?, array::<N>(rho, "rho")?);
         let quorum = quorum(quorum_ids, quorum_len)?;
         let all = bytes(shares, share_len * quorum.len(), "shares")?;
         let shares: Vec<&[u8]> = match share_len {
@@ -628,7 +790,7 @@ pub unsafe extern "C" fn tlxmss_combiner_free(combiner: *mut TlxmssCombiner) {
     }
 }
 
-/// The threshold, the count of operators and of leaves (of all ranges, [`tlxmss_combiner_ranges`]), and the 32-byte
+/// The threshold, the count of operators and of leaves (of all ranges, [`tlxmss_combiner_ranges`]), and the 40-byte
 /// public key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combiner_info(
@@ -649,7 +811,7 @@ pub unsafe extern "C" fn tlxmss_combiner_info(
                 *threshold = combiner.threshold() as u32;
                 *operators = combiner.operators() as u32;
                 *leaves = combiner.ranges().count() as u32;
-                out(public_key, 32, "public_key")?.copy_from_slice(&combiner.public_key());
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&combiner.public_key());
                 Ok(())
             })
         })
@@ -673,8 +835,58 @@ pub unsafe extern "C" fn tlxmss_combiner_ranges(
     }
 }
 
-/// [`OK`] if the 16-byte `rho` is the value of the commitment `c_e` of `leaf`, [`FAILED`] if not, [`REFUSED`] for a
+/// [`OK`] if the 20-byte `rho` is the value of the commitment `c_e` of `leaf`, [`FAILED`] if not, [`REFUSED`] for a
 /// leaf with no key.
+/// The SSZ `hash_tree_root` of the combiner's cache, as the open computed and checked it, to `root` (32 bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_cache_root(
+    combiner: *const TlxmssCombiner,
+    root: *mut u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_combiner(combiner, |combiner| {
+                out(root, 32, "root")?.copy_from_slice(&combiner.cache_root());
+                Ok(())
+            })
+        })
+    }
+}
+
+/// The commitment proof of `leaf` against the cache root ([`Combiner::commitment_proof`]) to `proof`: the 20-byte
+/// commitment, the 32-byte root of the key's rows and `ceil(log2 L)` sibling roots bottom-up, at most [`PROOF_MAX`]
+/// bytes. It writes the length to `*proof_len`, and is [`BUFFER`] if `proof_cap` is smaller. [`REFUSED`] for a leaf
+/// with no key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_combiner_commitment_proof(
+    combiner: *const TlxmssCombiner,
+    leaf: u32,
+    proof: *mut u8,
+    proof_cap: usize,
+    proof_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_combiner(combiner, |combiner| {
+                if proof_len.is_null() {
+                    return Err(invalid("proof_len is null"));
+                }
+                let held = combiner.commitment_proof(leaf)?;
+                *proof_len = held.len();
+                if held.len() > proof_cap {
+                    return Err(Error(BUFFER, format!("the proof needs {} bytes", held.len())));
+                }
+                out(proof, held.len(), "proof")?.copy_from_slice(&held);
+                Ok(())
+            })
+        })
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_combiner_check_rho(
     combiner: *const TlxmssCombiner,
@@ -686,7 +898,7 @@ pub unsafe extern "C" fn tlxmss_combiner_check_rho(
     unsafe {
         call(err, err_len, || {
             with_combiner(combiner, |combiner| {
-                Ok(combiner.check_rho(leaf, &array::<16>(rho, "rho")?)?)
+                Ok(combiner.check_rho(leaf, &array::<N>(rho, "rho")?)?)
             })
         })
     }
@@ -747,7 +959,7 @@ pub unsafe extern "C" fn tlxmss_combiner_combine_round2(
     }
 }
 
-/// 1 if the signature of `signature_len` bytes of the 32-byte `message` passes the leanVM verifier under the 32-byte
+/// 1 if the signature of `signature_len` bytes of the 40-byte `message` passes the leanVM verifier under the 40-byte
 /// `public_key`, else 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_verify(
@@ -758,8 +970,8 @@ pub unsafe extern "C" fn tlxmss_verify(
 ) -> i32 {
     catch_unwind(|| unsafe {
         let (Ok(public_key), Ok(message), Ok(signature)) = (
-            bytes(public_key, 32, "public_key"),
-            bytes(message, 32, "message"),
+            bytes(public_key, PUB_KEY_SIZE, "public_key"),
+            bytes(message, MESSAGE_LEN, "message"),
             bytes(signature, signature_len, "signature"),
         ) else {
             return 0;
@@ -771,6 +983,38 @@ pub unsafe extern "C" fn tlxmss_verify(
 
 #[cfg(test)]
 mod tests {
+    /// The size defines of `include/tlxmss.h` are the constants of the crate.
+    #[test]
+    fn the_size_defines_of_the_header_are_the_constants_of_the_crate() {
+        let header = include_str!("../include/tlxmss.h");
+        let define = |name: &str| -> usize {
+            let line = header
+                .lines()
+                .find(|line| line.starts_with(&format!("#define {name} ")))
+                .unwrap();
+            line.split_whitespace().nth(2).unwrap().parse().unwrap()
+        };
+        let expected = [
+            ("TLXMSS_PUBLIC_KEY_SIZE", PUB_KEY_SIZE),
+            ("TLXMSS_MESSAGE_SIZE", MESSAGE_LEN),
+            ("TLXMSS_VALUE_SIZE", N),
+            ("TLXMSS_CONTEXT_SIZE", ROUND1_CONTEXT_LEN),
+            ("TLXMSS_VRF_ROOT_SIZE", lean_vrf::VRF_VALUE_LEN),
+            ("TLXMSS_SIGNATURE_SIZE", wots::SIG_SIZE),
+            ("TLXMSS_ROUND2_MAX", N * wots::V),
+            ("TLXMSS_GUARD_ENABLED", GUARD_ENABLED as usize),
+            ("TLXMSS_GUARD_PENDING", GUARD_PENDING as usize),
+            ("TLXMSS_GUARD_EXHAUSTED", GUARD_EXHAUSTED as usize),
+            ("TLXMSS_NO_COMMITMENT", NO_COMMITMENT as usize),
+            ("TLXMSS_CACHE_ROOT_SIZE", 32),
+            ("TLXMSS_PROOF_FIXED", crate::cache::PROOF_FIXED),
+            ("TLXMSS_PROOF_MAX", PROOF_MAX),
+        ];
+        for (name, value) in expected {
+            assert_eq!(define(name), value, "{name}");
+        }
+    }
+
     use std::ffi::CString;
     use std::path::Path;
     use std::ptr;
@@ -780,6 +1024,215 @@ mod tests {
 
     fn c(text: &str) -> CString {
         CString::new(text).unwrap()
+    }
+
+    /// The signer-only open of the C ABI: round 2 is TLXMSS_NO_COMMITMENT until the combiner's proof is added, an
+    /// unsolicited or wrong proof is refused, and the part then equals the one of a signer that reads the cache.
+    #[test]
+    fn a_signer_without_the_cache_takes_proofs_through_the_c_abi() {
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let mut err = [0 as c_char; 256];
+        let (keystore, cache) = &files[0];
+        let held = crate::keystore::Keystore::read(keystore).unwrap().public().unwrap();
+        let ranges = [TlxmssRange { first: 0, last: 7 }];
+        let pin = TlxmssPin {
+            public_key: held.pubkey,
+            cache_sha256: held.cache.sha256,
+            cache_root: held.cache.hash_tree_root.unwrap(),
+            threshold: 3,
+            operators: 4,
+            ranges: ranges.as_ptr(),
+            range_count: 1,
+        };
+        let (ks, cache_c) = (c(keystore.to_str().unwrap()), c(cache.to_str().unwrap()));
+        let open = |records: &str, proved: bool| {
+            let records = c(dirs[0].join(records).to_str().unwrap());
+            let mut signer = ptr::null_mut();
+            let mut err = [0 as c_char; 256];
+            let code = unsafe {
+                match proved {
+                    true => tlxmss_signer_open_proved(
+                        ks.as_ptr(),
+                        PASSWORD.as_ptr(),
+                        PASSWORD.len(),
+                        records.as_ptr(),
+                        OPEN_PROVISION,
+                        &pin,
+                        &mut signer,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    ),
+                    false => tlxmss_signer_open_pinned(
+                        ks.as_ptr(),
+                        PASSWORD.as_ptr(),
+                        PASSWORD.len(),
+                        cache_c.as_ptr(),
+                        records.as_ptr(),
+                        OPEN_PROVISION,
+                        &pin,
+                        &mut signer,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    ),
+                }
+            };
+            assert_eq!(
+                code,
+                OK,
+                "{}",
+                unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+            );
+            signer
+        };
+        let (proved, full) = (open("proved", true), open("full", false));
+        let mut combiner = ptr::null_mut();
+        let code = unsafe {
+            tlxmss_combiner_open_pinned(
+                ks.as_ptr(),
+                cache_c.as_ptr(),
+                &pin,
+                &mut combiner,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(code, OK);
+        let (mut root, mut flag) = ([0u8; 32], 9u32);
+        assert_eq!(
+            unsafe { tlxmss_signer_cache_root(proved, root.as_mut_ptr(), &mut flag, err.as_mut_ptr(), err.len()) },
+            OK
+        );
+        assert_eq!((root, flag), (pin.cache_root, 1));
+        assert_eq!(
+            unsafe { tlxmss_signer_cache_root(full, root.as_mut_ptr(), &mut flag, err.as_mut_ptr(), err.len()) },
+            OK
+        );
+        assert_eq!((root, flag), (pin.cache_root, 0));
+        assert_eq!(
+            unsafe { tlxmss_combiner_cache_root(combiner, root.as_mut_ptr(), err.as_mut_ptr(), err.len()) },
+            OK
+        );
+        assert_eq!(root, pin.cache_root);
+        let leaf = 3;
+        let (mut proof, mut proof_len) = ([0u8; PROOF_MAX], 0usize);
+        let code = unsafe {
+            tlxmss_combiner_commitment_proof(
+                combiner,
+                leaf,
+                proof.as_mut_ptr(),
+                10,
+                &mut proof_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!((code, proof_len), (BUFFER, 52 + 32 * 3));
+        let code = unsafe {
+            tlxmss_combiner_commitment_proof(
+                combiner,
+                leaf,
+                proof.as_mut_ptr(),
+                PROOF_MAX,
+                &mut proof_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(code, OK);
+        let proof = &proof[..proof_len];
+        let add = |leaf: u32, proof: &[u8]| unsafe {
+            tlxmss_signer_add_proof(proved, leaf, proof.as_ptr(), proof.len(), ptr::null_mut(), 0)
+        };
+        assert_eq!(add(leaf, proof), REFUSED, "unsolicited");
+        // Round 1 of the quorum, rho from the combiner.
+        let quorum = [0u32, 1, 2];
+        let signers: Vec<_> = (0..3)
+            .map(|i| {
+                let path = |name: &str| c(files[i].0.parent().unwrap().join(name).to_str().unwrap());
+                let (k, ch, r) = (c(files[i].0.to_str().unwrap()), path("cache.ssz"), path("ffi-records"));
+                let mut signer = ptr::null_mut();
+                let code = unsafe {
+                    tlxmss_signer_open(
+                        k.as_ptr(),
+                        PASSWORD.as_ptr(),
+                        PASSWORD.len(),
+                        ch.as_ptr(),
+                        r.as_ptr(),
+                        OPEN_PROVISION,
+                        &mut signer,
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+                assert_eq!(code, OK);
+                signer
+            })
+            .collect();
+        let context = [7u8; 32];
+        let mut shares = [0u8; 20 * 3];
+        for (k, &signer) in signers.iter().enumerate() {
+            let signer = if k == 0 { proved } else { signer };
+            let code = unsafe {
+                tlxmss_round1_share(
+                    signer,
+                    leaf,
+                    quorum.as_ptr(),
+                    3,
+                    context.as_ptr(),
+                    shares[20 * k..].as_mut_ptr(),
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(code, OK);
+        }
+        let mut rho = [0u8; 20];
+        let code = unsafe {
+            tlxmss_combiner_combine_round1(
+                combiner,
+                leaf,
+                quorum.as_ptr(),
+                3,
+                shares.as_ptr(),
+                rho.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(code, OK);
+        let round2 = |signer: *const TlxmssSigner| {
+            let (mut part, mut len) = ([0u8; 1600], 0usize);
+            let code = unsafe {
+                tlxmss_round2_shares(
+                    signer,
+                    leaf,
+                    [0x31; 40].as_ptr(),
+                    quorum.as_ptr(),
+                    3,
+                    rho.as_ptr(),
+                    part.as_mut_ptr(),
+                    part.len(),
+                    &mut len,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            (code, part[..len].to_vec())
+        };
+        assert_eq!(round2(proved).0, NO_COMMITMENT);
+        let mut bad = proof.to_vec();
+        bad[0] ^= 1;
+        assert_eq!(add(leaf, &bad), FAILED);
+        assert_eq!(add(leaf, &[0; PROOF_MAX + 1]), INVALID);
+        assert_eq!(add(leaf, proof), OK);
+        let (code, part) = round2(proved);
+        assert_eq!(code, OK);
+        assert_eq!(round2(full), (OK, part));
+        for signer in signers.into_iter().chain([proved, full]) {
+            unsafe { tlxmss_signer_free(signer) };
+        }
+        unsafe { tlxmss_combiner_free(combiner) };
     }
 
     /// The combiner of the C ABI, from a public-only keystore (no `crypto`) and from one whose `crypto` is garbage,
@@ -822,7 +1275,8 @@ mod tests {
         let held_ranges = [TlxmssRange { first: 0, last: 7 }];
         let lock_pin = TlxmssPin {
             public_key: held.pubkey,
-            cache_sha256: held.cache_checksum,
+            cache_sha256: held.cache.sha256,
+            cache_root: held.cache.hash_tree_root.unwrap(),
             threshold: 3,
             operators: 4,
             ranges: held_ranges.as_ptr(),
@@ -890,15 +1344,14 @@ mod tests {
         }
         // A raised floor closes the leaves below it.
         assert_eq!(
-            unsafe { tlxmss_signer_raise_floor(pinned, 5, err.as_mut_ptr(), err.len()) },
+            unsafe { tlxmss_signer_raise_floor(pinned, 0, 5, err.as_mut_ptr(), err.len()) },
             OK
         );
-        let (mut pending, mut base) = (9, 0);
-        let code =
-            unsafe { tlxmss_signer_guard_state(pinned, 4, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
-        assert_eq!((code, pending, base), (OK, 0, 5));
+        let mut state = TlxmssGuardState::default();
+        let code = unsafe { tlxmss_signer_guard_state(pinned, 4, &mut state, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, state.state, state.floor, state.base), (OK, GUARD_ENABLED, 5, 5));
         unsafe { tlxmss_signer_free(pinned) };
-        let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; 32]);
+        let (mut t, mut n, mut leaves, mut public_key) = (0, 0, 0, [0u8; PUB_KEY_SIZE]);
         let code = unsafe {
             tlxmss_combiner_info(
                 combiners[0],
@@ -924,10 +1377,10 @@ mod tests {
         };
         assert_eq!((code, len, ranges[0]), (OK, 1, TlxmssRange { first: 0, last: 7 }));
 
-        let (leaf, root, quorum, context) = (6u32, [0x42u8; 32], [0u32, 2, 3], [9u8; 32]);
+        let (leaf, root, quorum, context) = (6u32, [0x42u8; MESSAGE_LEN], [0u32, 2, 3], [9u8; ROUND1_CONTEXT_LEN]);
         let mut round1 = vec![];
         for &j in &quorum {
-            let mut share = [0u8; 16];
+            let mut share = [0u8; N];
             let code = unsafe {
                 tlxmss_round1_share(
                     signers[j as usize],
@@ -943,7 +1396,7 @@ mod tests {
             assert_eq!(code, OK);
             round1.extend_from_slice(&share);
         }
-        let mut rho = [0u8; 16];
+        let mut rho = [0u8; N];
         let code = unsafe {
             tlxmss_combine_round1(
                 signers[0],
@@ -960,7 +1413,7 @@ mod tests {
         let mut round2 = vec![];
         let mut share_len = 0;
         for &j in &quorum {
-            let mut share = [0u8; 1024];
+            let mut share = [0u8; N * wots::V];
             let code = unsafe {
                 tlxmss_round2_shares(
                     signers[j as usize],
@@ -997,7 +1450,7 @@ mod tests {
         };
         assert_eq!(code, OK);
         for &combiner in &combiners {
-            let mut value = [0u8; 16];
+            let mut value = [0u8; N];
             let code = unsafe {
                 tlxmss_combiner_combine_round1(
                     combiner,
@@ -1015,7 +1468,7 @@ mod tests {
                 unsafe { tlxmss_combiner_check_rho(combiner, leaf, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
                 OK
             );
-            let wrong = [0u8; 16];
+            let wrong = [0u8; N];
             assert_eq!(
                 unsafe { tlxmss_combiner_check_rho(combiner, leaf, wrong.as_ptr(), err.as_mut_ptr(), err.len()) },
                 FAILED
@@ -1107,7 +1560,8 @@ mod tests {
     }
 
     fn round1(signer: *const TlxmssSigner, leaf: u32) -> (i32, String) {
-        let (quorum, context, mut share, mut err) = ([0u32, 1, 2], [0u8; 32], [0u8; 16], [0 as c_char; 512]);
+        let (quorum, context, mut share, mut err) =
+            ([0u32, 1, 2], [0u8; ROUND1_CONTEXT_LEN], [0u8; N], [0 as c_char; 512]);
         let code = unsafe {
             tlxmss_round1_share(
                 signer,
@@ -1154,12 +1608,11 @@ mod tests {
         let (code, text) = round1(signer, 3);
         assert_eq!(code, REFUSED);
         assert!(text.contains("awaits its recovery fence"), "{text}");
-        let (mut pending, mut base, mut err) = (0, 0, [0 as c_char; 256]);
-        let code =
-            unsafe { tlxmss_signer_guard_state(signer, 3, &mut pending, &mut base, err.as_mut_ptr(), err.len()) };
-        assert_eq!((code, pending, base), (OK, 1, 0));
+        let (mut state, mut err) = (TlxmssGuardState::default(), [0 as c_char; 256]);
+        let code = unsafe { tlxmss_signer_guard_state(signer, 3, &mut state, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, state.state, state.base), (OK, GUARD_PENDING, 0));
         assert_eq!(
-            unsafe { tlxmss_signer_raise_floor(signer, 4, err.as_mut_ptr(), err.len()) },
+            unsafe { tlxmss_signer_raise_floor(signer, 0, 4, err.as_mut_ptr(), err.len()) },
             OK
         );
         assert_eq!(round1(signer, 3).0, REFUSED);
@@ -1210,7 +1663,7 @@ mod tests {
         assert_eq!(round1(signer, 5), (INVALID, "the signer is freed".to_string()));
         let mut err = [0 as c_char; 64];
         assert_eq!(
-            unsafe { tlxmss_signer_raise_floor(signer, 6, err.as_mut_ptr(), err.len()) },
+            unsafe { tlxmss_signer_raise_floor(signer, 0, 6, err.as_mut_ptr(), err.len()) },
             INVALID
         );
         unsafe { tlxmss_signer_free(signer) };
@@ -1222,7 +1675,8 @@ mod tests {
         let held_ranges = [TlxmssRange { first: 0, last: 7 }];
         let pin = TlxmssPin {
             public_key: held.pubkey,
-            cache_sha256: held.cache_checksum,
+            cache_sha256: held.cache.sha256,
+            cache_root: held.cache.hash_tree_root.unwrap(),
             threshold: 3,
             operators: 4,
             ranges: held_ranges.as_ptr(),
@@ -1242,7 +1696,7 @@ mod tests {
         };
         assert_eq!(code, OK);
         unsafe { tlxmss_combiner_free(combiner) };
-        let rho = [0u8; 16];
+        let rho = [0u8; N];
         assert_eq!(
             unsafe { tlxmss_combiner_check_rho(combiner, 1, rho.as_ptr(), err.as_mut_ptr(), err.len()) },
             INVALID

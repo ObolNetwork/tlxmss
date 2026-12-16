@@ -84,7 +84,7 @@ def one(binary, t, n, leaves, mbps, rtt, port, workdir, signs, concurrency, batc
         at = sorted({0, 1, leaves // 2, leaves - 1} | {leaves * k // signs for k in range(signs)})[:signs]
         times, ok = [], 0
         for leaf in at:
-            msg = hashlib.sha256(f"bench {leaf}".encode()).hexdigest()
+            msg = hashlib.sha256(f"bench {leaf}".encode()).hexdigest() + "00" * 8  # a 40-byte message: a signing root and 8 zero bytes
             s0 = time.time()
             sig = run([binary, "sign", "--admin", admin, "--leaf", str(leaf), "--msg", msg])
             times.append((time.time() - s0) * 1000)

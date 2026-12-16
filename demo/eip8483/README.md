@@ -1,5 +1,9 @@
 # EIP-8483 registration from a threshold key, checked against the real contract
 
+> This run is of the leanVM bindings-v0.23.0 format (36-byte keys, 1,894-byte signatures) against sys-asm#60. It does
+> not apply at bindings-v0.24.0-beta.1, whose registrations go to sys-asm#62: `demo/prereg.py` writes the new calldata
+> (2,392 bytes, the proof's leaf index big-endian).
+
 `obol_dv_registration.hex` is the 1,668-byte calldata `demo/prereg.py` wrote: a 2-of-3 tlxmss key's BLS pubkey
 placeholder, XMSS pubkey, VRF root, and the proof of possession the cluster signed at leaf 0 (chain id 31337).
 

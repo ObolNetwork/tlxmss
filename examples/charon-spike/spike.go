@@ -25,7 +25,7 @@ var debug = os.Getenv("PQSPIKE_DEBUG") == "1"
 
 // Proposal is the value that QBFT decides: the signing root of the duty data and the leaf that signs it.
 type Proposal struct {
-	Root [32]byte
+	Root [RootSize]byte
 	Leaf uint32
 }
 
@@ -59,7 +59,7 @@ type Msg struct {
 	pr       int64
 	pv       Proposal
 	just     []qbft.Msg[int64, Proposal, Proposal]
-	Round1   map[uint32][16]byte
+	Round1   map[uint32][ValueSize]byte
 }
 
 var _ qbft.Msg[int64, Proposal, Proposal] = Msg{}
@@ -150,7 +150,7 @@ type Result struct {
 	// Value is the decided value.
 	Value Proposal
 	// Rho is the combined rho of the leaf.
-	Rho [16]byte
+	Rho [ValueSize]byte
 	// Quorum1 is the bitmask of the quorum J whose round-1 shares gave rho, Quorum2 the one whose round-2 shares
 	// gave the signature.
 	Quorum1, Quorum2 uint32
@@ -388,8 +388,8 @@ func RunDuty(ctx context.Context, cfg Config, instance int64, local []Proposal) 
 }
 
 // round1Shares returns this node's round-1 share for each t-subset J that contains it, keyed by J's bitmask.
-func round1Shares(signer *Signer, leaf uint32, t, n int, context [32]byte) (map[uint32][16]byte, error) {
-	resp := make(map[uint32][16]byte)
+func round1Shares(signer *Signer, leaf uint32, t, n int, context [ContextSize]byte) (map[uint32][ValueSize]byte, error) {
+	resp := make(map[uint32][ValueSize]byte)
 
 	for _, set := range Quorums(n, t) {
 		if set>>signer.ID&1 == 0 {
@@ -411,7 +411,7 @@ func round1Shares(signer *Signer, leaf uint32, t, n int, context [32]byte) (map[
 // for each quorum J whose members all have such a COMMIT, until one combines. A Byzantine member can put shares on
 // its COMMIT that do not combine, so a failing J is skipped; at Q = t a qcommit covers exactly one J, so that can
 // leave no rho, and the caller falls back to the round-1 shares sent after the decision.
-func rhoFromCommits(signer *Signer, value Proposal, round int64, qcommit []qbft.Msg[int64, Proposal, Proposal]) ([16]byte, uint32, error) {
+func rhoFromCommits(signer *Signer, value Proposal, round int64, qcommit []qbft.Msg[int64, Proposal, Proposal]) ([ValueSize]byte, uint32, error) {
 	commits := make(map[int]Msg)
 
 	for _, q := range qcommit {
@@ -426,7 +426,7 @@ func rhoFromCommits(signer *Signer, value Proposal, round int64, qcommit []qbft.
 	err := errors.New("no quorum of round-1 shares in the decided commits")
 
 	for _, set := range Quorums(signer.Operators, signer.Threshold) {
-		var shares [][16]byte
+		var shares [][ValueSize]byte
 
 		for _, j := range Members(set) {
 			share, ok := commits[j].Round1[set]
@@ -449,7 +449,7 @@ func rhoFromCommits(signer *Signer, value Proposal, round int64, qcommit []qbft.
 		err = cerr
 	}
 
-	return [16]byte{}, 0, err
+	return [ValueSize]byte{}, 0, err
 }
 
 type collectorKey struct {
@@ -581,7 +581,7 @@ func sign(ctx context.Context, cfg Config, signer *Signer, instance int64, value
 				break
 			}
 
-			shares := make([][16]byte, len(parts))
+			shares := make([][ValueSize]byte, len(parts))
 			for k, p := range parts {
 				copy(shares[k][:], p)
 			}

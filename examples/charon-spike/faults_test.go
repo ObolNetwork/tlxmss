@@ -6,6 +6,7 @@ package pqspike
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -195,7 +196,7 @@ func requireOnlyDecidedReconstructs(t *testing.T, signers []*Signer, byz int, in
 			}
 
 			for _, rb := range byzRounds {
-				var shares [][16]byte
+				var shares [][ValueSize]byte
 
 				h := 0
 
@@ -243,15 +244,60 @@ func requireRecords(t *testing.T, dir string, honest []int, decided Proposal, re
 	t.Helper()
 
 	for _, i := range honest {
-		b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("records-%d", i), fmt.Sprintf("acknowledgement%d", decided.Leaf)))
-		if os.IsNotExist(err) {
+		b, ok, err := guardRoot(filepath.Join(dir, fmt.Sprintf("records-%d", i)), decided.Leaf)
+		require.NoError(t, err)
+		if !ok {
 			require.Error(t, results[i].Err, "node %d signed without a record", i)
 			continue
 		}
 
-		require.NoError(t, err)
 		require.Equal(t, decided.Root[:], b, "node %d recorded another root", i)
 	}
+}
+
+// guardRoot reads the root that the leaf guard of the records directory holds at leaf, as src/guard.rs lays out a
+// record: magic, version, public key, signer-input digest, grind version, operator, first, last, state, floor, base,
+// used bits, has-last, last leaf, last root, the roots of the window of 64 leaves, and a SHA-256.
+func guardRoot(dir string, leaf uint32) ([]byte, bool, error) {
+	const (
+		operatorAt = 8 + 4 + PublicKeySize + 32 + 4
+		firstAt    = operatorAt + 4
+		stateAt    = operatorAt + 12
+		baseAt     = stateAt + 1 + 4
+		usedAt     = baseAt + 4
+		hasLastAt  = usedAt + 8
+		rootsAt    = hasLastAt + 1 + 4 + RootSize
+	)
+
+	paths, err := filepath.Glob(filepath.Join(dir, "leafguard-*"))
+	if err != nil {
+		return nil, false, err
+	}
+
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, false, err
+		}
+
+		word := func(at int) uint32 { return binary.LittleEndian.Uint32(b[at:]) }
+		if leaf < word(firstAt) || leaf > word(firstAt+4) {
+			continue
+		}
+
+		base, used := word(baseAt), binary.LittleEndian.Uint64(b[usedAt:])
+		if offset := leaf - base; leaf >= base && offset < 64 && used>>offset&1 == 1 {
+			return b[rootsAt+RootSize*int(offset) : rootsAt+RootSize*int(offset+1)], true, nil
+		}
+
+		if b[hasLastAt] == 1 && word(hasLastAt+1) == leaf {
+			return b[hasLastAt+5 : rootsAt], true, nil
+		}
+
+		return nil, false, nil
+	}
+
+	return nil, false, nil
 }
 
 // byzCase is a case of TestByzantine.
@@ -259,8 +305,8 @@ type byzCase struct {
 	name string
 	// instance is the duty's QBFT instance; the leader of round r is (instance + r) mod 4.
 	instance int64
-	local    [4][32]byte
-	decided  [32]byte
+	local    [4][RootSize]byte
+	decided  [RootSize]byte
 	// minRound is the lowest round in which the honest nodes may decide.
 	minRound int64
 	// strict keeps the spike's default Compare (equality with the local root) instead of AnyRoot.
@@ -306,7 +352,7 @@ func TestByzantine(t *testing.T) {
 			// (with its round-1 shares) to node 2. Only A gets 3 PREPAREs.
 			name:     "equivocating_leader",
 			instance: 8002,
-			local:    [4][32]byte{a, a, a, a},
+			local:    [4][RootSize]byte{a, a, a, a},
 			decided:  a,
 			minRound: 1,
 			tamper: func([]*Signer, int64) func(from, to int, m Msg) (Msg, bool) {
@@ -324,7 +370,7 @@ func TestByzantine(t *testing.T) {
 			// and 2, and sends each side the matching PREPAREs and COMMITs. B is decided.
 			name:     "equivocating_leader_split_inputs",
 			instance: 8002 + 4,
-			local:    [4][32]byte{a, b, b, a},
+			local:    [4][RootSize]byte{a, b, b, a},
 			decided:  b,
 			minRound: 1,
 			tamper: func([]*Signer, int64) func(from, to int, m Msg) (Msg, bool) {
@@ -346,7 +392,7 @@ func TestByzantine(t *testing.T) {
 			name:          "byzantine_leader_after_rho_combinable",
 			round1Commits: []int64{0, 1},
 			instance:      8005,
-			local:         [4][32]byte{a, a, a, b},
+			local:         [4][RootSize]byte{a, a, a, b},
 			decided:       a,
 			minRound:      3,
 			drop: func(from, to int, m Msg) bool {
@@ -381,7 +427,7 @@ func TestByzantine(t *testing.T) {
 			name:          "one_honest_share_released_then_other_value",
 			round1Commits: []int64{0},
 			instance:      8008,
-			local:         [4][32]byte{a, a, b, b},
+			local:         [4][RootSize]byte{a, a, b, b},
 			decided:       b,
 			minRound:      2,
 			drop: func(from, to int, m Msg) bool {
@@ -399,7 +445,7 @@ func TestByzantine(t *testing.T) {
 			// after its decision, and the round-2 quorum is {0, 1, 2}.
 			name:     "bad_shares",
 			instance: 8011,
-			local:    [4][32]byte{a, a, a, a},
+			local:    [4][RootSize]byte{a, a, a, a},
 			decided:  a,
 			minRound: 1,
 			drop: func(from, to int, m Msg) bool {
@@ -459,7 +505,7 @@ func TestByzantine(t *testing.T) {
 		// with node 1's strict Compare refusing A nothing else could reach 3 PREPAREs.
 		name:          "compare_failure_shortcut",
 		instance:      8013,
-		local:         [4][32]byte{a, b, a, a},
+		local:         [4][RootSize]byte{a, b, a, a},
 		decided:       a,
 		minRound:      3,
 		strict:        true,

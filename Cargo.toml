@@ -29,11 +29,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-normalization = "=0.1.26"
 zeroize = { version = "=1.9.2", features = ["derive"] }
 
-keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
-lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
-parallel = { package = "experimental_parallel", git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
-primitives = { package = "experimental_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "2af6d8f490ec198bed25d87948c89bd896b87832" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
+lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
+parallel = { package = "experimental_parallel", git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
+primitives = { package = "experimental_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "bf2fbc09607809b6f000755e0a2d435c1005b074" }
 
 # The keystore tests run the ERC-8519 vectors (scrypt N = 2^18, PBKDF2 c = 2^18), too slow unoptimized.
 [profile.dev.package.scrypt]

@@ -38,6 +38,7 @@ use crate::node::store;
 use crate::prawns::Group;
 use crate::ranges::Ranges;
 use crate::signer;
+use crate::wots::PUB_KEY_SIZE;
 
 /// The ceremony is still running.
 pub const RUNNING: u32 = 0;
@@ -77,8 +78,8 @@ pub struct TlxmssDkgResult {
     /// 1 if the key has a VRF tree, whose root is in `vrf_root`.
     pub has_vrf_root: u32,
     /// The public key `root || P`, once done.
-    pub public_key: [u8; 32],
-    pub vrf_root: [u8; 32],
+    pub public_key: [u8; PUB_KEY_SIZE],
+    pub vrf_root: [u8; lean_vrf::VRF_VALUE_LEN],
 }
 
 /// The counters of a ceremony, for progress and metrics.
@@ -200,15 +201,15 @@ impl TlxmssDkg {
         *result = TlxmssDkgResult {
             status: RUNNING,
             has_vrf_root: 0,
-            public_key: [0; 32],
-            vrf_root: [0; 32],
+            public_key: [0; PUB_KEY_SIZE],
+            vrf_root: [0; lean_vrf::VRF_VALUE_LEN],
         };
         match outcome {
             None => Ok(()),
             Some(Ok(reply)) => {
                 result.status = DONE;
-                result.public_key.copy_from_slice(&reply[..32]);
-                if let Some(vrf_root) = reply.get(32..64) {
+                result.public_key.copy_from_slice(&reply[..PUB_KEY_SIZE]);
+                if let Some(vrf_root) = reply.get(PUB_KEY_SIZE..PUB_KEY_SIZE + lean_vrf::VRF_VALUE_LEN) {
                     result.has_vrf_root = 1;
                     result.vrf_root.copy_from_slice(vrf_root);
                 }
@@ -230,6 +231,61 @@ pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char
         call(err, err_len, || {
             let group = Group::shape(n as usize, t as usize).map_err(|reason| invalid(&reason))?;
             check_ack_quorum(group.n, group.t, None).map_err(|reason| invalid(&reason))?;
+            Ok(())
+        })
+    }
+}
+
+/// The sizes of a ceremony of the leaves of some ranges, for a preflight before it starts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlxmssDkgSizes {
+    /// The leaves of the ranges.
+    pub leaves: u64,
+    /// The bytes of the tree that the ceremony writes to the staging directory: 4,820 for each leaf and 20 for each
+    /// stored node. The key share and the other staged files are a few kilobytes more.
+    pub staged_tree_bytes: u64,
+    /// The bytes of the public cache that the export writes to the output directory.
+    pub cache_bytes: u64,
+    /// The MPC batches: `ceil(72 leaves / batch_size)` chain batches, then `ceil(leaves / batch_size)` commitment
+    /// batches.
+    pub chain_batches: u64,
+    pub commitment_batches: u64,
+}
+
+/// The sizes of a ceremony of the leaves `ranges` (`range_count` entries, as [`tlxmss_dkg_new_ranges`] takes them) at
+/// `batch_size` (0 for the default) to `*sizes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_dkg_sizes(
+    ranges: *const TlxmssRange,
+    range_count: usize,
+    batch_size: u32,
+    sizes: *mut TlxmssDkgSizes,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            if ranges.is_null() || range_count == 0 || sizes.is_null() {
+                return Err(invalid("the ranges are empty or sizes is null"));
+            }
+            let ranges = slice::from_raw_parts(ranges, range_count);
+            let ranges = Ranges::new(ranges.iter().map(|range| (range.first, range.last)).collect())
+                .map_err(|reason| invalid(&reason))?;
+            let batch = if batch_size == 0 {
+                BATCH_SIZE as u64
+            } else {
+                u64::from(batch_size)
+            };
+            let leaves = ranges.count();
+            *sizes = TlxmssDkgSizes {
+                leaves,
+                staged_tree_bytes: crate::node::store::Tree::size(&ranges),
+                cache_bytes: crate::cache::keys_start(ranges.as_slice().len()) as u64
+                    + crate::cache::KEY_SIZE as u64 * leaves,
+                chain_batches: (crate::wots::V as u64 * leaves).div_ceil(batch),
+                commitment_batches: leaves.div_ceil(batch),
+            };
             Ok(())
         })
     }
@@ -580,9 +636,10 @@ pub const KDF_SCRYPT: u32 = 0;
 pub const KDF_PBKDF2: u32 = 1;
 
 /// Writes the key share of the staging directory `dir` of a finished ceremony to a keystore under `password`, and its
-/// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 32-byte
+/// public cache to `cache`, as `tlxmss export` does. `kdf_param` 0 takes the default of `kdf`. It writes the 40-byte
 /// public key to `public_key` if it is not null. The folders of `keystore` and `cache` must be apart from `dir`, as in
-/// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes.
+/// [`tlxmss_dkg_new_ranges`]. The password is a byte buffer that the caller owns and wipes. The keystore has no
+/// `layout`; [`tlxmss_dkg_export_layout`] sets one.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tlxmss_dkg_export(
@@ -598,8 +655,50 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
     err_len: usize,
 ) -> i32 {
     unsafe {
+        tlxmss_dkg_export_layout(
+            dir,
+            password,
+            password_len,
+            kdf,
+            kdf_param,
+            std::ptr::null(),
+            keystore,
+            cache,
+            public_key,
+            std::ptr::null_mut(),
+            err,
+            err_len,
+        )
+    }
+}
+
+/// As [`tlxmss_dkg_export`], with `layout` (null for none) as the keystore's `layout`: the name and version of the
+/// leaf layout the key was made for, such as `gasper-v0`. It writes the SSZ `hash_tree_root` of the cache, which the
+/// keystore carries as `cache.hash_tree_root`, to `cache_root` (32 bytes) if it is not null: computed in the pass that
+/// wrote the cache and its SHA-256, from the same bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tlxmss_dkg_export_layout(
+    dir: *const c_char,
+    password: *const u8,
+    password_len: usize,
+    kdf: u32,
+    kdf_param: u32,
+    layout: *const c_char,
+    keystore: *const c_char,
+    cache: *const c_char,
+    public_key: *mut u8,
+    cache_root: *mut u8,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
         call(err, err_len, || {
             let (dir, password) = (text(dir, "dir")?, self::password(password, password_len)?);
+            let layout = match layout.is_null() {
+                true => None,
+                false => Some(text(layout, "layout")?),
+            };
             let (keystore, cache) = (text(keystore, "keystore")?, text(cache, "cache")?);
             for output in [keystore, cache] {
                 let folder = Path::new(output).parent().unwrap_or(Path::new("."));
@@ -628,11 +727,22 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
             if !store::key_exists(Path::new(dir)) {
                 return Err(Error(INVALID, format!("{dir} holds no key")));
             }
-            let written = signer::export(Path::new(dir), password, kdf, Path::new(keystore), Path::new(cache))
-                .map_err(|reason| Error(FAILED, reason))?;
+            let written = signer::export_layout(
+                Path::new(dir),
+                password,
+                kdf,
+                layout,
+                Path::new(keystore),
+                Path::new(cache),
+            )
+            .map_err(|reason| Error(FAILED, reason))?;
+            let public = written.public().map_err(|reason| Error(FAILED, reason))?;
             if !public_key.is_null() {
-                let key = written.public().map_err(|reason| Error(FAILED, reason))?.pubkey;
-                out(public_key, 32, "public_key")?.copy_from_slice(&key);
+                out(public_key, PUB_KEY_SIZE, "public_key")?.copy_from_slice(&public.pubkey);
+            }
+            if !cache_root.is_null() {
+                let root = public.cache.hash_tree_root.expect("an export computes the cache root");
+                out(cache_root, 32, "cache_root")?.copy_from_slice(&root);
             }
             Ok(())
         })
@@ -664,6 +774,7 @@ pub unsafe extern "C" fn tlxmss_dkg_cleanup_staging(
 
 #[cfg(test)]
 mod tests {
+    use crate::wots::{MESSAGE_LEN, Message};
     use std::ffi::CString;
     use std::fs;
     use std::ptr::{null, null_mut};
@@ -822,8 +933,8 @@ mod tests {
             let mut result = TlxmssDkgResult {
                 status: 9,
                 has_vrf_root: 0,
-                public_key: [0; 32],
-                vrf_root: [0; 32],
+                public_key: [0; PUB_KEY_SIZE],
+                vrf_root: [0; lean_vrf::VRF_VALUE_LEN],
             };
             let mut err = [0u8; 256];
             let code = unsafe {
@@ -862,11 +973,11 @@ mod tests {
         }
     }
 
-    fn export(dir: &Path, out: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
+    fn export(dir: &Path, out: &Path) -> (PathBuf, PathBuf, [u8; PUB_KEY_SIZE]) {
         let (keystore, cache) = (out.join("keystore.json"), out.join("cache.ssz"));
         let text = |path: &Path| CString::new(path.to_str().unwrap()).unwrap();
         let (dir, keystore_c, cache_c) = (text(dir), text(&keystore), text(&cache));
-        let (mut public_key, mut err) = ([0; 32], [0u8; 256]);
+        let (mut public_key, mut err) = ([0; PUB_KEY_SIZE], [0u8; 256]);
         let code = unsafe {
             tlxmss_dkg_export(
                 dir.as_ptr(),
@@ -886,7 +997,7 @@ mod tests {
     }
 
     /// The signature of `root` at `leaf` by the steps of `quorum`.
-    fn sign(signers: &[Signer], leaf: u32, root: &[u8; 32], quorum: &[usize]) -> Vec<u8> {
+    fn sign(signers: &[Signer], leaf: u32, root: &Message, quorum: &[usize]) -> Vec<u8> {
         let context = [7; 32];
         let round1: Vec<Digest> = quorum
             .iter()
@@ -904,7 +1015,7 @@ mod tests {
             .to_vec()
     }
 
-    fn upstream_verify(public_key: &[u8; 32], message: &[u8; 32], signature: &[u8]) -> bool {
+    fn upstream_verify(public_key: &[u8; PUB_KEY_SIZE], message: &Message, signature: &[u8]) -> bool {
         let public_key = LeanXmssPublicKey::from_bytes(public_key);
         let signature = LeanXmssSignature::from_bytes(signature.try_into().unwrap());
         ::lean_xmss::verify(&public_key, message, &signature)
@@ -924,8 +1035,8 @@ mod tests {
             let stats = ceremony.stats(id);
             assert_eq!(stats.status, DONE);
             assert!(stats.bytes_sent > 0 && stats.rounds > 0);
-            // 16 keys of 64 chains in batches of 128 chains, then one commitment batch.
-            assert_eq!((stats.batches_done, stats.batches_total), (9, 9));
+            // 16 keys of 80 chains in batches of 128 chains, then one commitment batch.
+            assert_eq!((stats.batches_done, stats.batches_total), (11, 11));
         }
         let out = temp_dir();
         let exported: Vec<_> = (0..n)
@@ -955,10 +1066,14 @@ mod tests {
             })
             .collect();
         for (leaf, quorum) in quorums.iter().enumerate() {
-            let message = [leaf as u8 + 1; 32];
+            let message = [leaf as u8 + 1; MESSAGE_LEN];
             let signature = sign(&signers, leaf as u32, &message, quorum);
             assert!(upstream_verify(&results[0].1.public_key, &message, &signature));
-            assert!(!upstream_verify(&results[0].1.public_key, &[0; 32], &signature));
+            assert!(!upstream_verify(
+                &results[0].1.public_key,
+                &[0; MESSAGE_LEN],
+                &signature
+            ));
         }
     }
 
@@ -986,8 +1101,8 @@ mod tests {
                 "{err}"
             );
         }
-        // 12 keys of 64 chains in batches of 128 chains, then one commitment batch.
-        assert_eq!(ceremony.stats(0).batches_total, 7);
+        // 12 keys of 80 chains in batches of 128 chains, then one commitment batch.
+        assert_eq!(ceremony.stats(0).batches_total, 9);
         let out = temp_dir();
         let exported: Vec<_> = (0..3)
             .map(|id| {
@@ -1012,7 +1127,7 @@ mod tests {
             .collect();
         let public_key = results[0].1.public_key;
         for (leaf, quorum) in [(1, [0, 1]), ((1 << 24) + 103, [1, 2]), (1 << 30, [0, 2])] {
-            let message = [leaf as u8 ^ 0x5a; 32];
+            let message = [leaf as u8 ^ 0x5a; MESSAGE_LEN];
             let signature = sign(&signers, leaf, &message, &quorum);
             assert_eq!(signature[..4], leaf.to_le_bytes());
             assert!(upstream_verify(&public_key, &message, &signature));
@@ -1052,7 +1167,7 @@ mod tests {
         );
         let held: Vec<(u32, u32)> = held[..len].iter().map(|range| (range.first, range.last)).collect();
         assert_eq!(held, ranges);
-        let (mut id, mut threshold, mut operators, mut leaves, mut pk) = (0, 0, 0, 0, [0; 32]);
+        let (mut id, mut threshold, mut operators, mut leaves, mut pk) = (0, 0, 0, 0, [0; PUB_KEY_SIZE]);
         let code = unsafe {
             tlxmss_signer_info(
                 handle,
@@ -1066,7 +1181,7 @@ mod tests {
             )
         };
         assert_eq!((code, threshold, operators, leaves, pk), (OK, 2, 3, 12, public_key));
-        let mut share = [0; 16];
+        let mut share = [0; crate::wots::N];
         let quorum = [0u32, 1];
         let code = unsafe {
             tlxmss_round1_share(
@@ -1120,8 +1235,8 @@ mod tests {
 
     #[test]
     fn a_peer_that_goes_mid_ceremony_fails_it_at_the_others_and_leaves_no_key() {
-        // Small batches, so the tree runs long enough to lose operator 2 in it.
-        let ceremony = Ceremony::start(3, 2, &[(0, 63)], 0, test_settings(4));
+        // Small batches and 1,024 leaves, so the tree runs long enough to lose operator 2 in it even on a fast runner.
+        let ceremony = Ceremony::start(3, 2, &[(0, 1023)], 0, test_settings(4));
         while ceremony.stats(0).batches_done == 0 {
             assert_eq!(ceremony.stats(0).status, RUNNING);
             thread::sleep(Duration::from_millis(5));
@@ -1181,7 +1296,7 @@ mod tests {
         assert!(err.contains("5-of-7"), "{err}");
         assert_eq!(new(0, 3, 2, 0, &dir).0, INVALID);
         assert_eq!(new(3, 3, 2, 1, &dir).0, INVALID);
-        store::write_pk(&dir, &[0; 32]);
+        store::write_pk(&dir, &[0; PUB_KEY_SIZE]);
         let (code, err) = new(0, 3, 2, 1, &dir);
         assert_eq!(code, INVALID);
         assert!(err.contains("holds a key"), "{err}");
@@ -1279,5 +1394,50 @@ mod tests {
         // Wiped already, or never made.
         assert_eq!(cleanup(&staging).0, OK);
         assert_eq!(cleanup(&staging.join("missing")).0, OK);
+    }
+
+    /// The sizes of the devnet gasper-v0 key, which a staging preflight checks against the free space.
+    #[test]
+    fn the_sizes_of_a_ceremony_are_its_staged_tree_cache_and_batches() {
+        use crate::layout::{DEVNET_LIFETIME_EPOCHS, Layout};
+        let ranges = Layout::gasper_v0(0, DEVNET_LIFETIME_EPOCHS)
+            .key_ranges(0, DEVNET_LIFETIME_EPOCHS)
+            .unwrap();
+        let ranges: Vec<TlxmssRange> = ranges
+            .as_slice()
+            .iter()
+            .map(|&(first, last)| TlxmssRange { first, last })
+            .collect();
+        let mut sizes = TlxmssDkgSizes::default();
+        let code = unsafe { tlxmss_dkg_sizes(ranges.as_ptr(), ranges.len(), 0, &mut sizes, null_mut(), 0) };
+        assert_eq!(code, crate::ffi::OK);
+        assert_eq!(
+            sizes,
+            TlxmssDkgSizes {
+                leaves: 16_952,
+                staged_tree_bytes: 82_389_660,
+                cache_bytes: 106 + 16 * 6 + 4_820 * 16_952,
+                chain_batches: (80 * 16_952u64).div_ceil(128),
+                commitment_batches: 16_952u64.div_ceil(128),
+            }
+        );
+        let code = unsafe { tlxmss_dkg_sizes(ranges.as_ptr(), ranges.len(), 256, &mut sizes, null_mut(), 0) };
+        assert_eq!(
+            (code, sizes.chain_batches),
+            (crate::ffi::OK, (80 * 16_952u64).div_ceil(256))
+        );
+        // The default devnet orbit-v0 key: with 1 MiB of headroom it needs 82,271,756 bytes, more than an empty 64 MiB
+        // mount (Docker's default /dev/shm) at N = 20, as does the gasper-v0 key above.
+        let orbit = crate::layout::Layout::orbit_v0(0, crate::layout::Role::Core, DEVNET_LIFETIME_EPOCHS)
+            .key_ranges(0, DEVNET_LIFETIME_EPOCHS)
+            .unwrap();
+        let orbit: Vec<TlxmssRange> = orbit
+            .as_slice()
+            .iter()
+            .map(|&(first, last)| TlxmssRange { first, last })
+            .collect();
+        let code = unsafe { tlxmss_dkg_sizes(orbit.as_ptr(), orbit.len(), 0, &mut sizes, null_mut(), 0) };
+        assert_eq!(code, crate::ffi::OK);
+        assert_eq!((sizes.leaves, sizes.staged_tree_bytes), (16_712, 81_223_180));
     }
 }

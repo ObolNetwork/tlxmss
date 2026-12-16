@@ -232,7 +232,7 @@ dependencies = [
 [[package]]
 name = "experimental_parallel"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "libc",
 ]
@@ -240,17 +240,18 @@ dependencies = [
 [[package]]
 name = "experimental_primitives"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "experimental_parallel",
  "fiat_shamir_prover",
  "keccak256",
+ "verifier",
 ]
 
 [[package]]
 name = "fiat_shamir_prover"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "keccak256",
  "verifier",
@@ -417,7 +418,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 
 [[package]]
 name = "lazy_static"
@@ -428,7 +429,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "lean_vrf"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "keccak256",
 ]
@@ -436,7 +437,7 @@ dependencies = [
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "keccak256",
 ]
@@ -955,7 +956,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "verifier"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=2af6d8f490ec198bed25d87948c89bd896b87832#2af6d8f490ec198bed25d87948c89bd896b87832"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
 
 [[package]]
 name = "wasi"

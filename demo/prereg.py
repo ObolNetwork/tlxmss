@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Pre-registration demo: a dealerless 2-of-3 DKG, then the cluster signs a DV's one-off messages.
 
-Leaf layout (the DV leaf-allocation proposal):
-  leaf 0          EIP-8483 proof of possession (consensus-specs PR #5941); also emits the registration calldata
-  leaf 1          the validator preregistration (EIP-8205)
-  leaves 2..2+N   pre-signed voluntary exits
-  later leaves    duties, by a counter
+Leaf layout (the one-offs of gasper-v0, src/layout.rs):
+  leaf 0          EIP-8483 proof of possession (consensus-specs PR #5941), fixed; also emits the calldata
+  leaf 1          the validator preregistration (EIP-8205), fixed, signed once
+  leaf 2          the pre-signed voluntary exit, fixed, one canonical message
+  leaves 3..      spare one-offs, for an explicit re-bind of the preregistration only
+
+leanXMSS signs 40 bytes: each 32-byte signing root is padded with 8 zero bytes, as compute_signing_root of the pq
+branch does (pq-orbit eda0e51e).
 
 Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::verify`) and, if importable, with
 py-lean-pq's `xmss_verify`.
@@ -14,10 +17,11 @@ The signing roots follow the `pq` branch where it defines them. Two are PROVISIO
 them yet: the proof-of-possession message (a TODO in pq/fork.md) and the exit message (the exit system contract's EIP
 is still "EIPXXXX"). Both are built the same way as the others, under DEMO domains.
 
-Usage: demo/prereg.py [--bin target/release/tlxmss] [--leaves 16] [--exits 4] [--dir DIR]
+Usage: demo/prereg.py [--leaves 16] [--dir DIR]
 """
 
 import argparse
+import re
 import hashlib
 import os
 import shutil
@@ -50,6 +54,11 @@ def merkleize(chunks: list[bytes]) -> bytes:
     return layer[0]
 
 
+def bytes_root(b: bytes) -> bytes:
+    """hash_tree_root of a ByteVector: its 32-byte chunks, the last padded with zeros, merkleized (Bytes40: two)."""
+    return merkleize([b[i:i + 32].ljust(32, b"\0") for i in range(0, len(b), 32)])
+
+
 def compute_domain(domain_type: bytes, fork_version: bytes, genesis_validators_root: bytes) -> bytes:
     fork_data_root = merkleize([fork_version.ljust(32, b"\0"), genesis_validators_root])
     return domain_type + fork_data_root[:28]
@@ -62,14 +71,14 @@ def compute_signing_root(object_root: bytes, domain: bytes) -> bytes:
 def preregistration_root(pubkey: bytes, withdrawal_credentials: bytes, vrf_root: bytes) -> bytes:
     """ValidatorPreregistrationRequest {pubkey, withdrawal_credentials, vrf_root}, signed as in EIP-8205's
     is_valid_preregistration_signature (genesis domain), with the pq branch's vrf_root added."""
-    obj = merkleize([pubkey, withdrawal_credentials, vrf_root])
+    obj = merkleize([bytes_root(pubkey), withdrawal_credentials, bytes_root(vrf_root)])
     return compute_signing_root(obj, compute_domain(DOMAIN_PREREGISTRATION, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
 
 
 def exit_root(pubkey: bytes) -> bytes:
     """PROVISIONAL. VoluntaryExitRequest {pubkey} under a genesis-version domain, so a pre-signed exit never expires
     (as EIP-7044 did for BLS exits)."""
-    obj = merkleize([pubkey])
+    obj = merkleize([bytes_root(pubkey)])
     return compute_signing_root(obj, compute_domain(DOMAIN_VOLUNTARY_EXIT, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
 
 
@@ -82,11 +91,20 @@ def keccak256(b: bytes) -> bytes:
 
 
 def pop_root(xmss_pubkey: bytes, bls_pubkey: bytes, chain_id: int) -> bytes:
-    """EIP-8483's proof of possession (ethereum/EIPs edba685d; sys-asm#60): leaf 0 signs
-    keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey), with
-    POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). Checked against the contract's vectors."""
+    """EIP-8483's proof of possession (sys-asm#62, 31048c87, src/common/pq_pop.eas): the message is
+    m0 = keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey) and m1 = 8 zero bytes, with
+    POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). The VRF root is not signed."""
     domain = keccak256(b"leanXMSS registration proof of possession v1")
     return keccak256(domain + chain_id.to_bytes(32, "big") + bls_pubkey + xmss_pubkey)
+
+
+def tlxmss_binary() -> str:
+    """The tlxmss CLI of this checkout, `target/release/tlxmss` (build it with `cargo build --release`). It is never
+    taken from the command line, so the demo runs nothing else."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "target", "release", "tlxmss")
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        sys.exit(f"build the CLI first: cargo build --release ({path} is missing)")
+    return path
 
 
 def run(cmd: list[str]) -> str:
@@ -98,16 +116,19 @@ def run(cmd: list[str]) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="target/release/tlxmss")
     ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
-    ap.add_argument("--exits", type=int, default=4, help="pre-signed exits, at leaves 2..")
     ap.add_argument("--bls-pubkey", default="0x" + "aa" * 48, help="the DV's BLS validator pubkey, for EIP-8483")
     ap.add_argument("--chain-id", type=int, default=0x7A69, help="the chain the registration is for")
     ap.add_argument("--vrf-slots", type=int, default=1 << 16, help="the VRF tree covers slots 0..N")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
-    assert a.leaves & (a.leaves - 1) == 0 and 2 + a.exits <= a.leaves
+    assert a.leaves & (a.leaves - 1) == 0 and a.leaves >= 4
+    a.bin = tlxmss_binary()
+    if not re.fullmatch(r"(0x)?[0-9a-fA-F]{96}", a.bls_pubkey):
+        sys.exit("--bls-pubkey must be 48 bytes of hex")
+    if not 0 < a.port < 65536 - 100:
+        sys.exit("--port out of range")
 
     try:
         import py_lean_pq
@@ -157,10 +178,11 @@ def main() -> None:
         assert len(bls_pubkey) == 48, "--bls-pubkey is 48 bytes"
         plan = [(0, "EIP-8483 proof of possession", pop_root(pk, bls_pubkey, a.chain_id)),
                 (1, "preregistration", preregistration_root(pk, withdrawal_credentials, vrf_root))]
-        plan += [(2 + k, f"exit {k + 1} (provisional)", exit_root(pk)) for k in range(a.exits)]
+        plan += [(2, "exit (provisional)", exit_root(pk))]
 
         ok = vrf_ok
-        for leaf, what, msg in plan:
+        for leaf, what, root in plan:
+            msg = root + bytes(8)
             t0 = time.time()
             sig = bytes.fromhex(run([a.bin, "sign", "--admin", admin, "--leaf", str(leaf), "--msg", msg.hex()]))
             ms = (time.time() - t0) * 1000
@@ -172,15 +194,17 @@ def main() -> None:
                     py = True
                 except Exception:
                     py = False
-            ok &= cli and py is not False and len(sig) == 1556
+            ok &= cli and py is not False and len(sig) == 2264
             if leaf == 0:
-                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (1,668 B).
+                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 40 + 40 +
+                # 2,264 = 2,392 B). The signature goes in as leanVM produces it, with its little-endian leaf index
+                # inside: ethereum/lean-xmss#50 and sys-asm#62 at bc5fa024 read it that way.
                 calldata = bls_pubkey + pk + vrf_root + sig
                 open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
 
         # A used leaf must refuse another message.
-        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 32], capture_output=True, text=True)
+        clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 40], capture_output=True, text=True)
         refused = clash.returncode != 0 or "another message" in (clash.stdout + clash.stderr)
         print(f"second message at leaf 1 refused: {refused}")
         ok &= refused

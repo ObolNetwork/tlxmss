@@ -6,6 +6,8 @@ pub mod cache;
 #[cfg(test)]
 mod dealer;
 pub mod dkg;
+#[cfg(test)]
+mod erc_vectors;
 pub mod ffi;
 pub mod guard;
 pub mod keystore;
@@ -15,4 +17,6 @@ pub mod prawns;
 pub mod ranges;
 pub mod signer;
 pub mod steps;
+#[cfg(test)]
+mod test_passwords;
 pub mod wots;

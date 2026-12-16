@@ -37,7 +37,7 @@ use crate::node::store::{self, record};
 use crate::prawns::{self, Group, Operator};
 use crate::ranges::{MAX_RANGES, Ranges};
 use crate::signer::KeyShare;
-use crate::wots::{self, MAX_KEYS, Message};
+use crate::wots::{self, MAX_KEYS, MESSAGE_LEN, Message};
 
 pub type Outcome = Result<Vec<u8>, String>;
 
@@ -355,9 +355,6 @@ impl Server {
         match *request {
             Session::Keygen { .. } if key.is_some() => Err("the key exists".into()),
             Session::Keygen { .. } if self.keygen.is_none() => Err("this operator has no key directory".into()),
-            Session::Keygen { vrf_slots, .. } if vrf_slots > 1 << lean_vrf::VRF_TREE_DEPTH => {
-                Err(format!("the VRF slots must be at most 2^{}", lean_vrf::VRF_TREE_DEPTH))
-            }
             Session::Keygen { threshold, .. } if self.keygen_threshold(threshold).is_err() => {
                 Err(self.keygen_threshold(threshold).unwrap_err())
             }
@@ -380,12 +377,13 @@ impl Server {
                 ref message,
             } => {
                 let key = key.ok_or("no key, run dkg first")?;
-                if message.len() != 32 {
-                    return Err("the message must be 32 bytes".into());
+                if message.len() != MESSAGE_LEN {
+                    return Err(MESSAGE_SIZE.into());
                 }
                 if !key.covers(leaf) {
                     return Err(format!("leaf {leaf} has no key"));
                 }
+                key.check_spare(leaf)?;
                 let (n, t) = (self.network.n, key.threshold());
                 ack_quorum(n, t, self.ack_quorum)?;
                 if quorum.is_empty() {
@@ -468,9 +466,10 @@ impl Server {
                 let q = self.quorum_of_acks()?;
                 // An operator with a key refuses a leaf that it does not cover, with an empty acknowledgement.
                 let key = self.key.read().unwrap().clone();
-                let refusal = key
-                    .filter(|key| !key.covers(*leaf))
-                    .map(|_| format!("leaf {leaf} has no key"));
+                let refusal = key.and_then(|key| match key.covers(*leaf) {
+                    false => Some(format!("leaf {leaf} has no key")),
+                    true => key.check_spare(*leaf).err(),
+                });
                 let acknowledgers = acknowledgers_unless(&self.records, &network, *leaf, message, q, refusal).await?;
                 Ok(acknowledgers.iter().map(|&j| j as u8).collect())
             }
@@ -599,6 +598,9 @@ pub fn create_records(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The refusal of a message of another size than [`MESSAGE_LEN`].
+const MESSAGE_SIZE: &str = "the message must be 40 bytes";
+
 /// Signs `(leaf, message)` with the quorum, once `records` holds the certificate of the pair, and checks the signature
 /// with the upstream verifier.
 #[instrument(skip_all, fields(leaf = leaf))]
@@ -611,11 +613,13 @@ pub async fn sign(
     message: &[u8],
 ) -> Outcome {
     certified(records, leaf, message)?;
-    let message: &Message = message.try_into().map_err(|_| "the message must be 32 bytes")?;
+    let message: &Message = message.try_into().map_err(|_| MESSAGE_SIZE)?;
     if !key.covers(leaf) {
         return Err(format!("leaf {leaf} has no key"));
     }
-    let (cpk, commitment, path) = (key.tree.cpk(leaf), key.tree.commitment(leaf), key.tree.path(leaf));
+    key.check_spare(leaf)?;
+    let commitment = key.tree.commitment(leaf).expect("the networked signer holds the cache");
+    let (cpk, path) = (key.tree.cpk(leaf), key.tree.path(leaf));
     let mut channel = network.channel_among(quorum);
     let wots = prawns::sign(
         &mut channel,
@@ -624,7 +628,7 @@ pub async fn sign(
         quorum,
         leaf,
         message,
-        (&cpk, &commitment),
+        (&cpk, &commitment, &wots::pk_root(&key.public_key())),
     )
     .await?;
     // The layout of a leanXMSS signature: the leaf index, the randomizer, the chain values and the path.
@@ -672,8 +676,8 @@ async fn acknowledgers_unless(
     let (n, id) = (network.n, network.id);
     let own = match (refusal, message.len()) {
         (Some(reason), _) => Err(reason),
-        (None, 32) => record(dir, &format!("acknowledgement{leaf}"), message),
-        _ => Err("the message must be 32 bytes".into()),
+        (None, MESSAGE_LEN) => record(dir, &format!("acknowledgement{leaf}"), message),
+        _ => Err(MESSAGE_SIZE.into()),
     };
     // An operator that refuses still sends an empty acknowledgement, so the others can count the rest, and then stops.
     let pair = [&leaf.to_le_bytes()[..], message].concat();
@@ -754,15 +758,15 @@ mod tests {
         dealer::keygen(&dirs, 16, &mut StdRng::from_os_rng());
         let outcomes = local_networks(2, async |network, _| {
             let dir = &dirs[network.id];
-            let first = acknowledge(dir, &network, 7, &[1; 32], 3).await;
-            let second = acknowledge(dir, &network, 7, &[2; 32], 3).await;
+            let first = acknowledge(dir, &network, 7, &[1; MESSAGE_LEN], 3).await;
+            let second = acknowledge(dir, &network, 7, &[2; MESSAGE_LEN], 3).await;
             // Leaf 9 has no record, so the signer refuses before it opens a channel.
             let key = KeyShare::from_prawns(dir).unwrap();
-            let signature = sign(&key, dir, &network, 9, &[0, 1], &[1; 32]).await;
+            let signature = sign(&key, dir, &network, 9, &[0, 1], &[1; MESSAGE_LEN]).await;
             let short = (acknowledge(dir, &network, 8, &[], 3).await, certified(dir, 8, &[]));
-            (first, second, certified(dir, 7, &[2; 32]), signature, short)
+            (first, second, certified(dir, 7, &[2; MESSAGE_LEN]), signature, short)
         });
-        let short = (Err("the message must be 32 bytes".to_string()), uncertified(8));
+        let short = (Err("the message must be 40 bytes".to_string()), uncertified(8));
         let expected = (Ok(vec![]), refused(), uncertified(7), uncertified(9), short);
         assert_eq!(outcomes, vec![expected; 3]);
     }
@@ -770,10 +774,14 @@ mod tests {
     #[test]
     fn a_certificate_counts_only_with_an_acknowledgement_of_the_same_message() {
         let dir = temp_dir();
-        record(&dir, "certificate7", &[2; 32]).unwrap();
-        let alone = certified(&dir, 7, &[2; 32]);
-        record(&dir, "acknowledgement7", &[1; 32]).unwrap();
-        let outcomes = [alone, certified(&dir, 7, &[1; 32]), certified(&dir, 7, &[2; 32])];
+        record(&dir, "certificate7", &[2; MESSAGE_LEN]).unwrap();
+        let alone = certified(&dir, 7, &[2; MESSAGE_LEN]);
+        record(&dir, "acknowledgement7", &[1; MESSAGE_LEN]).unwrap();
+        let outcomes = [
+            alone,
+            certified(&dir, 7, &[1; MESSAGE_LEN]),
+            certified(&dir, 7, &[2; MESSAGE_LEN]),
+        ];
         assert_eq!(outcomes, [uncertified(7), uncertified(7), uncertified(7)]);
     }
 
@@ -786,11 +794,11 @@ mod tests {
             let outcomes = local_networks(3, async |network, _| {
                 let dir = &dirs[network.id];
                 if network.id + refusers >= 5 {
-                    record(dir, "acknowledgement7", &[2; 32]).unwrap();
+                    record(dir, "acknowledgement7", &[2; MESSAGE_LEN]).unwrap();
                 }
                 (
-                    acknowledge(dir, &network, 7, &[1; 32], 4).await,
-                    certified(dir, 7, &[1; 32]),
+                    acknowledge(dir, &network, 7, &[1; MESSAGE_LEN], 4).await,
+                    certified(dir, 7, &[1; MESSAGE_LEN]),
                 )
             });
             let certificate = acknowledged.clone().map(|_| ()).or(uncertified(7));
@@ -838,7 +846,7 @@ mod tests {
     /// each honest operator the message of that operator.
     fn certified_under_equivocation(n: usize, t: usize, q: usize, split: usize) -> Vec<u8> {
         let dirs = temp_dirs(n);
-        let message = |j: usize| [(split >> j & 1) as u8 + 1; 32];
+        let message = |j: usize| [(split >> j & 1) as u8 + 1; MESSAGE_LEN];
         let outcomes = memory_group(&Group::with_shape(n, t), async |network, _| {
             let id = network.id;
             if id == n - 1 {
@@ -896,8 +904,8 @@ mod tests {
         let outcomes = local_networks(2, async |network, _| {
             let (dir, leaf) = (&dirs[network.id], if network.id == 0 { 8 } else { 7 });
             (
-                acknowledge(dir, &network, leaf, &[1; 32], 3).await,
-                certified(dir, leaf, &[1; 32]),
+                acknowledge(dir, &network, leaf, &[1; MESSAGE_LEN], 3).await,
+                certified(dir, leaf, &[1; MESSAGE_LEN]),
             )
         });
         let short = |count| Err(format!("{count} of the 3 needed operators acknowledge"));
@@ -916,7 +924,7 @@ mod tests {
             let server = server(&dirs[network.id], network);
             let acknowledge = |leaf| Session::Acknowledge {
                 leaf,
-                message: vec![3; 32],
+                message: vec![3; MESSAGE_LEN],
             };
             let gap = server.run(1, &acknowledge(2)).await;
             let covered = server.run(2, &acknowledge(1 << 20)).await.map(|_| ());
@@ -939,7 +947,7 @@ mod tests {
             let sign = |leaf| Session::Sign {
                 leaf,
                 quorum: vec![server.id, (server.id + 1) % 3],
-                message: vec![3; 32],
+                message: vec![3; MESSAGE_LEN],
             };
             [
                 sign(3),
@@ -974,7 +982,7 @@ mod tests {
     /// that tree verifies against it.
     fn check_vrf(dir: &std::path::Path, root: &[u8]) {
         let seed = store::read_vrf_seed(dir);
-        let key = lean_vrf::VrfKey::pruned(*seed, 0..64).unwrap();
+        let key = lean_vrf::VrfKey::pruned(*seed, 0..=63).unwrap();
         assert_eq!(key.root().as_slice(), root);
         assert!(lean_vrf::verify_vrf_proof(&key.root(), 5, &key.proof(5).unwrap()));
     }
@@ -997,17 +1005,17 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let pk = reply[..32].to_vec();
-            check_vrf(&server.records, &reply[32..]);
+            let pk = reply[..wots::PUB_KEY_SIZE].to_vec();
+            check_vrf(&server.records, &reply[wots::PUB_KEY_SIZE..]);
             let (_, operator) = Operator::load(&server.records);
             assert_eq!(
-                (pk.len(), &pk[16..]),
+                (pk.len(), &pk[wots::N..]),
                 (lean_xmss::PUB_KEY_SIZE, &operator.public_parameter[..])
             );
             let public_key = lean_xmss::LeanXmssPublicKey::from_bytes(pk.as_slice().try_into().unwrap());
             let mut signatures = vec![];
             for (k, &leaf) in (2..).step_by(2).zip(&leaves) {
-                let message = [leaf as u8 + 1; 32];
+                let message = [leaf as u8 + 1; MESSAGE_LEN];
                 let acknowledge = Session::Acknowledge {
                     leaf,
                     message: message.to_vec(),
@@ -1025,12 +1033,12 @@ mod tests {
                 let signature = lean_xmss::LeanXmssSignature::from_bytes(bytes.as_slice().try_into().unwrap());
                 assert_eq!(signature.leaf_index(), leaf);
                 assert!(lean_xmss::verify(&public_key, &message, &signature));
-                assert!(!lean_xmss::verify(&public_key, &[0; 32], &signature));
+                assert!(!lean_xmss::verify(&public_key, &[0; MESSAGE_LEN], &signature));
                 signatures.push(bytes);
             }
             let again = Session::Acknowledge {
                 leaf: 0,
-                message: vec![9; 32],
+                message: vec![9; MESSAGE_LEN],
             };
             let refused = server.run(20, &again).await.unwrap_err();
             (pk, signatures, refused)
@@ -1068,7 +1076,7 @@ mod tests {
 
     #[test]
     fn a_key_with_4_keys_signs_at_leaf_0_and_refuses_a_second_key_and_a_request_with_no_key() {
-        let (dirs, message, quorum) = (temp_dirs(3), [3; 32], vec![0, 1]);
+        let (dirs, message, quorum) = (temp_dirs(3), [3; MESSAGE_LEN], vec![0, 1]);
         let outcomes = local_networks(2, async |network, _| {
             // The key ceremony makes the directory of the operator.
             let server = server(&dirs[network.id].join("sk"), network);
@@ -1131,7 +1139,7 @@ mod tests {
 
     #[test]
     fn a_session_keeps_its_fields_in_the_announcement() {
-        let (quorum, message) = (vec![0, 2], vec![3; 32]);
+        let (quorum, message) = (vec![0, 2], vec![3; MESSAGE_LEN]);
         let sessions = [
             Session::Keygen {
                 ranges: Ranges::prefix(4096).unwrap(),
@@ -1162,8 +1170,8 @@ mod tests {
         ];
         let bytes = [
             vec![0, 0, 16, 0, 0, 0, 0, 0, 0],
-            [&[2, 9, 0, 0, 0, 2, 0, 2][..], &[3; 32]].concat(),
-            [&[3, 9, 0, 0, 0][..], &[3; 32]].concat(),
+            [&[2, 9, 0, 0, 0, 2, 0, 2][..], &[3; MESSAGE_LEN]].concat(),
+            [&[3, 9, 0, 0, 0][..], &[3; MESSAGE_LEN]].concat(),
             vec![0, 8, 0, 0, 0, 2, 0, 0, 0, 3],
             vec![
                 1, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 64, 3,
@@ -1193,7 +1201,7 @@ mod tests {
             let name = format!("acknowledgement{leaf}");
             let barrier = Barrier::new(2);
             let outcomes: Vec<_> = thread::scope(|s| {
-                let handles: Vec<_> = [[1; 32], [2; 32]]
+                let handles: Vec<_> = [[1; MESSAGE_LEN], [2; MESSAGE_LEN]]
                     .map(|message| {
                         let (dir, name, barrier) = (&*dir, &name, &barrier);
                         s.spawn(move || {
@@ -1205,7 +1213,7 @@ mod tests {
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            let acknowledged: Vec<[u8; 32]> = outcomes.into_iter().flatten().collect();
+            let acknowledged: Vec<[u8; MESSAGE_LEN]> = outcomes.into_iter().flatten().collect();
             assert_eq!(acknowledged.len(), 1);
             for message in acknowledged {
                 assert_eq!(fs::read(dir.join(&name)).unwrap(), message);

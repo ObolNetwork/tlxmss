@@ -119,6 +119,11 @@ enum Command {
         password_file: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = KdfName::Scrypt, help = "The key derivation of the keystore")]
         kdf: KdfName,
+        #[arg(
+            long,
+            help = "The name and version of the leaf layout the key was made for, as the keystore's layout (e.g. gasper-v0)"
+        )]
+        layout: Option<String>,
     },
     #[command(about = "Generates the key and its tree of the given leaves, and prints the public key")]
     Dkg {
@@ -149,7 +154,7 @@ enum Command {
         )]
         threshold: Option<usize>,
     },
-    #[command(about = "Signs a 32-byte message at a leaf and prints the signature")]
+    #[command(about = "Signs a 40-byte message at a leaf and prints the signature")]
     Sign {
         #[arg(long, help = "The admin host:port of an operator")]
         admin: String,
@@ -160,7 +165,10 @@ enum Command {
             help = "An operator of the quorum, once for each of the t operators, the first t operators if not given"
         )]
         quorum: Vec<usize>,
-        #[arg(long, help = "The 32-byte message in hex")]
+        #[arg(
+            long,
+            help = "The 40-byte message in hex (an Ethereum signing root is 32 bytes and 8 zero bytes)"
+        )]
         msg: Hex,
     },
     #[command(about = "Verifies a signature with the unmodified leanXMSS verifier of leanVM")]
@@ -260,14 +268,19 @@ async fn main() {
             cache,
             password_file,
             kdf,
+            layout,
         } => {
             let password = password(password_file.as_deref());
             let kdf = match kdf {
                 KdfName::Scrypt => Kdf::default(),
                 KdfName::Pbkdf2 => Kdf::Pbkdf2 { c: 262_144 },
             };
-            let keystore = signer::export(&sk, &password, kdf, &out, &cache).unwrap_or_else(fail);
-            eprintln!("cache_checksum {}", keystore.cache_checksum);
+            let keystore =
+                signer::export_layout(&sk, &password, kdf, layout.as_deref(), &out, &cache).unwrap_or_else(fail);
+            eprintln!(
+                "cache.sha256 {} cache.size {}",
+                keystore.cache.sha256, keystore.cache.size
+            );
             println!("{}", keystore.pubkey);
         }
         Command::Dkg {
@@ -288,10 +301,10 @@ async fn main() {
                 threshold,
             };
             let reply = request(&admin, session).await;
-            if reply.len() == 64 {
-                eprintln!("vrf_root {}", hex::encode(&reply[32..]));
+            if reply.len() == tlxmss::wots::PUB_KEY_SIZE + lean_vrf::VRF_VALUE_LEN {
+                eprintln!("vrf_root {}", hex::encode(&reply[tlxmss::wots::PUB_KEY_SIZE..]));
             }
-            println!("{}", hex::encode(&reply[..32]))
+            println!("{}", hex::encode(&reply[..tlxmss::wots::PUB_KEY_SIZE]))
         }
         Command::Sign {
             admin,

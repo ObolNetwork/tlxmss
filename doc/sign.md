@@ -4,7 +4,7 @@
 > This is an experimental proof of concept. It has no security audit and no complete security proof. Please do not use it.
 
 > [!NOTE]
-> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM 2af6d8f: one tree of height 32 over WOTS keys of 64 chains, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates ([`dkg.md`](dkg.md) Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
+> This document describes the two-layer leanXMSS of upstream. The code of this fork follows the single-tree leanXMSS of leanVM bindings-v0.24.0-beta.1 (bf2fbc09): one tree of height 32 over WOTS keys of 80 chains of 20-byte values, FIPS 205 compressed addresses in `Th`, a 40-byte public key and message and a 2,264-byte signature, one ceremony over the keys of a few ranges of leaves, such as its first $2^k$ keys, with public surrogates ([`dkg.md`](dkg.md) Section 3.1, Fewer keys), no top keys and no bottom-tree locks, and a tree vote over the rows, the commitments and the root. See the README.
 
 This note gives the signing protocol. It needs no MPC. It uses the threshold PRF of [BBDLN26](https://eprint.iacr.org/2026/2142) and the outputs of the key generation in [`dkg.md`](dkg.md).
 
@@ -149,22 +149,28 @@ The exchange ends as soon as $Q$ operators acknowledge $(e, m)$, and $J$ is then
 2. $P_i$ computes $`\rho_e = \mathsf{Combine}(\{y_j\}_{j \in J})`$, which is $F(A_{\mathrm{rnd}}(e))$.
 3. $P_i$ aborts unless $\rho_e$ matches the commitment.
 ```math
-\mathrm{Th}\big( P,\ A_{\mathrm{rnd}}(e, 1),\ \rho_e \,\Vert\, 0 \big) = c_e
+\mathrm{Th}\big( P,\ A_{\mathrm{com}}(e),\ \rho_e \big) = c_e
 ```
+$A_{\mathrm{com}}(e)$ is the compressed address of type 17 (`wots::ADRS_COMMITMENT`) at key $e$, a type no leanXMSS or
+leanSPHINCS hash uses; the input has the shape of a chain step.
 
 ### 3.3 Grinding, with no message
 
 4. $P_i$ computes the start of the search.
 ```math
-R_0 = \mathrm{Th}\big( P,\ A_{\mathrm{grind}}(e),\ \rho_e \,\Vert\, m \big)
+R_0 = \mathrm{Trunc}_{20}\big( H( P \,\Vert\, A_{\mathrm{grind}}(e) \,\Vert\, \rho_e \,\Vert\, m ) \big)
 ```
-$A_{\mathrm{grind}}(e)$ has its own tweak kind (`TWEAK_GRIND_BASE` = 14), which no leanVM hash uses, so the base is separated from upstream's `first_randomizer` by its address and not only by its payload length.
+$A_{\mathrm{grind}}(e)$ is the compressed address of type 18 (`wots::ADRS_GRIND_BASE`), which no leanVM hash uses, and
+the input has 102 bytes: its address type separates it from every `Th` input of leanXMSS (62, 82 or 1,642 bytes), and
+its length from upstream's `first_randomizer` (116 bytes, which hashes `SK.prf`) and the message digest (124 bytes).
 
-5. $P_i$ takes the first $R$ of $R_0, R_0 + 1, R_0 + 2, \dots$ (mod $2^{128}$) whose digest is a codeword.
+5. $P_i$ takes the first $R$ of $R_0, R_0 + 1, R_0 + 2, \dots$ (big endian, mod $2^{160}$) whose digest is a codeword,
+   with the digest of leanXMSS at bindings-v0.24.0-beta.1, which also hashes the root and the leaf index:
 ```math
-d = \mathrm{Th}\big( P,\ A_{\mathrm{msg}}(e),\ m \,\Vert\, R \big)
+d = H\big( R \,\Vert\, P \,\Vert\, \mathrm{root} \,\Vert\, \mathrm{FRAME} \,\Vert\, m \,\Vert\, \mathrm{BE}_{32}(e) \big)
 ```
-6. The codeword gives the position $p_l < 4$ of each chain $l < 58$. The positions sum to 106.
+6. The codeword gives the position $p_l < 4$ of each chain $l < 58$. The positions sum to 106. (In this fork's single
+   tree, $l < 80$ and the positions sum to 160.)
 
 All signers find the same $R$, because the search is a function of $\rho_e$ and $m$.
 

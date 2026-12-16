@@ -22,11 +22,14 @@ signature, which clients verify exactly as they verify a solo validator's.
 - **Signing needs no MPC.** It uses the [PRAWNS](https://eprint.iacr.org/2026/2142) threshold PRF in two rounds. In a
   consensus-driven client such as charon, the first round rides on the QBFT COMMIT, so a duty costs one exchange after
   agreement.
-- **The consensus-specs `pq` parameters.** Single-tree leanXMSS of height 32 with 64 chains, a 32 B public key and a
-  1,556 B signature, as in leanVM [`2af6d8f`](https://github.com/leanEthereum/leanVM/commit/2af6d8f490ec198bed25d87948c89bd896b87832).
-  Upstream `lean_xmss::verify` and py-lean-pq 0.22 accept every signature.
+- **The consensus-specs `pq-orbit` parameters.** Single-tree 160-bit leanXMSS of height 32: 20-byte values, 80
+  chains, target sum 160, a 40 B public key, a 40 B message and a 2,264 B signature (a 4-byte little-endian leaf index,
+  then 2,260 B), as in leanVM
+  [`bindings-v0.24.0-beta.1`](https://github.com/leanEthereum/leanVM/commit/bf2fbc09607809b6f000755e0a2d435c1005b074)
+  and `pq-orbit` eda0e51e. leanVM 0.24 does not interoperate with 0.23. Upstream `lean_xmss::verify` accepts every
+  signature.
 - **Keys cover only the leaves you use.** A key covers up to 16 ranges of leaves anywhere in the tree; everything else
-  is a public surrogate. The `dv-v1` layout puts a validator's attestations, rare duties and one-offs in ranges of their
+  is a public surrogate. The `gasper-v0` and `orbit-v0` layouts put a validator's attestations, rare duties and one-offs in ranges of their
   own: a ~3-year key is ~2^18.25 leaves (2^18 of them attestations).
 
 ## Status
@@ -34,12 +37,12 @@ signature, which clients verify exactly as they verify a solo validator's.
 | | |
 |---|---|
 | **Cluster shapes** | 2-of-3, 3-of-5, and 3-of-4 (the MPC runs on its own sharing; see [`doc/dkg.md` §4](doc/dkg.md)). 5-of-7 and 5-of-6 are refused for now. |
-| **Keys** | Pruned single-tree keys over up to 16 ranges of leaves (a power-of-two prefix is one range, byte-identical to the earlier keys). A deterministic DV leaf layout, `dv-v1` ([`src/layout.rs`](src/layout.rs)). A VRF seed the operators draw together, so RANDAO needs no threshold round. |
-| **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "tlxmss"`) holds the ~210 B secret. A byte-identical SSZ cache of public rows, ~3.1 KB per leaf, can be recovered from any operator. |
+| **Keys** | Pruned single-tree keys over up to 16 ranges of leaves (a power-of-two prefix is one range). Deterministic DV leaf layouts, `gasper-v0` for `pq` and `orbit-v0` for `pq-orbit` ([`src/layout.rs`](src/layout.rs)), with a devnet lifetime of about 8 weeks. A VRF seed the operators draw together, so RANDAO needs no threshold round. |
+| **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "leanxmss-threshold-prawns-v0"`) holds the 227 B secret (2-of-3, with a VRF seed), the SSZ `ThresholdShare` of the [threshold keystore ERC](vectors/erc/README.md). A byte-identical SSZ cache of public rows, 4,820 B per leaf, can be recovered from any operator. The formats are v0: they change without migration until a key runs on a public devnet, and are versioned from then on. |
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
-| **On-chain registration** | [`demo/prereg.py`](demo/prereg.py) signs the EIP-8483 proof of possession at leaf 0. [`demo/eip8483`](demo/eip8483) runs it against the Hegota registration contract (ethereum/sys-asm#60), which accepts it. |
+| **On-chain registration** | [`demo/prereg.py`](demo/prereg.py) signs the EIP-8483 proof of possession at leaf 0 and writes the registration calldata of ethereum/sys-asm#62 (bc5fa024), which takes the signature as leanVM produces it, little-endian leaf index inside ([`doc/formats.md`](doc/formats.md)). [`demo/eip8483`](demo/eip8483) ran the bindings-v0.23.0 format against sys-asm#60, which accepted it. |
 | **charon spike** | [`examples/charon-spike`](examples/charon-spike): charon's QBFT decides (root, leaf), round-1 shares ride on COMMITs, then one round-2 exchange. 2-of-3 and 3-of-4, with crash and Byzantine tests. |
-| **Measured** | 2-of-3: 883 KB sent per leaf per operator; a $2^{18}$-leaf key (~3 years of attestations) in 38.5 min with three operators on one host. 3-of-4: 1.11 MB per leaf. Signing inside charon's QBFT (3-of-4, emulated per-message delay): ~124 ms at 17.5 ms one-way (35 ms RTT), ~173 ms at 35 ms one-way (70 ms RTT); tens of ms on a LAN. |
+| **Measured** | At bindings-v0.24.0-beta.1 ($N = 20$, $V = 80$): 3-of-4 1.42 MB sent per leaf per operator, 1.11 times bindings-v0.23.0 ($N = 18$, $V = 72$: 2-of-3 1.02 MB, 3-of-4 1.28 MB; 2-of-3 is not re-measured, about 1.13 MB by the ratio $80/72$). A $2^{18}$-leaf key took 38.5 min at 2-of-3 with three operators on one host at $N = 16$, $V = 64$, about 49 min at the new parameters by the same ratios. Signing inside charon's QBFT (measured at bindings-v0.23.0, 3-of-4, emulated per-message delay): ~124 ms at 17.5 ms one-way (35 ms RTT), ~173 ms at 35 ms one-way (70 ms RTT); tens of ms on a LAN. |
 
 ## Cluster security
 
@@ -107,34 +110,35 @@ Or generate a key over several ranges of leaves with `--range FIRST-LAST`, repea
 target/release/tlxmss dkg --admin 127.0.0.1:48360 --range 0-7 --range 16777316-16777323 --range 1073741824-1073741831
 ```
 
-Sign a 32-byte message at a leaf of the key (a leaf in a gap between the ranges, or past them, is refused), which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
+Sign a 40-byte message at a leaf of the key (an Ethereum signing root of 32 bytes and 8 zero bytes, as the `pq-orbit` specs sign it) (a leaf in a gap between the ranges, or past them, is refused), which prints the signature. Each operator records the one message that it acknowledges at a leaf, so a sign command with another message at a used leaf fails.
 
 ```sh
-target/release/tlxmss sign --admin 127.0.0.1:48360 --leaf 0 --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc
+target/release/tlxmss sign --admin 127.0.0.1:48360 --leaf 0 --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc0000000000000000
 ```
 
 Verify the signature with the unmodified verifier of leanVM.
 
 ```sh
-target/release/tlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc --sig <sig>
+target/release/tlxmss verify --pk <pk> --msg 030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc0000000000000000 --sig <sig>
 ```
 
 A signing, with its acknowledgements, fails after `--sign-timeout` seconds ($60$ by default), for example when too many operators are silent. A signer needs $Q = \lfloor (n + t - 1)/2 \rfloor + 1$ acknowledgements of the same message, or `--ack-quorum`: $3$ at 2-of-3, $4$ at 3-of-5 and $4$ at 3-of-4. So up to $n - Q$ silent operators leave signing live, none at 2-of-3 and 3-of-4 by default. The default quorum of a sign request skips the operators that did not acknowledge; an explicit `--quorum` waits for its members.
 
 ### Keystore and public cache
 
-Export the key share of an operator to a keystore and its public cache. The password comes from `TLXMSS_PASSWORD` or from `--password-file` (without its final newline). The command prints the public key, and the SHA-256 of the cache to stderr. The caches of all operators are the same file.
+Export the key share of an operator to a keystore and its public cache. The password comes from `TLXMSS_PASSWORD` or from `--password-file` (without its final newline). The command prints the public key, and the SHA-256 and size of the cache to stderr. `--layout gasper-v0` names the leaf layout the key was made for in the keystore's `layout`. The caches of all operators are the same file.
 
 ```sh
 TLXMSS_PASSWORD=... target/release/tlxmss export --sk keys/p0 --out p0.keystore.json --cache cache.ssz
 ```
 
-- The keystore has the shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md): version `5`, scheme `tlxmss`, a `crypto` section with scrypt ($N = 2^{18}$, `r = 8`, `p = 1`; or `--kdf pbkdf2` with $2^{18}$ rounds of HMAC-SHA-256), a 64-byte decryption key, AES-256-CTR and the SHA-256 checksum.
-- The secret is the `operator` file of the DKG and then the VRF seed ($178 + 32$ B at 2-of-3, $243 + 32$ B at 3-of-4). It never holds the MPC keys of a 3-of-4 ceremony. The clear fields are `pubkey`, `threshold`, `operators`, `index`, `vrf_root` and `vrf_slots` if the key has a VRF tree, `leaves` and `cache_checksum`.
+- The keystore is the one of the threshold keystore ERC (`ethereum/ERCs` `ERCS/erc-0000.md`, test vectors in [`vectors/erc/`](vectors/erc/README.md)), which has the shape of ERC-2335 and [ERC-8519](https://github.com/ethereum/ERCs/blob/master/ERCS/erc-8519.md): version `5`, scheme `leanxmss-threshold-prawns-v0`, a `crypto` section with scrypt ($N = 2^{18}$, `r = 8`, `p = 1`; or `--kdf pbkdf2` with $2^{18}$ rounds of HMAC-SHA-256), a 64-byte decryption key, AES-256-CTR and the SHA-256 checksum.
+- The secret is the ERC's SSZ `ThresholdShare`: `threshold`, `operators`, `index`, `public_parameter`, `term_seeds` in canonical term order, `pair_keys` (zero at `index`) and `vrf_seed` ($193 + 32$ B at 2-of-3, $257 + 32$ B at 3-of-4). It never holds the MPC keys of a 3-of-4 ceremony. The clear fields are `pubkey`, `threshold`, `operators`, `index`, `leaves`, `layout` if known, `vrf` (`{root, slots: {first, last}}`) if the key has a VRF tree, `cache` (`{sha256, size}`) and `context` if set.
+- A load runs the ERC's Loading checks in order ([`KeyShare::from_keystore`](src/signer.rs)): the version and scheme before the KDF; the share against the clear fields; the leaf ranges; the cache (size, SHA-256, header scheme, parameter set, ranges, `P` and root, rebuilt root); the VRF root over `vrf.slots`.
 - `leaves` is the list of the ranges of the key, `[{"first": 0, "last": 7}, {"first": 16777316, "last": 16777323}]`.
 - **The ceremony's staging directory.** The DKG writes the `operator` file, the VRF seed and (until its vote) the MPC keys unencrypted to the directory of the operator. A host that runs the ceremony through the C ABI names it explicitly (`staging_dir` of `tlxmss_dkg_new_ranges`) together with its `output_dir`, and the two must be apart (neither inside the other). Put the staging directory on tmpfs or under encryption, never on storage that is backed up or snapshotted, and wipe it with `tlxmss_dkg_cleanup_staging` after the export or on abandoning the ceremony: it overwrites, syncs and removes each file and reports every failure (`TLXMSS_ERASURE`). A failure to erase the MPC keys after the vote is reported too, not ignored. An overwrite cannot reach copies on a copy-on-write file system, a snapshot or a flash device, which is why the storage requirement comes first.
-- The cache is an SSZ container `{header: Header, keys: List[Key, 2^31]}`. The header is `{ranges: List[Range, 16], public_parameter: Bytes16, root: Bytes16}` with `Range = {first: uint64, last: uint64}`, $8 + 36 + 16 r$ B with the offsets for $r$ ranges. Then come the keys, range by range, each `{rows: Vector[Vector[Bytes16, 3], 64], commitment: Bytes16}` of $3{,}088$ B; the key of a leaf is at its row among the leaves of the ranges. [`src/cache.rs`](src/cache.rs) gives the byte layout. It leaves out the Merkle levels. A load rebuilds them from the chain ends, checks the root against `pubkey` and the SHA-256 against `cache_checksum`, and then reads the rows of a key from the file when it signs.
-- **Earlier formats.** Keystores and caches from before the ranges still load: a keystore whose `leaves` is a count (`"leaves": 16`) reads as the prefix `[0, 15]`, with its 40-byte-header cache, which the loader tells apart by its bytes 4–8 (zero there, a nonzero offset in the new format). The keystore `version` stays $5$, the ERC-8519 version. `export` writes the new formats only; the public key of a prefix key does not change.
+- The cache is an SSZ container `{header: Header, keys: List[Key, 2^31]}`. The header is `{scheme: ByteList[32], parameter_set: ByteList[32], ranges: List[Range, 16], public_parameter: Bytes20, root: Bytes20}` with `Range = {first: uint64, last: uint64}`, the scheme `leanxmss-threshold-prawns-v0` and the parameter set `leanXMSS:h32w4T160` (leanXMSS's signed context): $8 + 98 + 16 r$ B with the offsets for $r$ ranges. A load refuses another scheme or parameter set. Then come the keys, range by range, each `{rows: Vector[Vector[Bytes20, 3], 80], commitment: Bytes20}` of $4{,}820$ B; the key of a leaf is at its row among the leaves of the ranges. [`src/cache.rs`](src/cache.rs) gives the byte layout. It leaves out the Merkle levels. A load rebuilds them from the chain ends, checks the root against `pubkey` and the size and SHA-256 against the keystore's `cache`, and then reads the rows of a key from the file when it signs.
+- **Formats.** The keystore, the cache, the leaf records and the staging files have one format each, v0 ([`doc/formats.md`](doc/formats.md)). Nobody outside this repository ran the earlier formats, so they are not read any more; the formats will be versioned once a key runs on a public devnet. The keystore `version` stays $5$, the ERC-8519 version.
 
 Start an operator from its keystore in place of `--sk`. The leaf records go to `--data-dir`, which must survive restarts: a fresh data dir forgets which roots the operator acknowledged. An operator from a keystore runs no DKG.
 
@@ -155,7 +159,7 @@ let ticket = signer.submit(leaf, signing_root); // or submit_with_quorum(leaf, r
 // Later, on the client's own loop:
 match ticket.poll() {
     None => {} // not done yet
-    Some(Ok(signature)) => {} // 1,556 bytes, checked with lean_xmss::verify
+    Some(Ok(signature)) => {} // 2,264 bytes, checked with lean_xmss::verify
     Some(Err(SignError::Refused(_))) => {} // another root at this leaf, or a bad request
     Some(Err(SignError::Timeout | SignError::Failed(_))) => {} // retry, maybe with another quorum
 }
@@ -167,8 +171,10 @@ A consensus-driven client drives the rounds itself with the stateless steps of [
   - The caller states how it opens the records (`steps::Mode`, `TLXMSS_OPEN_*`), with no default: **provision** once after the ceremony (fresh records, refused if any exist), **resume** on every restart (the record of every range must exist and belong to this share), **recover** when the records are lost or may be stale. Missing records never enable signing: a resume refuses them, and a recovery keeps every range disabled for both rounds, durably, until the caller raises its floor: the leaf of the startup epoch + 2 for attestations, the accepted recovery cursor for a counter class. Any restore of the records from a backup goes through recover, since a byte-identical old record cannot be told from a current one.
   - Each record's header names the group public key, the operator index and the range, checked on every open, so the records of another validator or operator are refused even for an equal range. Round 2 writes and syncs the record before it releases a part; round 1 checks the same guard without I/O.
   - The signer owns the single-writer rule: an exclusive lock on `leafguard.lock` in the records directory, held while the signer lives.
+  - Records are to move between signers as [EIP-8559](https://github.com/ethereum/EIPs/pull/12926) files (planned, `export_8559` and `import_8559`): used leaf ranges without per-leaf roots; an import is a union and leaves the signer at recovery level 1 ([`doc/formats.md`](doc/formats.md)).
   - The C handles are safe to free while other threads call them: the free waits for the calls in flight, and a later call fails with `TLXMSS_INVALID`. Passwords cross the ABI as byte buffers that the caller wipes.
-- **`steps::Combiner`** (`tlxmss_combiner_open_pinned`): pinned to the key's fields in the operator-signed cluster lock (public key, cache SHA-256, t, n, leaves); public data only, from the public cache and the clear fields of a keystore (`pubkey`, `threshold`, `operators`, `leaves`, `cache_checksum`). It takes no password and never reads `crypto`, so a keystore with `crypto` removed works as well. It checks ρ against `c_e`, combines the parts of both rounds of any quorum and verifies the signature, with the same results as a signer's own combine. A DV client that sits between validator clients and their peers combines with it and holds no key material.
+  - **Without the cache** (`Signer::open_proved`, `tlxmss_signer_open_proved`): a signer that never holds the public cache, pinned to the cache's SSZ `hash_tree_root` in the lock. It takes each leaf's commitment with a proof against that root (`tlxmss_signer_add_proof`, 530 B for an eight-week key, 658 B for three years), only for leaves it asked for, and releases no round-2 part before it holds one (`TLXMSS_NO_COMMITMENT`). See `doc/formats.md`.
+- **`steps::Combiner`** (`tlxmss_combiner_open_pinned`): pinned to the key's fields in the operator-signed cluster lock (public key, cache SHA-256 and root, t, n, leaves), and serves each leaf's commitment proof (`tlxmss_combiner_commitment_proof`) from a retained tree; public data only, from the public cache and the clear fields of a keystore (`pubkey`, `threshold`, `operators`, `leaves`, `cache`). It takes no password and never reads `crypto`, so a keystore with `crypto` removed works as well. It checks ρ against `c_e`, combines the parts of both rounds of any quorum and verifies the signature, with the same results as a signer's own combine. A DV client that sits between validator clients and their peers combines with it and holds no key material.
 
 ```rust
 let combiner = Combiner::open(&public_json, &cache)?; // a keystore, or one without `crypto`
@@ -176,33 +182,51 @@ let rho = combiner.combine_round1(leaf, &quorum, &round1_parts)?; // checked aga
 let signature = combiner.combine_round2(leaf, &root, &quorum, &rho, &round2_parts)?; // verified
 ```
 
-### Leaf layout of a distributed validator
+### Leaf layouts of a distributed validator
 
-[`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically, under the id `dv-v1` (the numbers may change in a later version). Each leaf signs once, so all operators must use the same layout, parameters and inputs.
+[`src/layout.rs`](src/layout.rs) places the duties of a validator on leaves, deterministically. A layout is named and versioned: `gasper-v0` for the consensus-specs `pq` branch, `orbit-v0` for `pq-orbit` (the numbers may change in a later version). Each leaf signs once, so all operators must use the same layout, parameters and inputs.
 
-| Leaves | Use | Allocation |
-|---|---|---|
-| $0$ | the proof of possession (EIP-8483) | fixed |
-| $1$ to $2^8 - 1$ | reserved one-offs: preregistration, exits | fixed |
-| $A = 2^{24}$ onwards | the attestation of epoch $e$ at $A + (e - e_0)$ | by epoch |
-| $2^{30}$, $2^{16}$ leaves | class 0, proposer: block and payload envelope | planned |
-| $2^{30} + 2^{16}$ | class 1, proposer preferences | just in time |
-| $2^{30} + 2 \cdot 2^{16}$ | class 2, PTC attestations | planned |
-| $2^{30} + 3 \cdot 2^{16}$ | class 3, aggregates | planned |
+| Leaves | `gasper-v0` | `orbit-v0` | Allocation |
+|---|---|---|---|
+| $0$ | the proof of possession (EIP-8483) | the same | fixed |
+| $1$ | the withdrawal-credentials preregistration (EIP-8205) | the same | fixed |
+| $2$ | the voluntary exit | the same | fixed |
+| $3$ onwards | spare one-offs to $2^8 - 1$ | spare one-offs to $2^4 - 1$ | re-bind only |
+| $A = 2^{24}$ onwards | the attestation of epoch $e$ at $A + (e - e_0)$ | core: the same; orbit: none | by epoch |
+| $2^{30}$, $2^{16}$ leaves | class 0, proposer: block and payload envelope | the same | planned |
+| $2^{30} + 2^{16}$ | class 1, proposer preferences | the same | just in time |
+| $2^{30} + 2 \cdot 2^{16}$ | class 2, PTC attestations | the same | planned |
+| $2^{30} + 3 \cdot 2^{16}$ | class 3, aggregates | none: pq-orbit has no aggregation | planned |
+| $2^{30} + 4 \cdot 2^{16}$ | none | class 4, orbit attestations | planned |
 
+- `Layout::gasper_v0(anchor, lifetime)` and `Layout::orbit_v0(anchor, role, lifetime)` build them. The specs verify a signature at any leaf; the one-offs have fixed leaves (`OneOff`, `Layout::one_off_leaf`), a rule of the layout.
+- **One-offs.** The proof of possession (leaf 0) and the exit (leaf 2) are canonical messages: a re-sign is idempotent and the leaf guard refuses another message. The preregistration (leaf 1) binds the XMSS key, the withdrawal credentials and the VRF root for 8,192 epochs, and is signed once: at leaf 1 for a key with no binding, again only for the identical binding; a different binding is refused once leaf 1 holds one. A re-bind at a spare leaf, 3 to 15, needs the explicit flag (`Signer::one_off_shares` with `OneOffRequest::Rebind`), is kept in the one-off record and warns that the earlier binding stays valid: whoever holds it can submit it, and resubmit it after it expires, so a re-bind only helps if that binding was never published. For a key whose keystore names a layout, the generic round 2, the C ABI and the networked signer refuse every spare leaf (`KeyShare::check_spare`); the flag is in the Rust API only for now. A tool also refuses a preregistration when the chain shows one, a pending deposit or a validator for the key. Sign one-offs from the same records every time; [`doc/formats.md`](doc/formats.md) has the one-off record.
+- **orbit-v0 roles.** Every orbit-v0 key, `Role::Core` or `Role::Orbit`, has the epoch-indexed attestation window of gasper-v0, and a validator signs an epoch's leaf only when it is selected to attest, so promotions and demotions between the core and the orbit need nothing else. The counted attestation class `RareClass::Attestation` (class 4) stays available but is off by default (`with_classes` or `with_class_leaves` enables it). PTC has its own default size, `default_ptc_leaves(lifetime)` (the next power of two of $\lceil L/8 \rceil$: 2,048 for the devnet lifetime), since pq-orbit caps the attesters of an epoch.
 - $e_0$, `anchor_epoch`, is the epoch of the fork that brings post-quantum keys. It is a parameter: no epoch is set yet, and every cluster of a network must pass the same one. An epoch before it has no leaf.
-- `Layout::key_ranges(start, lifetime)` gives the ranges of a key: the 256 reserved leaves, the attestation leaves of its epochs, and the first `class_leaves` leaves of the region of each class of the key (default $2^{14}$, at most $2^{16}$, a power of two). `Layout::with_classes` can omit a class, such as the aggregate class on a devnet without aggregation; its duties are then refused. The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once.
-- **Rare duties** take the next leaf of their class from a counter: `2^30 + k·2^16 + counter`. The counter only grows; a leaf taken by a duty that then failed is skipped, never reused. The operators must agree on the counters.
-  - A **planned** class has duties that the beacon state assigns ahead (proposer lookahead, PTC seats, aggregator selection). `Layout::plan(counters, duties)` gives the leaves of the set of duties of a planning period, sorted by slot and kind, so the same set gives the same leaves.
+- `Layout::key_ranges(start, lifetime)` gives the ranges of a key: the one-offs, its attestation leaves, and the first `class_leaves` leaves of the region of each other class of the key, a power of two up to $2^{16}$. The default, `default_class_leaves(lifetime)`, scales with the lifetime: the next power of two of $\lceil L \cdot 2^{14} / 246{,}544 \rceil$, from $2^8$ to $2^{16}$, so $2^{14}$ for 3 years and 1,024 for the 8-week devnet lifetime. `layout.with_classes(class_leaves, classes)` sets the classes of the key, each at `class_leaves`, and omits the others, whose duties are then refused; `layout.with_class_leaves(class, leaves)` sizes one class. The caller derives `start` from the cluster definition, for example its hashed timestamp, so that keys do not all expire at once. `MAINNET_LIFETIME_EPOCHS` (246,544, about 3 years) and `DEVNET_LIFETIME_EPOCHS` (12,600, about 8 weeks) are the usual lifetimes.
+- **Rare duties** take the next leaf of their class from a counter: `base + counter`. The counter only grows; a leaf taken by a duty that then failed is skipped, never reused. The operators must agree on the counters.
+  - A **planned** class has duties that the beacon state assigns ahead (proposer lookahead, PTC seats, aggregator selection, the orbit). `Layout::plan(counters, duties)` gives the leaves of the set of duties of a planning period, sorted by slot and kind, so the same set gives the same leaves.
   - A **just-in-time** class (proposer preferences) has duties not assigned ahead. `Layout::allocate(counters, duties)` gives their leaves in the signing order that charon's QBFT fixes.
   - `plan` refuses a just-in-time duty and `allocate` refuses a planned one. A class that runs out refuses its duty, and the key must be rotated first.
-- **Sizing.** For $N$ validators and $L$ epochs, a validator expects about $2 \cdot 32 L / N$ proposer leaves and about $32 L / N$ preferences, $512 \cdot 32 L / N$ PTC leaves and $32768\, L / N$ aggregates (16 aggregators per committee). For 3 years at $N = 10^6$ that is about 16, 8, 4,040 and 8,080 leaves: $2^{14}$ per class covers twice the largest, down to about 500,000 validators (250,000 for PTC). Fewer validators after consolidation mean more rare duties each, so choose `class_leaves` for the expected count.
-- **Cost.** A 3-year key (246,544 epochs) with all four classes has $256 + 246{,}544 + 4 \times 16{,}384 = 312{,}336$ leaves, about $2^{18.25}$: 1.27 times an attestation-only key.
+  - The leaf guard keeps a window of 64 leaves per range, so planned duties of a class, orbit attestations among them, may complete out of order within 64 duties; the recovery fence of a counter class is its accepted counter.
+- **Sizing.** For $N$ validators and $L$ epochs, a validator expects about $2 \cdot 32 L / N$ proposer leaves and about $32 L / N$ preferences, $512 \cdot 32 L / N$ PTC leaves and $32768\, L / N$ aggregates (16 aggregators per committee). For 3 years at $N = 10^6$ that is about 16, 8, 4,040 and 8,080 leaves: $2^{14}$ per class covers twice the largest, down to about 500,000 validators (250,000 for PTC). The counts are linear in $L$, hence the scaled default. Fewer validators after consolidation, or a small devnet, mean more rare duties each, so choose `class_leaves` for the expected count.
+- **Cost.** A 3-year gasper-v0 key (246,544 epochs) with all four classes has $256 + 246{,}544 + 4 \times 16{,}384 = 312{,}336$ leaves, about $2^{18.25}$: 1.27 times an attestation-only key. An 8-week key has $256 + 12{,}600 + 4 \times 1{,}024 = 16{,}952$ at its default class size (78,392 at $2^{14}$ per class): about 24.1 GB sent per operator at 3-of-4 (1.42 MB per leaf), against about 112 GB. An 8-week orbit-v0 key has 16,712 leaves, about 23.8 GB, and an 80.6 MB cache.
 - Aggregator selection must come from the VRF, not a leaf. Sync-committee messages need a class of their own if the fork keeps that committee.
 
 ## Benchmark
 
 ### DKG of the single tree
+
+At leanVM bindings-v0.24.0-beta.1 ($N = 20$, $V = 80$), `bench/run.py --t 3 --n 4 --leaves 256 --concurrency 4` on the host below (collector mode, batches of 128 chains, run at `nice -n 19`), against the same run at bindings-v0.23.0 ($N = 18$, $V = 72$) and at $N = 16$, $V = 64$:
+
+| Group | Rounds per batch (chains / commitments) | Sent per leaf per operator (min / mean / max) | At $N = 18$, $V = 72$ | Ratio | Signatures |
+| --- | --- | ---: | ---: | ---: | --- |
+| 3-of-4 | $199$ / $101$ | $1{,}420{,}637$ / $1{,}423{,}845$ / $1{,}427{,}053$ B | $1{,}280{,}614$ B | $1.112$ | 4 of 4 pass `verify` |
+| 2-of-3 (bindings-v0.23.0) | $198$ / $100$ | $1{,}015{,}593$ B | $883{,}199$ B at $N = 16$ | $1.15$ | 4 of 4 pass `verify` |
+
+A chain step hashes `P || ADRSc || y` (62 bytes, one block). `P || ADRSc` is 42 bytes, so `y` starts two bytes into lane 5 and still spans three lanes (5 to 7): each part of a sharing shifts its value into them, a linear step, and a hash takes $36{,}992$ AND gates with two secret inputs, as at $N = 18$. A key has 80 chains (72 before) and 9 output lanes a chain; the rounds do not change. The model of [`doc/dkg.md`](doc/dkg.md) 4.6 gives $1{,}419{,}008$ B at 3-of-4, $0.34\%$ below the measured mean; the rest is mostly the multiplication check, whose field is now leanVM's `F192` (upstream dropped `F128`), 1.5 times the check's bytes. A key of $2^{18}$ leaves sends about $373$ GB per operator at 3-of-4 and about $296$ GB at 2-of-3.
+
+The table below is of the earlier parameters ($N = 16$, $V = 64$, leanVM 2af6d8f).
 
 A run of `dkg --leaves 1024` with all operators on one host (12 vCPUs, 31 GiB, shared by all operators), in the default collector mode with batches of $128$ chains. A key of $2^{10}$ leaves has $65{,}536$ chains of length $4$. The wall time is that of the `dkg` command, which includes the seed generation. The bytes and the peak RSS are of the tree ceremony, as the serve logs print them.
 
@@ -251,16 +275,16 @@ A quorum of $t$ operators signs in $2$ rounds with no MPC, as [`doc/sign.md`](do
 1. Each signer sends its part of $F(A_{\mathrm{rnd}}(e))$ to the other signers. Then each signer grinds the randomizer and finds the codeword.
 2. Each signer sends its part of $F(x_p)$ for each chain with a codeword digit below $3$. Then each signer unmasks the chain values.
 
-A part has $16$ B. Let $k$ be the number of chains with a digit below $3$. The $64$ digits sum to $133$, so $20 \le k \le 59$, and $k \approx 35.2$ on average over the codewords.
+A part has $20$ B. Let $k$ be the number of chains with a digit below $3$. The $80$ digits sum to $160$, so $27 \le k \le 80$, and $k \approx 46.4$ on average over the codewords.
 
-| Round          | Bytes from one signer to each other signer     | At $k = 35$ | At $k = 59$ |
+| Round          | Bytes from one signer to each other signer     | At $k = 46$ | At $k = 80$ |
 | -------------- | ---------------------------------------------- | ----------- | ----------- |
-| Agreement      | $36$, also to the operators outside the quorum | $36$ B      | $36$ B      |
-| 1              | $16$                                           | $16$ B      | $16$ B      |
-| 2              | $16 k$                                         | $560$ B     | $944$ B     |
-| Rounds 1 and 2 | $16 (k + 1)$                                   | $576$ B     | $960$ B     |
+| Agreement      | $44$, also to the operators outside the quorum | $44$ B      | $44$ B      |
+| 1              | $20$                                           | $20$ B      | $20$ B      |
+| 2              | $20 k$                                         | $920$ B     | $1{,}600$ B |
+| Rounds 1 and 2 | $20 (k + 1)$                                   | $940$ B     | $1{,}620$ B |
 
-The signature has $1{,}556$ B: the leaf index, the randomizer, $64$ chain values and $32$ path nodes. In the local runs above, a `sign` command took $27$–$98$ ms.
+The signature has $2{,}264$ B: the leaf index (4 B, little-endian), the randomizer, $80$ chain values and $32$ path nodes, of $20$ B each but the leaf index. In the local runs above (bindings-v0.23.0), a `sign` command took $27$–$98$ ms; the bench above signs in about 71 ms (median, 3-of-4, one host).
 
 ## Credits and licence
 

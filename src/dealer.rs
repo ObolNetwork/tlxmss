@@ -11,7 +11,7 @@ use crate::dkg::mpc::MpcGroup;
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Key, Operator, prf};
 use crate::ranges::Ranges;
-use crate::wots::{self, Digest, MAX_KEYS, V, prf_address, randomizer_address, xor};
+use crate::wots::{self, Digest, MAX_KEYS, PrfInput, V, prf_address, randomizer_address, xor};
 
 /// The WOTS key generation for the one-time keys `keys`, in the clear from the seeds of all terms. It gives the
 /// leaves, the rows of `cpk` and the commitments that a ceremony opens.
@@ -20,7 +20,7 @@ pub fn keygen_wots(
     public_parameter: Digest,
     keys: &[u32],
 ) -> (Vec<Digest>, Vec<ChainRow>, Vec<Digest>) {
-    let f = |x: Digest| prf(all_seeds, x);
+    let f = |x: PrfInput| prf(all_seeds, x);
     let cpk: Vec<ChainRow> = keys
         .iter()
         .flat_map(|&e| (0..V).map(move |chain| (e, chain)))
@@ -35,11 +35,11 @@ pub fn keygen_wots(
     let leaves = cpk
         .chunks(V)
         .zip(keys)
-        .map(|(cpk, &e)| wots::wots_leaf_hash(&public_parameter, e, &from_fn(|chain| cpk[chain][2])))
+        .map(|(cpk, &e)| wots::wots_pk(&public_parameter, e, &from_fn(|chain| cpk[chain][2])))
         .collect();
     let commitments = keys
         .iter()
-        .map(|&e| wots::commitment(&public_parameter, e, f(randomizer_address(e, 0))))
+        .map(|&e| wots::commitment(&public_parameter, e, f(randomizer_address(e))))
         .collect();
     (leaves, cpk, commitments)
 }
@@ -134,7 +134,7 @@ mod tests {
     /// `keygen` deals the first `leaves` keys to 3 operators. The quorum of operators 1 and 2 signs at `leaf` from the
     /// files, in two requests that give one signature. It returns the count of the keys of the tree.
     fn a_quorum_signs(leaves: u32, leaf: u32) -> usize {
-        let (dirs, message, quorum) = (temp_dirs(3), [3; 32], [1, 2]);
+        let (dirs, message, quorum) = (temp_dirs(3), [3; wots::MESSAGE_LEN], [1, 2]);
         keygen(&dirs, leaves, &mut StdRng::from_os_rng());
         let verifies = local_networks(2, async |network, _| {
             let dir = &dirs[network.id];

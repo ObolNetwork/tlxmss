@@ -17,14 +17,16 @@ use tokio::runtime::{self, Runtime};
 use tokio::time;
 use zeroize::Zeroizing;
 
-use crate::cache::{self, Cache};
-use crate::keystore::{Kdf, Keystore, Public, Secret};
+use sha2::{Digest as _, Sha256};
+
+use crate::cache::{self, Cache, Proved};
+use crate::keystore::{CacheId, Kdf, Keystore, Leaves, Public, Share, Vrf};
 use crate::node::net::Network;
 use crate::node::serve::{self, Server, Session};
 use crate::node::store::{self, Tree};
 use crate::prawns::{ChainRow, Group, Operator};
 use crate::ranges::Ranges;
-use crate::wots::Digest;
+use crate::wots::{self, Digest, Message, PublicKey};
 
 /// The public rows, commitments and Merkle nodes of the keys, which all operators hold alike.
 pub(crate) enum PublicTree {
@@ -32,6 +34,9 @@ pub(crate) enum PublicTree {
     File(Tree),
     /// The SSZ cache that a keystore names.
     Cache(Cache),
+    /// No cache: the commitments whose proofs verified against the pinned `hash_tree_root`. It has no rows and no
+    /// Merkle levels, so it signs but does not combine round 2.
+    Proved(Proved),
 }
 
 /// The methods that take a leaf need one that the key covers, [`KeyShare::covers`].
@@ -40,38 +45,105 @@ impl PublicTree {
         match self {
             PublicTree::File(tree) => &tree.ranges,
             PublicTree::Cache(cache) => &cache.ranges,
+            PublicTree::Proved(proved) => &proved.ranges,
         }
     }
 
+    /// Whether it holds the rows and the Merkle levels that combining round 2 needs.
+    pub(crate) fn has_rows(&self) -> bool {
+        !matches!(self, PublicTree::Proved(_))
+    }
+
+    /// The rows of a key; only a tree with rows ([`PublicTree::has_rows`]).
     pub(crate) fn cpk(&self, leaf: u32) -> Vec<ChainRow> {
         match self {
             PublicTree::File(tree) => tree.cpk(leaf),
             PublicTree::Cache(cache) => cache.cpk(leaf),
+            PublicTree::Proved(_) => panic!("a signer without a cache has no rows"),
         }
     }
 
-    pub(crate) fn commitment(&self, leaf: u32) -> Digest {
+    /// The commitment `c_e` of `leaf`: from the authenticated scan, or, without a cache, from a verified proof if one
+    /// was taken.
+    pub(crate) fn commitment(&self, leaf: u32) -> Option<Digest> {
         match self {
-            PublicTree::File(tree) => tree.commitment(leaf),
-            PublicTree::Cache(cache) => cache.commitment(leaf),
+            PublicTree::File(tree) => Some(tree.commitment(leaf)),
+            PublicTree::Cache(cache) => Some(cache.commitment(leaf)),
+            PublicTree::Proved(proved) => proved.commitment(leaf),
         }
     }
 
+    /// The authentication path of a key; only a tree with rows ([`PublicTree::has_rows`]).
     pub(crate) fn path(&self, leaf: u32) -> Vec<u8> {
         match self {
             PublicTree::File(tree) => tree.path(leaf),
             PublicTree::Cache(cache) => cache.path(leaf),
+            PublicTree::Proved(_) => panic!("a signer without a cache has no Merkle levels"),
         }
     }
+
+    /// The SSZ `hash_tree_root` of the cache: computed by the open, or pinned. The files of the ceremony have none.
+    pub(crate) fn cache_root(&self) -> Option<[u8; 32]> {
+        match self {
+            PublicTree::File(_) => None,
+            PublicTree::Cache(cache) => Some(cache.hash_tree_root()),
+            PublicTree::Proved(proved) => Some(proved.root()),
+        }
+    }
+}
+
+/// The domain of the signer-input digest, versioned.
+const SIGNER_INPUTS: &[u8] = b"tlxmss-signer-inputs-v0";
+
+/// The commitment scheme that a signer-input digest names: the SSZ `hash_tree_root` of the ERC's `Cache` with
+/// commitment proofs of [`crate::cache::CommitmentProof`], version 0.
+const PROOF_SCHEME: &[u8] = b"ssz-cache-commitment-v0";
+
+/// The digest of the inputs that fix what a signer opens at a leaf, which a leaf guard pins across every reopen: the
+/// commitment scheme and the cache's `hash_tree_root` (which fix every commitment), the cache's SHA-256 and size
+/// (its identity), the leaves and the layout name, and the version of the randomizer search. A signer that reads the
+/// cache and one that takes proofs give the same digest for the same key: both use the commitments of that root, so
+/// their records are interchangeable.
+pub(crate) fn signer_inputs(root: &[u8; 32], cache: &CacheId, ranges: &Ranges, layout: Option<&str>) -> [u8; 32] {
+    signer_inputs_with(root, cache, ranges, layout, wots::GRIND_VERSION)
+}
+
+/// [`signer_inputs`] under the search version `grind`.
+pub(crate) fn signer_inputs_with(
+    root: &[u8; 32],
+    cache: &CacheId,
+    ranges: &Ranges,
+    layout: Option<&str>,
+    grind: u32,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u32).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(SIGNER_INPUTS);
+    field(PROOF_SCHEME);
+    field(root);
+    field(&cache.sha256);
+    field(&cache.size.to_le_bytes());
+    field(&ranges.bytes());
+    field(layout.unwrap_or("").as_bytes());
+    field(&grind.to_le_bytes());
+    hash.finalize().into()
 }
 
 /// The signing setup of one operator: its secret share, the group public key and the public tree.
 pub struct KeyShare {
     pub(crate) group: Group,
     pub(crate) operator: Operator,
-    public_key: [u8; 32],
+    public_key: PublicKey,
     vrf_seed: Option<Zeroizing<[u8; 32]>>,
     pub(crate) tree: PublicTree,
+    /// The digest that the leaf guard binds its records to: [`signer_inputs`] for a keystore, the commitments of the
+    /// files of the ceremony for a `prawns` directory.
+    pub(crate) inputs: [u8; 32],
+    /// The name of the leaf layout of a keystore, if it names one.
+    pub(crate) layout: Option<String>,
 }
 
 impl KeyShare {
@@ -81,75 +153,128 @@ impl KeyShare {
             return Err(format!("{} holds no key, run dkg first", dir.display()));
         }
         let (group, operator) = Operator::load(dir);
-        let public_key: [u8; 32] = store::read_pk(dir)
+        let public_key: PublicKey = store::read_pk(dir)
             .try_into()
-            .map_err(|_| "the public key is not 32 bytes")?;
-        if public_key[16..] != operator.public_parameter {
+            .map_err(|_| "the public key is not 40 bytes")?;
+        if wots::pk_parameter(&public_key) != operator.public_parameter {
             return Err("the public key and the key share have different P".into());
         }
+        let tree = Tree::open(dir);
         Ok(KeyShare {
             group,
             operator,
             public_key,
             vrf_seed: store::try_read_vrf_seed(dir),
-            tree: PublicTree::File(Tree::open(dir)),
+            inputs: tree.commitments_sha256(),
+            tree: PublicTree::File(tree),
+            layout: None,
         })
     }
 
-    /// The key share of a keystore, with its cache.
+    /// The key share of a keystore, with its cache, after the checks of the ERC's Loading section in its order:
     ///
-    /// - The secret must agree with the clear fields: the threshold, the count of operators, the operator number and
-    ///   `P`. The VRF seed must give the VRF root.
-    /// - The SHA-256 of the cache must be the checksum of the keystore, and its chain ends must give the root of the
-    ///   public key. This reads the cache once.
+    /// 1. the version and the scheme, before the KDF ([`Keystore::decrypt`]);
+    /// 2. the decrypted share against the clear fields ([`Public::check_share`]);
+    /// 3. the leaf ranges ([`crate::keystore::Leaves::ranges`]);
+    /// 4. the cache: its size and SHA-256, the scheme, parameter set, ranges, `P` and root of its header, and the root
+    ///    that its chain ends rebuild ([`Cache::open`], which reads it once);
+    /// 5. the VRF root, recomputed from the VRF seed over `vrf.slots` ([`Public::check_vrf`]).
+    ///
+    /// It refuses a shape that the DKG of tlxmss does not support.
     pub fn from_keystore(keystore: &Keystore, password: &str, cache: &Path) -> Result<KeyShare, String> {
+        KeyShare::from_keystore_rooted(keystore, password, cache, None)
+    }
+
+    /// [`KeyShare::from_keystore`], with the cache's `hash_tree_root` pinned from the signed lock, if any: the cache
+    /// must give it, whatever the keystore says.
+    pub(crate) fn from_keystore_rooted(
+        keystore: &Keystore,
+        password: &str,
+        cache: &Path,
+        root: Option<[u8; 32]>,
+    ) -> Result<KeyShare, String> {
+        keystore.check_version_scheme()?;
         let public = keystore.public()?;
-        let secret = keystore.decrypt(password)?;
-        let (group, operator) = Operator::from_bytes(&secret.operator)?;
-        let clear = (public.threshold, public.operators, public.index, &public.pubkey[16..]);
-        let held = (
-            group.t as u32,
-            group.n as u32,
-            operator.id as u32,
-            &operator.public_parameter[..],
-        );
-        if clear != held {
-            return Err("the secret of the keystore does not match its threshold, operators, index or pubkey".into());
-        }
-        match (public.vrf, secret.vrf_seed) {
-            (Some((slots, root)), Some(seed)) => {
-                let key = lean_vrf::VrfKey::pruned(seed, 0..slots).ok_or("the VRF slots are not valid")?;
-                if key.root() != root {
-                    return Err("the VRF seed does not give the vrf_root of the keystore".into());
-                }
-            }
-            (Some(_), None) => return Err("the keystore has a vrf_root and no VRF seed".into()),
-            (None, _) => {}
-        }
-        let cache = Cache::open(cache, &public.pubkey, &public.cache_checksum)?;
-        if cache.ranges != public.leaves {
-            return Err(format!(
-                "the cache has the leaves {}, the keystore {}",
-                cache.ranges, public.leaves
-            ));
-        }
+        let share = keystore.decrypt(password)?;
+        public.check_share(&share)?;
+        let leaves = public.leaves.ranges()?;
+        let id = CacheId {
+            hash_tree_root: root.or(public.cache.hash_tree_root),
+            ..public.cache
+        };
+        let cache = Cache::open(cache, &public.pubkey, &id, &leaves)?;
+        public.check_vrf(&share)?;
+        let (group, operator) = share.operator()?;
         Ok(KeyShare {
             group,
             operator,
             public_key: public.pubkey,
-            vrf_seed: secret.vrf_seed.map(Zeroizing::new),
+            vrf_seed: share.vrf_seed.map(Zeroizing::new),
+            inputs: signer_inputs(
+                &cache.hash_tree_root(),
+                &public.cache,
+                &leaves,
+                public.layout.as_deref(),
+            ),
             tree: PublicTree::Cache(cache),
+            layout: public.layout.clone(),
+        })
+    }
+
+    /// The key share of a keystore without its cache, for a signer that takes each commitment with a proof against
+    /// `root`, the cache's `hash_tree_root` pinned from the operator-signed lock. It runs the ERC's Loading but for the
+    /// cache (steps 1 to 3 and the VRF root), and in place of the cache check it requires the keystore's
+    /// `cache.hash_tree_root` to be `root`: a keystore without it does not support proofs. That the cache of that root
+    /// holds the rows and the commitments of this key is what the ceremony's full check showed; a proof shows only that
+    /// a commitment is in it.
+    pub(crate) fn from_keystore_proved(
+        keystore: &Keystore,
+        password: &str,
+        root: [u8; 32],
+    ) -> Result<KeyShare, String> {
+        keystore.check_version_scheme()?;
+        let public = keystore.public()?;
+        match public.cache.hash_tree_root {
+            None => {
+                return Err(
+                    "the keystore has no cache.hash_tree_root, so this key does not support commitment proofs: \
+                     open it with its cache"
+                        .into(),
+                );
+            }
+            Some(held) if held != root => {
+                return Err("the keystore cache.hash_tree_root differs from the pinned one".into());
+            }
+            Some(_) => {}
+        }
+        let share = keystore.decrypt(password)?;
+        public.check_share(&share)?;
+        let leaves = public.leaves.ranges()?;
+        public.check_vrf(&share)?;
+        let (group, operator) = share.operator()?;
+        Ok(KeyShare {
+            group,
+            operator,
+            public_key: public.pubkey,
+            vrf_seed: share.vrf_seed.map(Zeroizing::new),
+            inputs: signer_inputs(&root, &public.cache, &leaves, public.layout.as_deref()),
+            tree: PublicTree::Proved(Proved::new(&public.pubkey, leaves, root)),
+            layout: public.layout.clone(),
         })
     }
 
     /// The group public key `root || P`, which `lean_xmss::verify` takes.
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> PublicKey {
         self.public_key
     }
 
     /// The operator number, its rank among the operators.
     pub fn id(&self) -> usize {
         self.operator.id
+    }
+
+    pub fn layout(&self) -> Option<&str> {
+        self.layout.as_deref()
     }
 
     pub fn threshold(&self) -> usize {
@@ -176,6 +301,19 @@ impl KeyShare {
         self.tree.ranges().contains(leaf)
     }
 
+    /// Refuses a spare one-off leaf (3 up to the end of the one-off region) of a key whose keystore names a layout:
+    /// only an explicit re-bind of the preregistration signs there ([`crate::steps::Signer::one_off_shares`]). The
+    /// steps, the C ABI and the networked signer all check it.
+    pub fn check_spare(&self, leaf: u32) -> Result<(), String> {
+        let end = self.layout().and_then(crate::layout::one_off_end_of);
+        match end.is_some_and(|end| (crate::layout::FIRST_SPARE_LEAF..end).contains(&leaf)) {
+            true => Err(format!(
+                "leaf {leaf} is a spare one-off leaf: only an explicit re-bind of the preregistration signs there"
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// The VRF seed that all operators know, if the key has one.
     pub fn vrf_seed(&self) -> Option<&[u8; 32]> {
         self.vrf_seed.as_deref()
@@ -185,27 +323,55 @@ impl KeyShare {
 /// Writes the keystore of the key share in the `prawns` folder of `dir` to `keystore`, and its cache to `cache`. Both
 /// files must be new.
 pub fn export(dir: &Path, password: &str, kdf: Kdf, keystore: &Path, cache: &Path) -> Result<Keystore, String> {
+    export_layout(dir, password, kdf, None, keystore, cache)
+}
+
+/// [`export`], with the name and version of the leaf layout the key was made for, if known, as the keystore's
+/// `layout`.
+pub fn export_layout(
+    dir: &Path,
+    password: &str,
+    kdf: Kdf,
+    layout: Option<&str>,
+    keystore: &Path,
+    cache: &Path,
+) -> Result<Keystore, String> {
+    let (public, share) = export_parts(dir, layout, cache)?;
+    let written = Keystore::new(&share, &public, password, kdf);
+    written.write(keystore)?;
+    Ok(written)
+}
+
+/// The clear fields and the share of the key in the `prawns` folder of `dir`, after it writes the cache to the new file
+/// `cache`.
+pub(crate) fn export_parts(dir: &Path, layout: Option<&str>, cache: &Path) -> Result<(Public, Share), String> {
     let key = KeyShare::from_prawns(dir)?;
     let PublicTree::File(tree) = &key.tree else {
         unreachable!("a key from a directory has its tree file")
     };
-    let cache_checksum = cache::export(tree, &key.public_key, cache)?;
+    let cache = cache::export(tree, &key.public_key, cache)?;
     let public = Public {
         pubkey: key.public_key,
         threshold: key.group.t as u32,
         operators: key.group.n as u32,
         index: key.operator.id as u32,
-        vrf: store::read_vrf_root(dir),
-        leaves: key.ranges().clone(),
-        cache_checksum,
+        leaves: Leaves::of(key.ranges()),
+        layout: layout.map(str::to_string),
+        vrf: store::read_vrf_root(dir)
+            .filter(|&(slots, _)| slots > 0)
+            .map(|(slots, root)| Vrf {
+                root,
+                slots: (0, slots - 1),
+            }),
+        cache,
+        context: None,
     };
-    let secret = Secret {
-        operator: key.operator.bytes(&key.group).to_vec(),
-        vrf_seed: key.vrf_seed.as_deref().copied(),
-    };
-    let written = Keystore::new(&secret, &public, password, kdf);
-    written.write(keystore)?;
-    Ok(written)
+    // A ceremony without a VRF tree still derives a VRF seed; the share holds it only when the key has the tree.
+    let vrf_seed = key.vrf_seed.as_deref().filter(|_| public.vrf.is_some());
+    let share = Share::of(&key.group, &key.operator, vrf_seed);
+    // The writer holds itself to the loader's checks of the share against the clear fields.
+    public.check_share(&share)?;
+    Ok((public, share))
 }
 
 /// A leanXMSS signature of `lean_xmss::SIG_SIZE` bytes.
@@ -321,7 +487,7 @@ impl ThresholdSigner {
         })
     }
 
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> PublicKey {
         self.server.key().unwrap().public_key()
     }
 
@@ -329,15 +495,15 @@ impl ThresholdSigner {
         self.server.id
     }
 
-    /// Signs the 32-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
+    /// Signs the 40-byte `root` at `leaf` with the default quorum: this operator and the next `t - 1` operators that
     /// acknowledge the root, so a silent operator outside the first `Q` costs no time.
-    pub fn submit(&self, leaf: u32, root: [u8; 32]) -> Ticket {
+    pub fn submit(&self, leaf: u32, root: Message) -> Ticket {
         self.submit_with_quorum(leaf, root, &[])
     }
 
-    /// Signs the 32-byte `root` at `leaf` with `quorum`, `t` operators that include this one. It refuses at once a
+    /// Signs the 40-byte `root` at `leaf` with `quorum`, `t` operators that include this one. It refuses at once a
     /// request that it cannot sign, and else runs the signing on the threads of the signer.
-    pub fn submit_with_quorum(&self, leaf: u32, root: [u8; 32], quorum: &[usize]) -> Ticket {
+    pub fn submit_with_quorum(&self, leaf: u32, root: Message, quorum: &[usize]) -> Ticket {
         let request = Session::Sign {
             leaf,
             quorum: quorum.to_vec(),
@@ -379,7 +545,7 @@ impl ThresholdSigner {
     }
 
     /// Signs and blocks until the outcome is there.
-    pub fn sign(&self, leaf: u32, root: [u8; 32]) -> Result<Signature, SignError> {
+    pub fn sign(&self, leaf: u32, root: Message) -> Result<Signature, SignError> {
         self.submit(leaf, root).wait()
     }
 }
@@ -404,24 +570,25 @@ mod tests {
 
     use crate::dealer;
     use crate::dkg::{self, tests::settings};
-    use crate::keystore::Leaves;
+    use crate::keystore::{LeafRange, Leaves};
     use crate::node::net;
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::signer::*;
 
-    const PASSWORD: &str = "a password";
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::test_passwords::password("default"));
     const FAST: Kdf = Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
     /// Long, as for the other tests: an unoptimized signing grinds its randomizer for seconds, and longer beside the
     /// ceremonies of the other tests.
     const TIMEOUT: Duration = Duration::from_secs(600);
 
     /// A DKG of 8 keys with 64 VRF slots at `t`-of-`(2t - 1)`, over the in-memory transport. It returns the public key.
-    fn dkg(t: usize, dirs: &[TempDir]) -> [u8; 32] {
+    fn dkg(t: usize, dirs: &[TempDir]) -> PublicKey {
         dkg_shape(2 * t - 1, None, &Ranges::prefix(8).unwrap(), dirs)
     }
 
     /// A DKG of the leaves `ranges` with 64 VRF slots at `n` operators with the threshold `threshold` of the request.
-    fn dkg_shape(n: usize, threshold: Option<usize>, ranges: &Ranges, dirs: &[TempDir]) -> [u8; 32] {
+    fn dkg_shape(n: usize, threshold: Option<usize>, ranges: &Ranges, dirs: &[TempDir]) -> PublicKey {
         let networks = net::memory(n);
         let keys: Vec<Vec<u8>> = thread::scope(|s| {
             let handles: Vec<_> = networks
@@ -443,7 +610,7 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert!(keys.iter().all(|key| *key == keys[0]));
-        keys[0][..32].try_into().unwrap()
+        keys[0][..wots::PUB_KEY_SIZE].try_into().unwrap()
     }
 
     /// Exports the key share of each directory to `keystore.json` and `cache.ssz` beside it, and loads it back.
@@ -451,11 +618,14 @@ mod tests {
         dirs.iter()
             .map(|dir| {
                 let (keystore, cache) = (dir.join("keystore.json"), dir.join("cache.ssz"));
-                let written = export(dir, PASSWORD, FAST, &keystore, &cache).unwrap();
+                let written = export(dir, &PASSWORD, FAST, &keystore, &cache).unwrap();
                 let read = Keystore::read(&keystore).unwrap();
                 assert_eq!(read, written);
-                assert_eq!(read.vrf_slots, Some(64));
-                KeyShare::from_keystore(&read, PASSWORD, &cache).unwrap()
+                assert_eq!(
+                    read.vrf.as_ref().map(|vrf| vrf.slots),
+                    Some(LeafRange { first: 0, last: 63 })
+                );
+                KeyShare::from_keystore(&read, &PASSWORD, &cache).unwrap()
             })
             .collect()
     }
@@ -469,7 +639,7 @@ mod tests {
             .collect()
     }
 
-    fn verifies(public_key: &[u8; 32], root: &[u8; 32], signature: &Signature) -> bool {
+    fn verifies(public_key: &PublicKey, root: &Message, signature: &Signature) -> bool {
         let public_key = lean_xmss::LeanXmssPublicKey::from_bytes(public_key);
         lean_xmss::verify(&public_key, root, &lean_xmss::LeanXmssSignature::from_bytes(signature))
     }
@@ -485,7 +655,7 @@ mod tests {
         );
         let signers = signers(keys, &dirs, TIMEOUT);
         for leaf in [0, 1, 7] {
-            let root = [leaf as u8 + 1; 32];
+            let root = [leaf as u8 + 1; wots::MESSAGE_LEN];
             let signatures: Vec<Signature> = [[0, 1], [0, 2], [1, 2]]
                 .iter()
                 .map(|quorum| {
@@ -493,7 +663,7 @@ mod tests {
                     let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
                     assert_eq!(signature[..4], leaf.to_le_bytes());
                     assert!(verifies(&public_key, &root, &signature));
-                    assert!(!verifies(&public_key, &[0; 32], &signature));
+                    assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
                     signature
                 })
                 .collect();
@@ -518,19 +688,19 @@ mod tests {
                 (public_key, &ranges, 24)
             );
             let keystore = Keystore::read(&dir.join("keystore.json")).unwrap();
-            assert_eq!(keystore.public().unwrap().leaves, ranges);
+            assert_eq!(keystore.leaves.ranges().unwrap(), ranges);
         }
         let signers = signers(keys, &dirs, TIMEOUT);
         let leaves = [3, (1 << 24) + 107, 1 << 30];
         for (leaf, quorum) in leaves.into_iter().zip(quorums.iter().cycle()) {
-            let root = [leaf as u8 ^ 0x77; 32];
+            let root = [leaf as u8 ^ 0x77; wots::MESSAGE_LEN];
             let signature = signers[quorum[0]]
                 .submit_with_quorum(leaf, root, quorum)
                 .wait()
                 .unwrap();
             assert_eq!(signature[..4], leaf.to_le_bytes());
             assert!(verifies(&public_key, &root, &signature));
-            assert!(!verifies(&public_key, &[0; 32], &signature));
+            assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
         }
         for gap in [
             8,
@@ -540,7 +710,7 @@ mod tests {
             (1 << 30) + 8,
             u32::MAX,
         ] {
-            let refused = signers[0].sign(gap, [1; 32]).unwrap_err();
+            let refused = signers[0].sign(gap, [1; wots::MESSAGE_LEN]).unwrap_err();
             assert_eq!(refused, SignError::Refused(format!("leaf {gap} has no key")));
         }
     }
@@ -555,40 +725,18 @@ mod tests {
         a_dkg_of_several_ranges_signs_in_each_range_and_refuses_the_gaps(4, 3, &[&[0, 1, 2], &[1, 2, 3], &[0, 2, 3]]);
     }
 
-    /// The keystores and caches of the charon spike, written before the ranges with `"leaves": 16` and the 40-byte
-    /// cache header, still load as the prefix of 16 leaves.
-    #[test]
-    fn the_keystores_and_caches_of_the_charon_spike_from_before_the_ranges_load_as_a_prefix() {
-        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/charon-spike/testdata");
-        for (dir, n) in [(testdata.clone(), 3), (testdata.join("3of4"), 4)] {
-            let pubkey = std::fs::read_to_string(dir.join("pubkey.hex")).unwrap();
-            for id in [0, n - 1] {
-                let keystore = Keystore::read(&dir.join(format!("keystore-{id}.json"))).unwrap();
-                assert_eq!(keystore.leaves, crate::keystore::Leaves::Count(16));
-                let key = KeyShare::from_keystore(&keystore, "pqspike", &dir.join("cache.ssz")).unwrap();
-                assert_eq!(
-                    (key.id(), key.operators(), key.ranges()),
-                    (id, n, &Ranges::prefix(16).unwrap())
-                );
-                assert_eq!(hex::encode(key.public_key()), pubkey.trim());
-                // The path of a leaf folds to the root of the public key, as the cache rebuilt it.
-                let PublicTree::Cache(cache) = &key.tree else {
-                    unreachable!()
-                };
-                assert_eq!(cache.path(15).len(), 16 * 32);
-            }
-        }
-    }
-
     #[test]
     fn a_dkg_at_3_of_5_exports_and_signs_with_two_quorums() {
         let dirs = temp_dirs(5);
         let public_key = dkg(3, &dirs);
         let signers = signers(export_and_load(&dirs), &dirs, TIMEOUT);
-        let signature = signers[4].sign(2, [5; 32]).unwrap();
-        assert!(verifies(&public_key, &[5; 32], &signature));
-        let signature = signers[1].submit_with_quorum(3, [6; 32], &[1, 3, 4]).wait().unwrap();
-        assert!(verifies(&public_key, &[6; 32], &signature));
+        let signature = signers[4].sign(2, [5; wots::MESSAGE_LEN]).unwrap();
+        assert!(verifies(&public_key, &[5; wots::MESSAGE_LEN], &signature));
+        let signature = signers[1]
+            .submit_with_quorum(3, [6; wots::MESSAGE_LEN], &[1, 3, 4])
+            .wait()
+            .unwrap();
+        assert!(verifies(&public_key, &[6; wots::MESSAGE_LEN], &signature));
     }
 
     #[test]
@@ -611,14 +759,15 @@ mod tests {
                 (keystore.threshold, keystore.operators, keystore.index),
                 (3, 4, id as u32)
             );
-            // The secret is the operator file of 3 signing seeds and 4 pair keys, and the VRF seed: no MPC key.
-            let secret = keystore.decrypt(PASSWORD).unwrap();
-            assert_eq!(secret.operator.len(), 3 + 16 + 32 * (3 + 4));
+            // The secret is the SSZ share of 3 term seeds, 4 pair keys and the VRF seed: no MPC key.
+            let share = keystore.decrypt(&PASSWORD).unwrap();
+            let counts = (share.term_seeds.len(), share.pair_keys.len(), share.vrf_seed.is_some());
+            assert_eq!((counts, share.bytes().len()), ((3, 4, true), 35 + 32 * (3 + 4 + 1)));
         }
         let signers = signers(keys, &dirs, TIMEOUT);
         let quorums: Vec<Vec<usize>> = (0..4).map(|out| (0..4).filter(|&i| i != out).collect()).collect();
         for leaf in [0, 5, 9, 15] {
-            let root = [leaf as u8 + 1; 32];
+            let root = [leaf as u8 + 1; wots::MESSAGE_LEN];
             let signatures: Vec<Signature> = quorums
                 .iter()
                 .map(|quorum| {
@@ -626,7 +775,7 @@ mod tests {
                     let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
                     assert_eq!(signature[..4], leaf.to_le_bytes());
                     assert!(verifies(&public_key, &root, &signature));
-                    assert!(!verifies(&public_key, &[0; 32], &signature));
+                    assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
                     signature
                 })
                 .collect();
@@ -654,20 +803,23 @@ mod tests {
         };
         let peers = [signer(1), signer(2)];
         let first = signer(0);
-        let signature = first.sign(3, [0xa; 32]).unwrap();
-        assert!(verifies(&public_key, &[0xa; 32], &signature));
+        let signature = first.sign(3, [0xa; wots::MESSAGE_LEN]).unwrap();
+        assert!(verifies(&public_key, &[0xa; wots::MESSAGE_LEN], &signature));
         drop(first);
         let again = signer(0);
         let refused = SignError::Refused("leaf 3 holds the acknowledgement of another root".into());
-        assert_eq!(again.sign(3, [0xb; 32]), Err(refused.clone()));
+        assert_eq!(again.sign(3, [0xb; wots::MESSAGE_LEN]), Err(refused.clone()));
         // The same root again gives the same signature, and the peers refuse the other root too.
-        assert_eq!(again.sign(3, [0xa; 32]), Ok(signature));
-        assert_eq!(peers[0].sign(3, [0xb; 32]), Err(refused.clone()));
-        assert_eq!(peers[1].submit_with_quorum(3, [0xb; 32], &[0, 2]).wait(), Err(refused));
+        assert_eq!(again.sign(3, [0xa; wots::MESSAGE_LEN]), Ok(signature));
+        assert_eq!(peers[0].sign(3, [0xb; wots::MESSAGE_LEN]), Err(refused.clone()));
+        assert_eq!(
+            peers[1].submit_with_quorum(3, [0xb; wots::MESSAGE_LEN], &[0, 2]).wait(),
+            Err(refused)
+        );
         // A leaf beyond the keys and a quorum without the operator are refused at once.
         let beyond = SignError::Refused("leaf 8 has no key".into());
-        assert_eq!(again.sign(8, [0xa; 32]), Err(beyond));
-        let outside = again.submit_with_quorum(4, [0xa; 32], &[1, 2]).wait();
+        assert_eq!(again.sign(8, [0xa; wots::MESSAGE_LEN]), Err(beyond));
+        let outside = again.submit_with_quorum(4, [0xa; wots::MESSAGE_LEN], &[1, 2]).wait();
         let outside_error = "operator 0 receives the request, so it must be in the quorum";
         assert_eq!(outside, Err(SignError::Refused(outside_error.into())));
     }
@@ -691,7 +843,7 @@ mod tests {
         // With operator 2 in the quorum, and also without it: the acknowledgements need all operators.
         for (leaf, quorum) in [(0, [0, 2]), (1, [0, 1])] {
             let started = Instant::now();
-            let ticket = signers[0].submit_with_quorum(leaf, [1; 32], &quorum);
+            let ticket = signers[0].submit_with_quorum(leaf, [1; wots::MESSAGE_LEN], &quorum);
             assert_eq!(ticket.poll(), None);
             assert_eq!(ticket.wait(), Err(SignError::Timeout));
             let elapsed = started.elapsed();
@@ -744,21 +896,23 @@ mod tests {
         // Operator 3 takes the request: its default quorum skips the silent operator 4 for operators 0 and 1.
         for (signer, leaf) in [(0, 0), (3, 1)] {
             let started = Instant::now();
-            let signature = signers[signer].sign(leaf, [leaf as u8 + 7; 32]).unwrap();
-            assert!(verifies(&public_key, &[leaf as u8 + 7; 32], &signature));
+            let signature = signers[signer].sign(leaf, [leaf as u8 + 7; wots::MESSAGE_LEN]).unwrap();
+            assert!(verifies(&public_key, &[leaf as u8 + 7; wots::MESSAGE_LEN], &signature));
             assert!(started.elapsed() < TIMEOUT);
         }
         // A quorum that names the silent operator still waits for it.
         let (short, _short_dirs) = with_silent(5, 3, 1, Duration::from_secs(1), None);
         assert_eq!(
-            short[0].submit_with_quorum(2, [1; 32], &[0, 1, 4]).wait(),
+            short[0]
+                .submit_with_quorum(2, [1; wots::MESSAGE_LEN], &[0, 1, 4])
+                .wait(),
             Err(SignError::Timeout)
         );
         // With two silent operators, Q = 4 acknowledgements cannot come.
         let timeout = Duration::from_secs(1);
         let (signers, _two_dirs) = with_silent(5, 3, 2, timeout, None);
         let started = Instant::now();
-        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        assert_eq!(signers[0].sign(0, [1; wots::MESSAGE_LEN]), Err(SignError::Timeout));
         assert!((timeout..timeout * 5).contains(&started.elapsed()));
     }
 
@@ -766,14 +920,14 @@ mod tests {
     fn at_3_of_4_one_silent_operator_times_out_with_the_default_quorum_and_signs_with_an_ack_quorum_of_3() {
         let timeout = Duration::from_secs(1);
         let (signers, _dirs) = with_silent(4, 3, 1, timeout, None);
-        assert_eq!(signers[0].sign(0, [1; 32]), Err(SignError::Timeout));
+        assert_eq!(signers[0].sign(0, [1; wots::MESSAGE_LEN]), Err(SignError::Timeout));
         let checked = serve::ack_quorum(4, 3, Some(3)).unwrap();
         assert_eq!(checked.tolerance, 1);
         assert!(checked.warning.unwrap().contains("stops only 1 equivocating operators"));
         let (signers, _live_dirs) = with_silent(4, 3, 1, TIMEOUT, Some(3));
         let public_key = signers[1].public_key();
-        let signature = signers[1].sign(5, [2; 32]).unwrap();
-        assert!(verifies(&public_key, &[2; 32], &signature));
+        let signature = signers[1].sign(5, [2; wots::MESSAGE_LEN]).unwrap();
+        assert!(verifies(&public_key, &[2; wots::MESSAGE_LEN], &signature));
     }
 
     #[test]
@@ -794,7 +948,7 @@ mod tests {
         let public_key = keys[0].public_key();
         let signers = signers(keys, &dirs, TIMEOUT);
         for leaf in 0..8 {
-            let root = [leaf as u8 + 0x40; 32];
+            let root = [leaf as u8 + 0x40; wots::MESSAGE_LEN];
             // Each operator starts its own acknowledgements and signing, with its default quorum.
             let tickets: Vec<Ticket> = signers.iter().map(|signer| signer.submit(leaf, root)).collect();
             let signatures: Vec<Signature> = tickets.into_iter().map(|ticket| ticket.wait().unwrap()).collect();
@@ -825,18 +979,18 @@ mod tests {
     #[test]
     fn the_secret_types_are_neither_copy_nor_clone_and_are_zeroed_on_drop() {
         use crate::dkg::mpc::setup::{Keys, Parts};
-        use crate::keystore::Secret;
+        use crate::keystore::Share;
         use crate::prawns::Operator;
         <Operator as NotCopy<_>>::check();
         <Operator as NotClone<_>>::check();
-        <Secret as NotCopy<_>>::check();
-        <Secret as NotClone<_>>::check();
+        <Share as NotCopy<_>>::check();
+        <Share as NotClone<_>>::check();
         <KeyShare as NotCopy<_>>::check();
         <KeyShare as NotClone<_>>::check();
         <Keys as NotClone<_>>::check();
         <Parts as NotClone<_>>::check();
         zeroized_on_drop::<Operator>();
-        zeroized_on_drop::<Secret>();
+        zeroized_on_drop::<Share>();
         zeroized_on_drop::<Keys>();
         zeroized_on_drop::<Parts>();
         // The buffers of the keystore, the files and the ceremony.
@@ -854,57 +1008,174 @@ mod tests {
     fn the_debug_of_an_operator_and_of_a_secret_shows_no_key_byte() {
         let operator = Operator {
             id: 1,
-            public_parameter: [7; 16],
+            public_parameter: [7; wots::N],
             sk: vec![[0xab; 32]; 2],
             k_ij: vec![[0xcd; 32]; 3],
         };
         let debug = format!("{operator:?}");
         assert_eq!(
             debug,
-            "Operator { id: 1, public_parameter: \"07070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
+            "Operator { id: 1, public_parameter: \"0707070707070707070707070707070707070707\", sk: [2 redacted keys], k_ij: [3 \
              redacted keys] }"
         );
-        let secret = crate::keystore::Secret {
-            operator: operator.bytes(&Group::new(2)).to_vec(),
-            vrf_seed: Some([0xef; 32]),
-        };
-        let debug = format!("{secret:?}");
+        let share = crate::keystore::Share::of(&Group::new(2), &operator, Some(&[0xef; 32]));
+        let debug = format!("{share:?}");
         assert_eq!(
             debug,
-            "Secret { operator: [178 redacted bytes], vrf_seed: Some(\"[redacted]\") }"
+            "Share { threshold: 2, operators: 3, index: 1, term_seeds: [2 redacted keys], pair_keys: [3 redacted keys], \
+             vrf_seed: Some(\"[redacted]\") }"
         );
     }
 
+    /// `export_layout` writes the layout into the keystore, and `export` none.
     #[test]
-    fn a_keystore_whose_clear_fields_do_not_match_its_secret_or_cache_is_refused() {
+    fn an_export_writes_the_layout_it_is_given() {
         let dirs = temp_dirs(3);
         dealt(&dirs);
+        let (path, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
+        let keystore = export_layout(&dirs[0], &PASSWORD, FAST, Some("gasper-v0"), &path, &cache).unwrap();
+        assert_eq!(Keystore::read(&path).unwrap().layout.as_deref(), Some("gasper-v0"));
+        assert!(KeyShare::from_keystore(&keystore, &PASSWORD, &cache).is_ok());
         let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
-        let keystore = export(&dirs[1], PASSWORD, FAST, &path, &cache).unwrap();
-        assert_eq!(keystore.vrf_root, None);
+        let keystore = export(&dirs[1], &PASSWORD, FAST, &path, &cache).unwrap();
+        assert!(!keystore.to_json().contains("layout"));
+    }
+
+    /// Each refusal of the ERC's Loading section, in its order, for a dealt 2-of-3 key with a VRF tree over slots
+    /// 0..=15. A keystore that fails two steps reports the earlier one.
+    #[test]
+    fn a_keystore_is_refused_by_each_loading_check_of_the_erc_in_order() {
+        let dirs = temp_dirs(3);
+        dealt(&dirs);
+        let seed = [0x5e; 32];
+        let vrf_root = lean_vrf::VrfKey::pruned(seed, 0..=15).unwrap().root();
+        store::write_vrf_seed(&dirs[1], &seed);
+        store::write_vrf_root(&dirs[1], 16, &vrf_root);
+        let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
+        let keystore = export(&dirs[1], &PASSWORD, FAST, &path, &cache).unwrap();
+        assert_eq!(
+            keystore.vrf,
+            Some(crate::keystore::VrfField {
+                root: hex::encode(vrf_root),
+                slots: LeafRange { first: 0, last: 15 }
+            })
+        );
         let load = |change: &dyn Fn(&mut Keystore)| {
             let mut changed = keystore.clone();
             change(&mut changed);
-            KeyShare::from_keystore(&changed, PASSWORD, &cache).err()
+            KeyShare::from_keystore(&changed, &PASSWORD, &cache).err()
+        };
+        // The share of the keystore, changed and encrypted again under the same clear fields.
+        let reshare = |change: &dyn Fn(&mut Share)| {
+            let mut share = keystore.decrypt(&PASSWORD).unwrap();
+            change(&mut share);
+            let mut changed = Keystore::new(&share, &keystore.public().unwrap(), &PASSWORD, FAST);
+            changed.uuid = keystore.uuid.clone();
+            KeyShare::from_keystore(&changed, &PASSWORD, &cache).err()
         };
         assert_eq!(load(&|_| {}), None);
-        let mismatch =
-            Some("the secret of the keystore does not match its threshold, operators, index or pubkey".into());
-        assert_eq!(load(&|k| k.index = 2), mismatch);
-        assert_eq!(load(&|k| k.threshold = 3), mismatch);
-        assert_eq!(load(&|k| k.pubkey.replace_range(40..42, "00")), mismatch);
-        let another = Some("the cache is of another key".to_string());
-        assert_eq!(load(&|k| k.pubkey.replace_range(..2, "00")), another);
+        assert_eq!(reshare(&|_| {}), None);
+        let wrong = Some("the password is wrong or the keystore is damaged".to_string());
         assert_eq!(
-            load(&|k| k.leaves = Leaves::Count(16)),
+            KeyShare::from_keystore(&keystore, &crate::test_passwords::password("other"), &cache).err(),
+            wrong
+        );
+
+        // 1. The version and the scheme, before the KDF: a KDF that cannot run is not reached.
+        let other = Some("the keystore scheme Some(\"leanxmss\") is not \"leanxmss-threshold-prawns-v0\"".to_string());
+        let broken_kdf = |k: &mut Keystore| k.crypto.kdf.function = "none".into();
+        assert_eq!(load(&broken_kdf), Some("unknown kdf none".into()));
+        assert_eq!(load(&|k| (broken_kdf(k), k.scheme = "leanxmss".into()).1), other);
+        assert_eq!(
+            load(&|k| (broken_kdf(k), k.version = 4).1),
+            Some("the keystore version Some(4) is not 5".into())
+        );
+
+        // 2. The share against the clear fields.
+        let shape = Some("the share does not match the threshold, operators or index of the keystore".to_string());
+        assert_eq!(load(&|k| k.index = 2), shape);
+        assert_eq!(load(&|k| k.threshold = 3), shape);
+        assert_eq!(reshare(&|share| share.index = 2), shape);
+        let parameter = Some("the public parameter of the share is not the second half of pubkey".to_string());
+        assert_eq!(load(&|k| k.pubkey.replace_range(40..42, "00")), parameter);
+        assert_eq!(reshare(&|share| share.public_parameter[0] ^= 1), parameter);
+        assert_eq!(
+            reshare(&|share| share.term_seeds.pop().map(drop).unwrap()),
+            Some("the share has 1 term seeds, not C(2, 1) = 2".into())
+        );
+        assert_eq!(
+            reshare(&|share| share.pair_keys.push([0; 32])),
+            Some("the share has 4 pair keys, not 3".into())
+        );
+        assert_eq!(
+            reshare(&|share| share.pair_keys[1] = [1; 32]),
+            Some("the pair key of the share at its index 1 is not zero".into())
+        );
+        assert_eq!(
+            reshare(&|share| share.vrf_seed = None),
+            Some("the keystore has a vrf and the share no VRF seed".into())
+        );
+        assert_eq!(
+            load(&|k| k.vrf = None),
+            Some("the share has a VRF seed and the keystore no vrf".into())
+        );
+        assert!(
+            reshare(&|share| share.term_seeds.push([0; 32]))
+                .unwrap()
+                .contains("term seeds")
+        );
+
+        // 3. The leaf ranges; a keystore that fails step 2 too reports step 2.
+        let empty = |k: &mut Keystore| k.leaves = Leaves(vec![]);
+        assert!(
+            load(&empty)
+                .unwrap()
+                .contains("the keystore leaves: a key covers at least one range")
+        );
+        assert_eq!(load(&|k| (empty(k), k.index = 2).1), shape);
+        let unsorted = Leaves(vec![LeafRange { first: 9, last: 9 }, LeafRange { first: 0, last: 7 }]);
+        assert!(load(&|k| k.leaves = unsorted.clone()).unwrap().contains("not sorted"));
+
+        // 4. The cache; a keystore that fails step 3 too reports step 3.
+        let size = keystore.cache.size;
+        assert_eq!(
+            load(&|k| k.cache.size += 1),
+            Some(format!(
+                "the cache has {size} bytes, not the cache.size {} of the keystore",
+                size + 1
+            ))
+        );
+        assert!(
+            load(&|k| (empty(k), k.cache.size += 1).1)
+                .unwrap()
+                .contains("the keystore leaves")
+        );
+        assert_eq!(
+            load(&|k| k.cache.sha256.replace_range(..2, "00")),
+            Some("the SHA-256 of the cache is not the cache.sha256 of the keystore".into())
+        );
+        assert_eq!(
+            load(&|k| k.leaves = Leaves(vec![LeafRange { first: 0, last: 15 }])),
             Some("the cache has the leaves [0, 7], the keystore [0, 15]".into())
         );
-        let no_seed = Some("the keystore has a vrf_root and no VRF seed".to_string());
         assert_eq!(
-            load(&|k| (k.vrf_root, k.vrf_slots) = (Some(hex::encode([1; 32])), Some(4))),
-            no_seed
+            load(&|k| k.pubkey.replace_range(..2, "00")),
+            Some("the root of the cache is not the first half of pubkey".into())
         );
-        let wrong = Some("the password is wrong or the keystore is damaged".to_string());
-        assert_eq!(KeyShare::from_keystore(&keystore, "another", &cache).err(), wrong);
+
+        // 5. The VRF root; a keystore that fails step 4 too reports step 4.
+        let vrf = Some("the VRF seed over vrf.slots does not give vrf.root".to_string());
+        let other_root = |k: &mut Keystore| k.vrf.as_mut().unwrap().root.replace_range(..2, "00");
+        assert_eq!(load(&other_root), vrf);
+        assert_eq!(load(&|k| k.vrf.as_mut().unwrap().slots.last = 31), vrf);
+        assert_eq!(
+            load(&|k| k.vrf.as_mut().unwrap().slots = LeafRange { first: 3, last: 2 }),
+            Some("the vrf slots are not valid".into())
+        );
+        assert!(
+            load(&|k| (other_root(k), k.cache.size += 1).1)
+                .unwrap()
+                .contains("cache.size")
+        );
     }
 }

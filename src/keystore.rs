@@ -1,19 +1,20 @@
-//! This module holds the keystore of an operator: a JSON file in the shape of ERC-2335 and ERC-8519, version 5, with
-//! the scheme `tlxmss`.
+//! This module holds the keystore of an operator, as the threshold keystore ERC specifies it
+//! (`ethereum/ERCs`, `ERCS/erc-0000.md`, "Threshold Post-Quantum Validator Keystore"): a JSON file in the shape of
+//! ERC-2335 and ERC-8519, version 5, with the scheme `leanxmss-threshold-prawns-v0` ([`SCHEME`]).
 //!
+//! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`,
+//!   40-byte public key, 2,264-byte signatures), signed with PRAWNS. The formats are v0: they change without
+//!   migration until a key runs on a public devnet, and are versioned from then on.
 //! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64),
 //!   AES-256-CTR under the first half of the decryption key, and the checksum `SHA256(dk[32..64] || ciphertext)`.
-//! - The secret is the operator file of the DKG (`t`, the operator number, `n` unless `n = 2t - 1`, `P`, the term seeds
-//!   and the pair keys) and then the VRF seed of 32 bytes, if the key has one. It is longer than the 32-byte account
-//!   seed of ERC-8519, and its length depends on `t` and `n`. It never holds the MPC keys of a ceremony.
-//! - The clear fields name the key: the group public key, the threshold, the count of operators, the operator number,
-//!   the VRF root and its slot count, the leaves of the key, and the SHA-256 of the public cache.
-//! - `leaves` is the list of the ranges of leaves of the key, `[{"first": 0, "last": 7}, ...]`, in canonical form
-//!   ([`Ranges`]). A keystore of the time before the ranges has the count of a prefix of a power of two there, such as
-//!   `"leaves": 16`; it reads as `[{"first": 0, "last": 15}]`, with the cache of that time. A new keystore always has
-//!   the list. The `version` stays 5, the version of ERC-8519: the type of `leaves` tells the two apart.
-//! - The checksum covers only the ciphertext. A loader checks the clear fields against the secret (threshold, operator
-//!   number, `P`) and against the cache (the root and the checksum of the cache), as [`crate::signer::KeyShare`] does.
+//! - The secret is the SSZ `ThresholdShare` of the ERC ([`Share`]): `t`, `n`, the operator number, `P`, the term seeds
+//!   in canonical term order, the pair keys and the VRF seed, if the key has one. It never holds the MPC keys of a
+//!   ceremony.
+//! - The clear fields name the key: `pubkey`, `threshold`, `operators`, `index`, `leaves` (the ranges, `[{"first": 0,
+//!   "last": 7}, ...]`), the optional `layout`, `vrf` (`{"root", "slots": {"first", "last"}}`) if the key has a VRF
+//!   tree, `cache` (`{"sha256", "size"}` of the public cache) and the optional `context`.
+//! - The checksum covers only the ciphertext. A loader checks the secret against the clear fields and the cache
+//!   against both, in the order of the ERC's Loading section, as [`crate::signer::KeyShare::from_keystore`] does.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -25,18 +26,29 @@ use ctr::cipher::{KeyIvInit, StreamCipher};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::prawns::Operator;
+use lean_vrf::VrfValue;
+
+use crate::prawns::{Group, Key, Operator};
+pub use crate::ranges::MAX_RANGES;
 use crate::ranges::Ranges;
+use crate::wots::{self, Digest, N, PublicKey};
 
 /// The keystore version of ERC-8519.
 pub const VERSION: u64 = 5;
 
-/// The scheme of a threshold leanXMSS key share.
-pub const SCHEME: &str = "tlxmss";
+/// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`), signed with
+/// PRAWNS. The public cache names it in its header too. The formats are v0: they change without migration until a key
+/// runs on a public devnet, and are versioned from then on.
+pub const SCHEME: &str = "leanxmss-threshold-prawns-v0";
+
+/// The error for a keystore of another scheme than [`SCHEME`].
+fn other_scheme(scheme: Option<&str>) -> String {
+    format!("the keystore scheme {scheme:?} is not {SCHEME:?}")
+}
 
 /// The length of the decryption key, as ERC-8519 sets it.
 const DKLEN: usize = 64;
@@ -57,12 +69,15 @@ pub struct Crypto {
     pub cipher: Module,
 }
 
+/// The keystore, with its fields in the order of the ERC's table after those of ERC-8519.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Keystore {
     pub crypto: Crypto,
+    /// Free text; the schema does not require it.
+    #[serde(default)]
     pub description: String,
     pub scheme: String,
-    /// The group public key `root || P` in hex.
+    /// The group public key `root || P` in hex, 40 bytes.
     pub pubkey: String,
     /// No ERC-8517 path derives a key share, so it is empty.
     pub path: String,
@@ -70,25 +85,58 @@ pub struct Keystore {
     pub version: u64,
     pub threshold: u32,
     pub operators: u32,
-    /// The operator number, its rank among the operators.
+    /// The operator number, `0 <= index < operators`.
     pub index: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vrf_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vrf_slots: Option<u32>,
     /// The leaves of the key.
     pub leaves: Leaves,
-    /// The SHA-256 of the public cache in hex.
-    pub cache_checksum: String,
+    /// The name and version of the leaf layout the key was made for, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// The VRF tree, if the key has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<VrfField>,
+    /// The SHA-256 and the size of the public cache.
+    pub cache: CacheField,
+    /// 32 opaque bytes in hex that the signing protocol may bind to, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
-/// The `leaves` of a keystore: its ranges, or the count of a prefix in a keystore of the time before the ranges.
+/// The `vrf` of a keystore: the root of the VRF tree in hex (`lean_vrf::VRF_VALUE_LEN` = 40 bytes) and its slots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Leaves {
-    Count(u32),
-    Ranges(Vec<LeafRange>),
+pub struct VrfField {
+    pub root: String,
+    pub slots: LeafRange,
 }
+
+/// The `cache` of a keystore: the SHA-256 of the public cache in hex, its size in bytes and, if known, its SSZ
+/// `hash_tree_root` in hex (the ERC's proposed field, which a signer-only open requires).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheField {
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_tree_root: Option<String>,
+}
+
+impl CacheField {
+    fn id(&self) -> Result<CacheId, String> {
+        Ok(CacheId {
+            sha256: hex_bytes(&self.sha256, "cache.sha256")?,
+            size: self.size,
+            hash_tree_root: self
+                .hash_tree_root
+                .as_deref()
+                .map(|root| hex_bytes(root, "cache.hash_tree_root"))
+                .transpose()?,
+        })
+    }
+}
+
+/// The `leaves` of a keystore: its ranges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Leaves(pub Vec<LeafRange>);
 
 /// A range of leaves of a keystore, inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,98 +146,318 @@ pub struct LeafRange {
 }
 
 impl Leaves {
-    fn of(ranges: &Ranges) -> Leaves {
+    pub fn of(ranges: &Ranges) -> Leaves {
         let ranges = ranges.as_slice().iter();
-        Leaves::Ranges(ranges.map(|&(first, last)| LeafRange { first, last }).collect())
+        Leaves(ranges.map(|&(first, last)| LeafRange { first, last }).collect())
     }
 
-    /// The ranges, which must be canonical, or the prefix of a count that must be a power of two.
+    /// Loading, step 3: between 1 and [`MAX_RANGES`] ranges, each with `first <= last` (and `last < 2^32`, as a `u32`),
+    /// sorted and disjoint. tlxmss also refuses adjacent ranges that are not merged, so that each set of leaves has one
+    /// encoding, and more than `wots::MAX_KEYS` leaves ([`Ranges::canonical`]).
     pub fn ranges(&self) -> Result<Ranges, String> {
-        match self {
-            Leaves::Count(count) if count.is_power_of_two() => Ranges::prefix(*count),
-            Leaves::Count(count) => Err(format!("the keystore leaves {count} are not a power of two")),
-            Leaves::Ranges(ranges) => {
-                let ranges = ranges.iter().map(|range| (range.first, range.last)).collect();
-                Ranges::canonical(ranges).map_err(|error| format!("the keystore leaves: {error}"))
-            }
-        }
+        let ranges = self.0.iter().map(|range| (range.first, range.last)).collect();
+        Ranges::canonical(ranges).map_err(|error| format!("the keystore leaves: {error}"))
     }
 }
 
-/// The secret of a keystore, zeroed on drop. Its `Debug` shows only its lengths.
+/// The most operators of a key, `MAX_OPERATORS` of the ERC. tlxmss itself supports at most 31.
+pub const MAX_OPERATORS: usize = 32;
+
+/// The most terms that one operator holds, `MAX_TERMS` of the ERC: a key needs `C(n - 1, t - 1) <= MAX_TERMS`.
+pub const MAX_TERMS: usize = 1 << 16;
+
+/// The size of the fixed part of the SSZ `ThresholdShare`: `t`, `n`, `index`, `P` and the offsets of its three lists.
+const SHARE_FIXED_SIZE: usize = 3 + N + 3 * 4;
+
+/// The secret of a keystore, the SSZ `ThresholdShare` of the ERC, zeroed on drop. Its `Debug` shows only its lengths.
+///
+/// ```text
+/// class ThresholdShare(Container):
+///     threshold: uint8
+///     operators: uint8
+///     index: uint8
+///     public_parameter: Bytes20
+///     term_seeds: List[Bytes32, MAX_TERMS]     # k_T of each held term T, in canonical term order
+///     pair_keys: List[Bytes32, MAX_OPERATORS]  # k_{index,j} for each j, zero at j = index
+///     vrf_seed: List[Bytes32, 1]               # the group's VRF seed, if the key has a VRF tree
+/// ```
+///
+/// A term is a set of `t - 1` operators; operator `i` holds every term without `i`. The canonical term order is the
+/// lexicographic order of the sorted member lists, which differs from the order of [`Group::terms`] (by bit set)
+/// from 3-of-5 on: [`Share::of`] and [`Share::operator`] convert.
 #[derive(PartialEq, Zeroize, ZeroizeOnDrop)]
-pub struct Secret {
-    /// The bytes of the operator file, as `Operator::bytes` gives them.
-    pub operator: Vec<u8>,
-    pub vrf_seed: Option<[u8; 32]>,
+pub struct Share {
+    pub threshold: u8,
+    pub operators: u8,
+    pub index: u8,
+    pub public_parameter: Digest,
+    pub term_seeds: Vec<Key>,
+    pub pair_keys: Vec<Key>,
+    pub vrf_seed: Option<Key>,
 }
 
-impl std::fmt::Debug for Secret {
+impl std::fmt::Debug for Share {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("Secret")
-            .field("operator", &format_args!("[{} redacted bytes]", self.operator.len()))
+        f.debug_struct("Share")
+            .field("threshold", &self.threshold)
+            .field("operators", &self.operators)
+            .field("index", &self.index)
+            .field("term_seeds", &format_args!("[{} redacted keys]", self.term_seeds.len()))
+            .field("pair_keys", &format_args!("[{} redacted keys]", self.pair_keys.len()))
             .field("vrf_seed", &self.vrf_seed.as_ref().map(|_| "[redacted]"))
             .finish()
     }
 }
 
-impl Secret {
-    pub fn bytes(&self) -> Zeroizing<Vec<u8>> {
-        [&self.operator[..], self.vrf_seed.as_ref().map_or(&[], |seed| &seed[..])]
-            .concat()
-            .into()
+/// The terms that operator `id` of `group` holds, as indices of [`Group::terms`], in canonical term order: the
+/// lexicographic order of their sorted member lists.
+pub fn canonical_terms(group: &Group, id: usize) -> Vec<usize> {
+    let members = |k: usize| {
+        (0..group.n)
+            .filter(|&i| group.terms[k] >> i & 1 == 1)
+            .collect::<Vec<usize>>()
+    };
+    let mut held = group.held(id);
+    held.sort_by_key(|&k| members(k));
+    held
+}
+
+/// `C(n, k)`, saturating at `u64::MAX`.
+pub fn binomial(n: u64, k: u64) -> u64 {
+    if k > n {
+        return 0;
+    }
+    let k = k.min(n - k);
+    let mut c: u128 = 1;
+    for i in 0..k as u128 {
+        c = c * (n as u128 - i) / (i + 1);
+        if c > u64::MAX as u128 {
+            return u64::MAX;
+        }
+    }
+    c as u64
+}
+
+impl Share {
+    /// The share of `operator` of `group`, with the VRF seed if the key has one.
+    pub fn of(group: &Group, operator: &Operator, vrf_seed: Option<&Key>) -> Share {
+        let held = group.held(operator.id);
+        let seed = |k: usize| operator.sk[held.iter().position(|&h| h == k).unwrap()];
+        Share {
+            threshold: group.t as u8,
+            operators: group.n as u8,
+            index: operator.id as u8,
+            public_parameter: operator.public_parameter,
+            term_seeds: canonical_terms(group, operator.id).into_iter().map(seed).collect(),
+            pair_keys: operator.k_ij.clone(),
+            vrf_seed: vrf_seed.copied(),
+        }
     }
 
-    pub fn parse(bytes: &[u8]) -> Result<Secret, String> {
-        let damaged = || "the secret of the keystore is damaged".to_string();
-        let (group, id, _) = Operator::header(bytes).map_err(|_| damaged())?;
-        let size = Operator::size(&group, id);
-        let vrf_seed = match bytes.len().checked_sub(size) {
-            Some(0) => None,
-            Some(32) => Some(bytes[size..].try_into().unwrap()),
-            _ => return Err(damaged()),
+    /// The group and the operator of the share, which must have passed [`Public::check_share`]. It refuses a shape
+    /// that the DKG of tlxmss does not support ([`Group::shape`]).
+    pub fn operator(&self) -> Result<(Group, Operator), String> {
+        let group = Group::shape(self.operators as usize, self.threshold as usize)?;
+        let id = self.index as usize;
+        let canonical = canonical_terms(&group, id);
+        let seed = |k: &usize| self.term_seeds[canonical.iter().position(|c| c == k).unwrap()];
+        let operator = Operator {
+            id,
+            public_parameter: self.public_parameter,
+            sk: group.held(id).iter().map(seed).collect(),
+            k_ij: self.pair_keys.clone(),
         };
-        Ok(Secret {
-            operator: bytes[..size].to_vec(),
-            vrf_seed,
-        })
+        Ok((group, operator))
+    }
+
+    /// The SSZ serialization.
+    pub fn bytes(&self) -> Zeroizing<Vec<u8>> {
+        let terms_at = SHARE_FIXED_SIZE;
+        let pairs_at = terms_at + 32 * self.term_seeds.len();
+        let vrf_at = pairs_at + 32 * self.pair_keys.len();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(vrf_at + 32 * self.vrf_seed.iter().len()));
+        bytes.extend_from_slice(&[self.threshold, self.operators, self.index]);
+        bytes.extend_from_slice(&self.public_parameter);
+        for at in [terms_at, pairs_at, vrf_at] {
+            bytes.extend_from_slice(&(at as u32).to_le_bytes());
+        }
+        for key in self.term_seeds.iter().chain(&self.pair_keys).chain(&self.vrf_seed) {
+            bytes.extend_from_slice(key);
+        }
+        bytes
+    }
+
+    /// The share of the SSZ serialization `bytes`, which must be canonical: the first offset at the end of the fixed
+    /// part, the offsets in order, whole keys, the list limits and no bytes after the last list.
+    pub fn parse(bytes: &[u8]) -> Result<Share, String> {
+        let damaged = || "the secret of the keystore is not an SSZ ThresholdShare".to_string();
+        if bytes.len() < SHARE_FIXED_SIZE {
+            return Err(damaged());
+        }
+        let offset = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let at = [3 + N, 3 + N + 4, 3 + N + 8].map(offset);
+        let ends = [at[1], at[2], bytes.len()];
+        if at[0] != SHARE_FIXED_SIZE || at[0] > at[1] || at[1] > at[2] || at[2] > bytes.len() {
+            return Err(damaged());
+        }
+        let lists: Vec<Vec<Key>> = (0..3)
+            .map(|k| {
+                let list = &bytes[at[k]..ends[k]];
+                match list.len() % 32 {
+                    0 => Ok(list.chunks(32).map(|key| key.try_into().unwrap()).collect()),
+                    _ => Err(damaged()),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let [mut terms, mut pairs, mut vrf]: [Vec<Key>; 3] = lists.try_into().unwrap();
+        let fits = terms.len() <= MAX_TERMS && pairs.len() <= MAX_OPERATORS && vrf.len() <= 1;
+        let share = fits.then(|| Share {
+            threshold: bytes[0],
+            operators: bytes[1],
+            index: bytes[2],
+            public_parameter: bytes[3..3 + N].try_into().unwrap(),
+            term_seeds: std::mem::take(&mut terms),
+            pair_keys: std::mem::take(&mut pairs),
+            vrf_seed: vrf.first().copied(),
+        });
+        terms.zeroize();
+        pairs.zeroize();
+        vrf.zeroize();
+        share.ok_or_else(damaged)
     }
 }
 
-/// The clear fields of a keystore.
+/// The VRF tree of a keystore: its root and its slots, inclusive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vrf {
+    pub root: VrfValue,
+    pub slots: (u32, u32),
+}
+
+/// The public cache that a keystore names: its SHA-256, its size and, if the keystore has it, its SSZ
+/// `hash_tree_root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheId {
+    pub sha256: [u8; 32],
+    pub size: u64,
+    pub hash_tree_root: Option<[u8; 32]>,
+}
+
+/// The clear fields of a keystore, decoded. The leaves are checked only by [`Leaves::ranges`], step 3 of Loading.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Public {
-    pub pubkey: [u8; 32],
+    pub pubkey: PublicKey,
     pub threshold: u32,
     pub operators: u32,
     pub index: u32,
-    /// The slot count and the root of the VRF tree.
-    pub vrf: Option<(u32, [u8; 32])>,
-    pub leaves: Ranges,
-    pub cache_checksum: [u8; 32],
+    pub leaves: Leaves,
+    pub layout: Option<String>,
+    pub vrf: Option<Vrf>,
+    pub cache: CacheId,
+    pub context: Option<[u8; 32]>,
 }
 
-/// The clear fields of a keystore that combining reads, all public: the group public key, the shape, the leaves and the
-/// checksum of the cache. Serde ignores every other field, `crypto` among them.
+impl Public {
+    /// Loading, step 2: the decrypted share against the clear fields, in the ERC's order. tlxmss first checks the
+    /// shape of the clear fields, `1 <= t <= n <= MAX_OPERATORS`, `index < n` and `C(n - 1, t - 1) <= MAX_TERMS`.
+    pub fn check_share(&self, share: &Share) -> Result<(), String> {
+        let (t, n, index) = (self.threshold as usize, self.operators as usize, self.index as usize);
+        if !(1..=MAX_OPERATORS).contains(&n) || !(1..=n).contains(&t) || index >= n {
+            return Err(format!(
+                "the keystore shape {t}-of-{n} with index {index} is not in 1 <= t <= n <= {MAX_OPERATORS}, index < n"
+            ));
+        }
+        let terms = binomial(n as u64 - 1, t as u64 - 1);
+        if terms > MAX_TERMS as u64 {
+            return Err(format!(
+                "the keystore shape {t}-of-{n} needs C({}, {}) = {terms} terms, more than MAX_TERMS",
+                n - 1,
+                t - 1
+            ));
+        }
+        if (share.threshold as usize, share.operators as usize, share.index as usize) != (t, n, index) {
+            return Err("the share does not match the threshold, operators or index of the keystore".into());
+        }
+        if share.public_parameter != wots::pk_parameter(&self.pubkey) {
+            return Err("the public parameter of the share is not the second half of pubkey".into());
+        }
+        if share.term_seeds.len() as u64 != terms {
+            return Err(format!(
+                "the share has {} term seeds, not C({}, {}) = {terms}",
+                share.term_seeds.len(),
+                n - 1,
+                t - 1
+            ));
+        }
+        if share.pair_keys.len() != n {
+            return Err(format!("the share has {} pair keys, not {n}", share.pair_keys.len()));
+        }
+        if share.pair_keys[index] != [0; 32] {
+            return Err(format!("the pair key of the share at its index {index} is not zero"));
+        }
+        match (share.vrf_seed.is_some(), self.vrf.is_some()) {
+            (true, false) => Err("the share has a VRF seed and the keystore no vrf".into()),
+            (false, true) => Err("the keystore has a vrf and the share no VRF seed".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Loading, step 5: the VRF root recomputed from the seed over the slots, if the key has a VRF tree.
+    pub fn check_vrf(&self, share: &Share) -> Result<(), String> {
+        let (Some(vrf), Some(seed)) = (self.vrf, share.vrf_seed) else {
+            return Ok(());
+        };
+        let (first, last) = vrf.slots;
+        let key = (first <= last)
+            .then(|| lean_vrf::VrfKey::pruned(seed, first..=last))
+            .flatten()
+            .ok_or("the vrf slots are not valid")?;
+        match key.root() == vrf.root {
+            true => Ok(()),
+            false => Err("the VRF seed over vrf.slots does not give vrf.root".into()),
+        }
+    }
+}
+
+/// The clear fields of a keystore that combining reads, all public. Serde ignores every other field, `crypto` among
+/// them.
 #[derive(Deserialize)]
 struct ClearFields {
-    version: u64,
-    scheme: String,
     pubkey: String,
     threshold: u32,
     operators: u32,
     leaves: Leaves,
-    cache_checksum: String,
+    cache: CacheField,
 }
 
-/// The public fields of a keystore that a combiner takes, [`Keystore::combine_fields`].
+/// The public fields of a keystore that a combiner takes, [`Keystore::combine_fields`]. Its leaves are checked
+/// (step 3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CombineFields {
-    pub pubkey: [u8; 32],
+    pub pubkey: PublicKey,
     pub threshold: u32,
     pub operators: u32,
     pub leaves: Ranges,
-    pub cache_checksum: [u8; 32],
+    pub cache: CacheId,
+}
+
+/// The salt and IV of the `crypto` section and the `uuid` of a new keystore, random but for test vectors.
+#[derive(Clone, Copy, Debug)]
+pub struct Fixed {
+    pub salt: [u8; 32],
+    pub iv: [u8; 16],
+    pub uuid: [u8; 16],
+}
+
+impl Fixed {
+    pub fn random() -> Fixed {
+        let rng = &mut rand::rng();
+        Fixed {
+            salt: rng.random(),
+            iv: rng.random(),
+            uuid: rng.random(),
+        }
+    }
 }
 
 /// The key derivation of a new keystore.
@@ -268,8 +536,12 @@ fn apply_keystream(key: &[u8; DKLEN], iv: &[u8; 16], bytes: &mut [u8]) {
 
 /// The `crypto` section of ERC-8519 for `secret`, with a random salt and IV.
 pub fn encrypt(secret: &[u8], password: &[u8], kdf: Kdf) -> Crypto {
-    let rng = &mut rand::rng();
-    let (salt, iv): ([u8; 32], [u8; 16]) = (rng.random(), rng.random());
+    let fixed = Fixed::random();
+    encrypt_with(secret, password, kdf, &fixed.salt, &fixed.iv)
+}
+
+/// The `crypto` section of ERC-8519 for `secret`, with this salt and IV.
+pub fn encrypt_with(secret: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], iv: &[u8; 16]) -> Crypto {
     let kdf = match kdf {
         Kdf::Scrypt { log_n, r, p } => Module {
             function: "scrypt".into(),
@@ -284,7 +556,7 @@ pub fn encrypt(secret: &[u8], password: &[u8], kdf: Kdf) -> Crypto {
     };
     let key = decryption_key(password, &kdf).expect("valid kdf parameters");
     let mut ciphertext = secret.to_vec();
-    apply_keystream(&key, &iv, &mut ciphertext);
+    apply_keystream(&key, iv, &mut ciphertext);
     Crypto {
         kdf,
         checksum: Module {
@@ -322,9 +594,8 @@ pub fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, S
     Ok(bytes)
 }
 
-/// A random UUID of version 4.
-fn uuid() -> String {
-    let mut bytes: [u8; 16] = rand::rng().random();
+/// The UUID of version 4 of 16 random bytes.
+fn uuid(mut bytes: [u8; 16]) -> String {
     bytes[6] = bytes[6] & 0x0f | 0x40;
     bytes[8] = bytes[8] & 0x3f | 0x80;
     let hex = hex::encode(bytes);
@@ -338,18 +609,34 @@ fn uuid() -> String {
     )
 }
 
+/// The `N` bytes of the lowercase hex `text`, without `0x`, as the ERC's schema has them.
 fn hex_bytes<const N: usize>(text: &str, name: &str) -> Result<[u8; N], String> {
-    let bytes = hex::decode(text.strip_prefix("0x").unwrap_or(text)).ok();
+    let lower = text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let bytes = lower.then(|| hex::decode(text).ok()).flatten();
     bytes
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(format!("the {name} is not {N} bytes of hex"))
+        .ok_or(format!("the {name} is not {N} bytes of lowercase hex"))
+}
+
+/// Loading, step 1: the version and the scheme, before the KDF.
+fn check_version_scheme(version: Option<u64>, scheme: Option<&str>) -> Result<(), String> {
+    match (version, scheme) {
+        (Some(VERSION), Some(SCHEME)) => Ok(()),
+        (Some(VERSION), scheme) => Err(other_scheme(scheme)),
+        (version, _) => Err(format!("the keystore version {version:?} is not {VERSION}")),
+    }
 }
 
 impl Keystore {
-    /// A new keystore of `secret` under `password`.
-    pub fn new(secret: &Secret, public: &Public, password: &str, kdf: Kdf) -> Keystore {
+    /// A new keystore of `share` under `password`, with a random salt, IV and UUID.
+    pub fn new(share: &Share, public: &Public, password: &str, kdf: Kdf) -> Keystore {
+        Keystore::new_with(share, public, password, kdf, &Fixed::random())
+    }
+
+    /// A new keystore of `share` under `password`, with the salt, IV and UUID of `fixed`.
+    pub fn new_with(share: &Share, public: &Public, password: &str, kdf: Kdf, fixed: &Fixed) -> Keystore {
         Keystore {
-            crypto: encrypt(&secret.bytes(), &encode_password(password), kdf),
+            crypto: encrypt_with(&share.bytes(), &encode_password(password), kdf, &fixed.salt, &fixed.iv),
             description: format!(
                 "operator {} of a {}-of-{} threshold leanXMSS key",
                 public.index, public.threshold, public.operators
@@ -357,26 +644,33 @@ impl Keystore {
             scheme: SCHEME.into(),
             pubkey: hex::encode(public.pubkey),
             path: String::new(),
-            uuid: uuid(),
+            uuid: uuid(fixed.uuid),
             version: VERSION,
             threshold: public.threshold,
             operators: public.operators,
             index: public.index,
-            vrf_root: public.vrf.map(|(_, root)| hex::encode(root)),
-            vrf_slots: public.vrf.map(|(slots, _)| slots),
-            leaves: Leaves::of(&public.leaves),
-            cache_checksum: hex::encode(public.cache_checksum),
+            leaves: public.leaves.clone(),
+            layout: public.layout.clone(),
+            vrf: public.vrf.map(|vrf| VrfField {
+                root: hex::encode(vrf.root),
+                slots: LeafRange {
+                    first: vrf.slots.0,
+                    last: vrf.slots.1,
+                },
+            }),
+            cache: CacheField {
+                sha256: hex::encode(public.cache.sha256),
+                size: public.cache.size,
+                hash_tree_root: public.cache.hash_tree_root.map(hex::encode),
+            },
+            context: public.context.map(hex::encode),
         }
     }
 
     /// Parses a keystore, and refuses another version or scheme before it reads the other fields.
     pub fn parse(json: &str) -> Result<Keystore, String> {
         let value: Value = serde_json::from_str(json).map_err(|error| format!("the keystore is not JSON: {error}"))?;
-        match (value["version"].as_u64(), value["scheme"].as_str()) {
-            (Some(VERSION), Some(SCHEME)) => {}
-            (Some(VERSION), scheme) => return Err(format!("the keystore scheme {scheme:?} is not {SCHEME:?}")),
-            (version, _) => return Err(format!("the keystore version {version:?} is not {VERSION}")),
-        }
+        check_version_scheme(value["version"].as_u64(), value["scheme"].as_str())?;
         serde_json::from_value(value).map_err(|error| format!("the keystore is damaged: {error}"))
     }
 
@@ -402,55 +696,60 @@ impl Keystore {
             .map_err(|error| error.to_string())
     }
 
-    /// The clear fields.
+    /// The clear fields, decoded. It does not check the leaves, which is step 3 of Loading ([`Leaves::ranges`]).
     pub fn public(&self) -> Result<Public, String> {
-        let vrf = match (&self.vrf_root, self.vrf_slots) {
-            (Some(root), Some(slots)) => Some((slots, hex_bytes(root, "vrf_root")?)),
-            (None, None) => None,
-            _ => return Err("the keystore has only one of vrf_root and vrf_slots".into()),
+        let vrf = match &self.vrf {
+            Some(vrf) => Some(Vrf {
+                root: hex_bytes(&vrf.root, "vrf.root")?,
+                slots: (vrf.slots.first, vrf.slots.last),
+            }),
+            None => None,
         };
         Ok(Public {
             pubkey: hex_bytes(&self.pubkey, "pubkey")?,
             threshold: self.threshold,
             operators: self.operators,
             index: self.index,
+            leaves: self.leaves.clone(),
+            layout: self.layout.clone(),
             vrf,
-            leaves: self.leaves.ranges()?,
-            cache_checksum: hex_bytes(&self.cache_checksum, "cache_checksum")?,
+            cache: self.cache.id()?,
+            context: self.context.as_deref().map(|c| hex_bytes(c, "context")).transpose()?,
         })
     }
 
     /// The clear fields that a combiner needs from a keystore or from its public part (a keystore without `crypto`),
-    /// with the checks of the version and the scheme. It never reads `crypto`, which may be absent or anything.
+    /// with the checks of the version and the scheme (step 1) and of the leaves (step 3). It never reads `crypto`,
+    /// which may be absent or anything.
     pub fn combine_fields(json: &str) -> Result<CombineFields, String> {
+        let value: Value = serde_json::from_str(json).map_err(|error| format!("the keystore is not JSON: {error}"))?;
+        check_version_scheme(value["version"].as_u64(), value["scheme"].as_str())?;
         let fields: ClearFields =
-            serde_json::from_str(json).map_err(|error| format!("the keystore clear fields are damaged: {error}"))?;
-        if fields.version != VERSION {
-            return Err(format!("the keystore version {} is not {VERSION}", fields.version));
-        }
-        if fields.scheme != SCHEME {
-            return Err(format!("the keystore scheme {:?} is not {SCHEME:?}", fields.scheme));
-        }
+            serde_json::from_value(value).map_err(|error| format!("the keystore clear fields are damaged: {error}"))?;
         Ok(CombineFields {
             pubkey: hex_bytes(&fields.pubkey, "pubkey")?,
             threshold: fields.threshold,
             operators: fields.operators,
             leaves: fields.leaves.ranges()?,
-            cache_checksum: hex_bytes(&fields.cache_checksum, "cache_checksum")?,
+            cache: fields.cache.id()?,
         })
     }
 
-    /// The secret, after the checks of the version, the scheme and the password.
-    pub fn decrypt(&self, password: &str) -> Result<Secret, String> {
-        if self.version != VERSION {
-            return Err(format!("the keystore version {} is not {VERSION}", self.version));
-        }
-        if self.scheme != SCHEME {
-            return Err(format!("the keystore scheme {:?} is not {SCHEME:?}", self.scheme));
-        }
-        Secret::parse(&decrypt(&self.crypto, &encode_password(password))?)
+    /// Loading, step 1: the version and the scheme.
+    pub fn check_version_scheme(&self) -> Result<(), String> {
+        check_version_scheme(Some(self.version), Some(&self.scheme))
+    }
+
+    /// The share, after the checks of the version and the scheme (step 1) and of the password. It does not check the
+    /// share against the clear fields, which is step 2 ([`Public::check_share`]).
+    pub fn decrypt(&self, password: &str) -> Result<Share, String> {
+        check_version_scheme(Some(self.version), Some(&self.scheme))?;
+        Share::parse(&decrypt(&self.crypto, &encode_password(password))?)
     }
 }
+
+#[cfg(test)]
+pub mod schema;
 
 #[cfg(test)]
 mod tests {
@@ -460,7 +759,7 @@ mod tests {
     /// The scrypt and PBKDF2 test vectors of ERC-8519, which encrypt the account seed of ERC-8517 test case 0.
     const SCRYPT: &str = r#"{"crypto":{"kdf":{"function":"scrypt","params":{"dklen":64,"n":262144,"p":1,"r":8,"salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003"},"cipher":{"function":"aes-256-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2"}},"description":"This is a test keystore that uses scrypt to secure the secret.","scheme":"leanxmss","pubkey":"9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04","path":"m/5326/3600/1/0/0","uuid":"8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60","version":5}"#;
     const PBKDF2: &str = r#"{"crypto":{"kdf":{"function":"pbkdf2","params":{"dklen":64,"c":262144,"prf":"hmac-sha256","salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168"},"cipher":{"function":"aes-256-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8"}},"description":"This is a test keystore that uses PBKDF2 to secure the secret.","scheme":"leanxmss","pubkey":"9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04","path":"m/5326/3600/1/0/0","uuid":"3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34","version":5}"#;
-    const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
+    static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("erc"));
     const SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
 
     /// A cheap KDF for the tests.
@@ -468,7 +767,7 @@ mod tests {
 
     #[test]
     fn the_crypto_section_decrypts_both_test_vectors_of_erc_8519() {
-        let password = encode_password(PASSWORD);
+        let password = encode_password(&PASSWORD);
         assert_eq!(hex::encode(&password), "7465737470617373776f7264f09f9491");
         for json in [SCRYPT, PBKDF2] {
             let value: Value = serde_json::from_str(json).unwrap();
@@ -487,52 +786,263 @@ mod tests {
         type Derive = fn(&[u8], &Module) -> Result<Zeroizing<[u8; DKLEN]>, String>;
         let _: Derive = decryption_key;
         let _: fn(&str) -> Zeroizing<Vec<u8>> = encode_password;
-        let _: fn(&Secret) -> Zeroizing<Vec<u8>> = Secret::bytes;
+        let _: fn(&Share) -> Zeroizing<Vec<u8>> = Share::bytes;
     }
 
-    fn secret(vrf_seed: Option<[u8; 32]>) -> Secret {
-        // Operator 1 of 2-of-3: 2 term seeds and 3 pair keys.
-        let operator = [&[2, 1][..], &[7; 16], &[8; 32 * 5]].concat();
-        Secret { operator, vrf_seed }
+    /// Operator 1 of a 2-of-3 key: 2 term seeds and 3 pair keys, zero at its index.
+    fn share(vrf_seed: Option<[u8; 32]>) -> Share {
+        Share {
+            threshold: 2,
+            operators: 3,
+            index: 1,
+            public_parameter: [7; N],
+            term_seeds: vec![[8; 32], [9; 32]],
+            pair_keys: vec![[10; 32], [0; 32], [11; 32]],
+            vrf_seed,
+        }
     }
 
     fn public() -> Public {
         Public {
-            pubkey: [3; 32],
+            pubkey: [[3; N], [7; N]].concat().try_into().unwrap(),
             threshold: 2,
             operators: 3,
             index: 1,
-            vrf: Some((64, [4; 32])),
-            leaves: Ranges::new(vec![(0, 7), (1 << 30, (1 << 30) + 7)]).unwrap(),
-            cache_checksum: [5; 32],
+            leaves: Leaves::of(&Ranges::new(vec![(0, 7), (1 << 30, (1 << 30) + 7)]).unwrap()),
+            layout: None,
+            vrf: Some(Vrf {
+                root: [4; lean_vrf::VRF_VALUE_LEN],
+                slots: (0, 63),
+            }),
+            cache: CacheId {
+                sha256: [5; 32],
+                size: 1 << 20,
+                hash_tree_root: None,
+            },
+            context: None,
         }
+    }
+
+    /// The SSZ `ThresholdShare` against bytes laid out by hand (an independent Python script with `struct` and
+    /// `hashlib`): `[2, 3, 1]`, `P`, the offsets 35, 99 and 195, then the keys.
+    #[test]
+    fn the_share_is_the_ssz_threshold_share_of_the_erc() {
+        let bytes = share(Some([12; 32])).bytes();
+        assert_eq!(bytes.len(), 227);
+        assert_eq!(
+            hex::encode(&bytes[..SHARE_FIXED_SIZE]),
+            "02030107070707070707070707070707070707070707072300000063000000c3000000"
+        );
+        let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        assert_eq!(
+            sha(&bytes),
+            "f8957bcc453895e25c430443714a8c3c9c9319dd9d6f3aa0f8529f6088b16432"
+        );
+        assert_eq!(Share::parse(&bytes).unwrap(), share(Some([12; 32])));
+        let bytes = share(None).bytes();
+        assert_eq!(
+            sha(&bytes),
+            "265df9250b5feb5cf336141728c1b29e2fa00673e4e4e0535f3d49d82f262b14"
+        );
+        assert_eq!(Share::parse(&bytes).unwrap(), share(None));
+
+        // A noncanonical encoding is refused: a first offset past the fixed part, offsets out of order, a partial key,
+        // a trailing byte, two VRF seeds, or a short fixed part.
+        let full = share(Some([12; 32])).bytes().to_vec();
+        let with_offset = |k: usize, value: u32| {
+            let mut bytes = full.clone();
+            bytes[3 + N + 4 * k..3 + N + 4 * k + 4].copy_from_slice(&value.to_le_bytes());
+            bytes
+        };
+        let damaged = Err("the secret of the keystore is not an SSZ ThresholdShare".to_string());
+        assert_eq!(Share::parse(&with_offset(0, 36)), damaged);
+        assert_eq!(Share::parse(&with_offset(1, 200)), damaged);
+        assert_eq!(Share::parse(&with_offset(2, 190)), damaged);
+        assert_eq!(Share::parse(&[&full[..], &[0]].concat()), damaged);
+        assert_eq!(Share::parse(&[&full[..], &[0; 32]].concat()), damaged);
+        assert_eq!(Share::parse(&full[..32]), damaged);
+    }
+
+    /// The canonical term order is lexicographic on the sorted members, and differs from the order of the bit sets
+    /// from 3-of-5 on: operator 4 of 3-of-5 holds the pairs of 0..4, `{0,1} {0,2} {0,3} {1,2} {1,3} {2,3}`, while
+    /// their bit sets 3, 5, 9, 6, 10, 12 sort `{0,1} {0,2} {1,2} {0,3} {1,3} {2,3}`.
+    #[test]
+    fn the_term_seeds_are_in_canonical_term_order() {
+        let group = Group::shape(5, 3).unwrap();
+        let members = |k: usize| (0..5).filter(|&i| group.terms[k] >> i & 1 == 1).collect::<Vec<_>>();
+        let canonical: Vec<Vec<usize>> = canonical_terms(&group, 4).into_iter().map(members).collect();
+        assert_eq!(canonical, [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]);
+        let by_bit_set: Vec<Vec<usize>> = group.held(4).into_iter().map(members).collect();
+        assert_eq!(by_bit_set, [[0, 1], [0, 2], [1, 2], [0, 3], [1, 3], [2, 3]]);
+
+        // The seed of each term goes to its place in canonical order, and back.
+        let operator = Operator {
+            id: 4,
+            public_parameter: [1; N],
+            sk: group.held(4).iter().map(|&k| [k as u8; 32]).collect(),
+            k_ij: (0..5).map(|j| [(j != 4) as u8 * 50 + j as u8; 32]).collect(),
+        };
+        let share = Share::of(&group, &operator, None);
+        let firsts: Vec<u8> = share.term_seeds.iter().map(|seed| seed[0]).collect();
+        let expected: Vec<u8> = canonical_terms(&group, 4).iter().map(|&k| k as u8).collect();
+        assert_eq!(firsts, expected);
+        assert_ne!(firsts, operator.sk.iter().map(|seed| seed[0]).collect::<Vec<_>>());
+        let (back_group, back) = share.operator().unwrap();
+        assert_eq!(
+            (back_group, back.id, back.sk.clone(), back.k_ij.clone()),
+            (group, 4, operator.sk.clone(), operator.k_ij.clone())
+        );
+        // At 2-of-3 and 3-of-4 the two orders agree.
+        for (n, t) in [(3, 2), (4, 3)] {
+            let group = Group::shape(n, t).unwrap();
+            assert!((0..n).all(|i| canonical_terms(&group, i) == group.held(i)));
+        }
+        assert_eq!((binomial(4, 2), binomial(30, 15), binomial(3, 4)), (6, 155_117_520, 0));
     }
 
     #[test]
     fn a_keystore_round_trips_through_its_file_with_scrypt_and_pbkdf2() {
         let dir = temp_dir();
         for (k, kdf) in [FAST, Kdf::Pbkdf2 { c: 1000 }].into_iter().enumerate() {
-            for (secret, public) in [
-                (secret(Some([6; 32])), public()),
-                (secret(None), Public { vrf: None, ..public() }),
+            for (share, public) in [
+                (share(Some([6; 32])), public()),
+                (
+                    share(None),
+                    Public {
+                        vrf: None,
+                        layout: Some("gasper-v0".into()),
+                        context: Some([9; 32]),
+                        ..public()
+                    },
+                ),
             ] {
-                assert_eq!(secret.bytes().len(), 178 + 32 * secret.vrf_seed.is_some() as usize);
-                let keystore = Keystore::new(&secret, &public, "a password", kdf);
-                let path = dir.join(format!("keystore{k}{}.json", secret.vrf_seed.is_some()));
+                assert_eq!(share.bytes().len(), 195 + 32 * share.vrf_seed.is_some() as usize);
+                let keystore = Keystore::new(&share, &public, &crate::test_passwords::password("default"), kdf);
+                let path = dir.join(format!("keystore{k}{}.json", share.vrf_seed.is_some()));
                 keystore.write(&path).unwrap();
                 let read = Keystore::read(&path).unwrap();
                 assert_eq!(read, keystore);
                 assert_eq!(read.public().unwrap(), public);
-                assert_eq!(read.decrypt("a password").unwrap(), secret);
+                assert_eq!(
+                    read.decrypt(&crate::test_passwords::password("default")).unwrap(),
+                    share
+                );
+                assert_eq!(public.check_share(&share), Ok(()));
                 // A second write does not replace the file.
                 assert!(keystore.write(&path).is_err());
             }
         }
     }
 
+    /// The fields and their shapes are those of the ERC's table; the optional ones are absent unless set.
+    #[test]
+    fn the_keystore_json_has_the_fields_of_the_erc() {
+        let keystore = Keystore::new(
+            &share(Some([6; 32])),
+            &public(),
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
+        let value = serde_json::to_value(&keystore).unwrap();
+        let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut expected = [
+            "crypto",
+            "description",
+            "scheme",
+            "pubkey",
+            "path",
+            "uuid",
+            "version",
+            "threshold",
+            "operators",
+            "index",
+            "leaves",
+            "vrf",
+            "cache",
+        ];
+        expected.sort();
+        assert_eq!(keys, expected);
+        assert_eq!(
+            value["vrf"],
+            json!({"root": hex::encode([4; 40]), "slots": {"first": 0, "last": 63}})
+        );
+        assert_eq!(value["cache"], json!({"sha256": hex::encode([5; 32]), "size": 1 << 20}));
+        assert_eq!(
+            (&value["path"], &value["version"], &value["scheme"]),
+            (&json!(""), &json!(5), &json!(SCHEME))
+        );
+        let text = keystore.to_json();
+        let order: Vec<usize> = [
+            "\"crypto\"",
+            "\"scheme\"",
+            "\"version\"",
+            "\"leaves\"",
+            "\"vrf\"",
+            "\"cache\"",
+        ]
+        .iter()
+        .map(|key| text.find(key).unwrap())
+        .collect();
+        assert!(order.is_sorted(), "the fields are in the ERC's order");
+    }
+
+    /// The keystore satisfies the ERC's JSON schema, but for the two patterns of 64 hex characters that the ERC gives
+    /// the 40-byte `pubkey` and `vrf.root`; with those fixed it satisfies it whole.
+    #[test]
+    fn the_keystore_satisfies_the_json_schema_of_the_erc() {
+        use crate::keystore::schema::{ERC_SCHEMA_3DAB0A8A, fixed_schema, validate};
+        let erc: Value = serde_json::from_str(ERC_SCHEMA_3DAB0A8A).unwrap();
+        let with_vrf = Keystore::new(
+            &share(Some([6; 32])),
+            &public(),
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
+        let optional = Public {
+            vrf: None,
+            layout: Some("gasper-v0".into()),
+            context: Some([9; 32]),
+            ..public()
+        };
+        let without_vrf = Keystore::new(
+            &share(None),
+            &optional,
+            &crate::test_passwords::password("default"),
+            Kdf::Pbkdf2 { c: 1000 },
+        );
+        let (with_vrf, without_vrf) = (
+            serde_json::to_value(with_vrf).unwrap(),
+            serde_json::to_value(without_vrf).unwrap(),
+        );
+        assert_eq!(validate(&erc, &with_vrf), ["/pubkey: pattern", "/vrf/root: pattern"]);
+        assert_eq!(validate(&erc, &without_vrf), ["/pubkey: pattern"]);
+        assert_eq!(validate(&fixed_schema(), &with_vrf), Vec::<String>::new());
+        assert_eq!(validate(&fixed_schema(), &without_vrf), Vec::<String>::new());
+        // The validator does reject: a missing field, another scheme, a count of leaves, a long context.
+        let mut changed = with_vrf.clone();
+        changed.as_object_mut().unwrap().remove("cache");
+        changed["scheme"] = json!("leanxmss");
+        changed["leaves"] = json!(16);
+        changed["context"] = json!("00");
+        assert_eq!(
+            validate(&fixed_schema(), &changed),
+            [
+                "/cache: required",
+                "/context: pattern",
+                "/leaves: type",
+                "/scheme: enum"
+            ]
+        );
+    }
+
     #[test]
     fn a_keystore_refuses_a_wrong_password_a_changed_ciphertext_or_checksum_another_scheme_or_version() {
-        let keystore = Keystore::new(&secret(Some([6; 32])), &public(), "a password", FAST);
+        let keystore = Keystore::new(
+            &share(Some([6; 32])),
+            &public(),
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
         let wrong = Err("the password is wrong or the keystore is damaged".to_string());
         assert_eq!(keystore.decrypt("another password"), wrong);
         // The control codes and the NFKD form do not change the password.
@@ -541,13 +1051,16 @@ mod tests {
         let mut ciphertext = hex::decode(&changed.crypto.cipher.message).unwrap();
         ciphertext[17] ^= 1;
         changed.crypto.cipher.message = hex::encode(ciphertext);
-        assert_eq!(changed.decrypt("a password"), wrong);
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), wrong);
         let mut changed = keystore.clone();
         changed.crypto.checksum.message = hex::encode([0; 32]);
-        assert_eq!(changed.decrypt("a password"), wrong);
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), wrong);
         let mut changed = keystore.clone();
         changed.crypto.kdf.params["dklen"] = json!(32);
-        assert_eq!(changed.decrypt("a password"), Err("the kdf dklen must be 64".into()));
+        assert_eq!(
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err("the kdf dklen must be 64".into())
+        );
 
         let json = |change: &dyn Fn(&mut Value)| {
             let mut value = serde_json::to_value(&keystore).unwrap();
@@ -555,60 +1068,153 @@ mod tests {
             Keystore::parse(&value.to_string())
         };
         assert_eq!(json(&|_| {}), Ok(keystore.clone()));
-        assert_eq!(
-            json(&|value| value["scheme"] = json!("leanxmss")),
-            Err("the keystore scheme Some(\"leanxmss\") is not \"tlxmss\"".into())
-        );
+        let other = "the keystore scheme Some(\"leanxmss\") is not \"leanxmss-threshold-prawns-v0\"";
+        assert_eq!(json(&|value| value["scheme"] = json!("leanxmss")), Err(other.into()));
         assert_eq!(
             json(&|value| value["version"] = json!(4)),
             Err("the keystore version Some(4) is not 5".into())
         );
         // An ERC-8519 keystore of a single key has another scheme.
-        assert_eq!(
-            Keystore::parse(SCRYPT),
-            Err("the keystore scheme Some(\"leanxmss\") is not \"tlxmss\"".into())
-        );
+        assert_eq!(Keystore::parse(SCRYPT), Err(other.into()));
+        // Loading, step 1: the version and the scheme are checked before the KDF, which here could not run.
         let mut changed = keystore.clone();
+        changed.crypto.kdf.function = "no such kdf".into();
+        assert_eq!(
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err("unknown kdf no such kdf".into())
+        );
         changed.scheme = "leanxmss".into();
         assert_eq!(
-            changed.decrypt("a password"),
-            Err("the keystore scheme \"leanxmss\" is not \"tlxmss\"".into())
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err(other.into())
         );
-        let mut changed = keystore;
+        changed.scheme = SCHEME.into();
         changed.version = 4;
         assert_eq!(
-            changed.decrypt("a password"),
-            Err("the keystore version 4 is not 5".into())
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err("the keystore version Some(4) is not 5".into())
+        );
+        // The hex fields are lowercase, without 0x.
+        let mut changed = keystore;
+        changed.pubkey = format!("0x{}", changed.pubkey);
+        assert_eq!(
+            changed.public().err(),
+            Some("the pubkey is not 40 bytes of lowercase hex".into())
         );
     }
 
-    /// The leaves are a list of ranges; the count of a power-of-two prefix, as before the ranges, reads as that prefix.
+    /// Loading, step 2: each check of the share against the clear fields.
     #[test]
-    fn the_leaves_are_a_list_of_ranges_and_a_count_of_the_earlier_format_reads_as_its_prefix() {
-        let keystore = Keystore::new(&secret(None), &Public { vrf: None, ..public() }, "a password", FAST);
+    fn a_share_that_does_not_match_the_clear_fields_is_refused() {
+        let public = public();
+        let check = |change: &dyn Fn(&mut Share)| {
+            let mut share = share(Some([6; 32]));
+            change(&mut share);
+            public.check_share(&share).err()
+        };
+        assert_eq!(check(&|_| {}), None);
+        let shape = Some("the share does not match the threshold, operators or index of the keystore".to_string());
+        assert_eq!(check(&|share| share.threshold = 3), shape);
+        assert_eq!(check(&|share| share.operators = 4), shape);
+        assert_eq!(check(&|share| share.index = 2), shape);
+        assert_eq!(
+            check(&|share| share.public_parameter[0] ^= 1),
+            Some("the public parameter of the share is not the second half of pubkey".into())
+        );
+        assert_eq!(
+            check(&|share| share.term_seeds.push([1; 32])),
+            Some("the share has 3 term seeds, not C(2, 1) = 2".into())
+        );
+        assert_eq!(
+            check(&|share| share.pair_keys.pop().map(drop).unwrap()),
+            Some("the share has 2 pair keys, not 3".into())
+        );
+        assert_eq!(
+            check(&|share| share.pair_keys[1] = [1; 32]),
+            Some("the pair key of the share at its index 1 is not zero".into())
+        );
+        assert_eq!(
+            check(&|share| share.vrf_seed = None),
+            Some("the keystore has a vrf and the share no VRF seed".into())
+        );
+        let without = Public {
+            vrf: None,
+            ..public.clone()
+        };
+        assert_eq!(
+            without.check_share(&share(Some([6; 32]))).err(),
+            Some("the share has a VRF seed and the keystore no vrf".into())
+        );
+        let bad_shape = Public {
+            index: 3,
+            ..public.clone()
+        };
+        assert!(bad_shape.check_share(&share(None)).unwrap_err().contains("index < n"));
+        let big = Public {
+            threshold: 16,
+            operators: 31,
+            index: 0,
+            ..public.clone()
+        };
+        assert!(
+            big.check_share(&share(None))
+                .unwrap_err()
+                .contains("more than MAX_TERMS")
+        );
+        let bad_shape = Public { threshold: 4, ..public };
+        assert!(bad_shape.check_share(&share(None)).unwrap_err().contains("t <= n"));
+    }
+
+    /// Loading, step 3: the leaves are 1 to 16 sorted, disjoint ranges with `first <= last < 2^32`.
+    #[test]
+    fn the_leaves_are_a_list_of_valid_ranges() {
+        let keystore = Keystore::new(
+            &share(None),
+            &Public { vrf: None, ..public() },
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
         let value = serde_json::to_value(&keystore).unwrap();
         let ranges = json!([{"first": 0, "last": 7}, {"first": 1 << 30, "last": (1 << 30) + 7}]);
         assert_eq!(value["leaves"], ranges);
         let with = |leaves: Value| {
             let mut value = value.clone();
             value["leaves"] = leaves;
-            Keystore::parse(&value.to_string())
-                .and_then(|keystore| keystore.public())
-                .map(|public| public.leaves)
+            Keystore::parse(&value.to_string()).and_then(|keystore| keystore.leaves.ranges())
         };
-        assert_eq!(with(json!(16)), Ranges::prefix(16));
-        assert_eq!(
-            with(json!(12)),
-            Err("the keystore leaves 12 are not a power of two".into())
-        );
-        assert!(with(json!([{"first": 8, "last": 9}, {"first": 0, "last": 3}])).is_err());
-        assert!(with(json!([])).is_err());
+        assert!(with(ranges).is_ok());
+        assert!(with(json!(16)).is_err());
         assert!(with(json!("16")).is_err());
+        assert!(with(json!([])).unwrap_err().contains("at least one range"));
+        assert!(with(json!([{"first": 9, "last": 8}])).unwrap_err().contains("empty"));
+        assert!(
+            with(json!([{"first": 8, "last": 9}, {"first": 0, "last": 3}]))
+                .unwrap_err()
+                .contains("not sorted")
+        );
+        assert!(
+            with(json!([{"first": 0, "last": 9}, {"first": 9, "last": 12}]))
+                .unwrap_err()
+                .contains("overlap")
+        );
+        assert!(
+            with(json!([{"first": 0, "last": 1u64 << 32}]))
+                .unwrap_err()
+                .contains("damaged")
+        );
+        let many: Vec<Value> = (0..17).map(|k| json!({"first": 4 * k, "last": 4 * k + 1})).collect();
+        assert!(with(json!(many)).unwrap_err().contains("at most 16"));
+        // tlxmss also refuses adjacent ranges that are not merged.
+        assert!(
+            with(json!([{"first": 0, "last": 7}, {"first": 8, "last": 9}]))
+                .unwrap_err()
+                .contains("merged")
+        );
     }
 
     #[test]
     fn a_uuid_has_version_4() {
-        let uuid = uuid();
+        let uuid = uuid(rand::random());
         assert_eq!((uuid.len(), &uuid[14..15], &uuid[8..9]), (36, "4", "-"));
         assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
     }

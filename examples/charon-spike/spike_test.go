@@ -81,11 +81,16 @@ func openSigners(t *testing.T, sh shape, recordsDir string) []*Signer {
 	return signers
 }
 
-func rootFor(instance int64, salt string) [32]byte {
+// rootFor is a signing root of 32 bytes and the 8 zero bytes that pad it to the 40 bytes that leanXMSS signs.
+func rootFor(instance int64, salt string) [RootSize]byte {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], uint64(instance))
 
-	return sha256.Sum256(append([]byte(salt), b[:]...))
+	var root [RootSize]byte
+	digest := sha256.Sum256(append([]byte(salt), b[:]...))
+	copy(root[:], digest[:])
+
+	return root
 }
 
 func same(p Proposal, n int) []Proposal {
@@ -121,10 +126,10 @@ func requireSignedBy(t *testing.T, signers []*Signer, p Proposal, results []Resu
 	}
 
 	sig := results[nodes[0]].Signature
-	require.Len(t, sig, 1556)
+	require.Len(t, sig, SignatureSize)
 	require.Equal(t, p.Leaf, binary.LittleEndian.Uint32(sig[:4]))
 	require.True(t, Verify(signers[0].PublicKey, p.Root, sig[:]))
-	require.False(t, Verify(signers[0].PublicKey, [32]byte{1}, sig[:]))
+	require.False(t, Verify(signers[0].PublicKey, [RootSize]byte{1}, sig[:]))
 }
 
 // shareAudit checks every broadcast message for round-1 shares outside COMMITs and counts what it saw.
@@ -255,7 +260,7 @@ func TestSameSignatureForEveryQuorum(t *testing.T) {
 				require.NotContains(t, quorum, outside)
 				combiner := signers[outside]
 
-				var r1 [][16]byte
+				var r1 [][ValueSize]byte
 
 				for _, j := range quorum {
 					share, err := signers[j].Round1Share(leaf, quorum, Round1Context(7, 1))
@@ -426,7 +431,7 @@ func TestSharesOnlyOnCommit(t *testing.T) {
 	}
 
 	// The checker itself flags a share on another message type, or a COMMIT with shares nested in a ROUND-CHANGE.
-	share := map[uint32][16]byte{3: {1}}
+	share := map[uint32][ValueSize]byte{3: {1}}
 	require.Error(t, CheckShares(Msg{typ: qbft.MsgPrepare, Round1: share}))
 	require.Error(t, CheckShares(Msg{typ: qbft.MsgRoundChange, just: []qbft.Msg[int64, Proposal, Proposal]{Msg{typ: qbft.MsgCommit, Round1: share}}}))
 	require.NoError(t, CheckShares(Msg{typ: qbft.MsgDecided, just: []qbft.Msg[int64, Proposal, Proposal]{Msg{typ: qbft.MsgCommit, Round1: share}}}))
@@ -455,7 +460,7 @@ func TestRefuseOtherRoot(t *testing.T) {
 
 			for i, res := range RunDuty(tctx, cfg, 3002, same(b, sh.n)) {
 				require.ErrorIs(t, res.Err, ErrRefused, "node %d", i)
-				require.Contains(t, res.Err.Error(), fmt.Sprintf("acknowledgement%d holds another message", leaf))
+				require.Contains(t, res.Err.Error(), fmt.Sprintf("leaf %d holds another root", leaf))
 			}
 
 			// Reopen the key shares on the same records; round 2 for B is still refused, for A still served.
@@ -467,7 +472,7 @@ func TestRefuseOtherRoot(t *testing.T) {
 			quorum := liveNodes(sh.t)
 			combiner := signers[sh.n-1]
 
-			var shares [][16]byte
+			var shares [][ValueSize]byte
 
 			for _, j := range quorum {
 				share, err := signers[j].Round1Share(leaf, quorum, Round1Context(9, 1))
@@ -583,7 +588,7 @@ func TestStepCosts(t *testing.T) {
 
 			t0 := time.Now()
 
-			var r1 [][16]byte
+			var r1 [][ValueSize]byte
 
 			for _, j := range quorum {
 				share, err := signers[j].Round1Share(leaf, quorum, ctx)

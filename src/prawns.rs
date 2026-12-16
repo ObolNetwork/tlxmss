@@ -1,12 +1,12 @@
 //! This module implements the quorum signing of the leanXMSS note, with the threshold PRF of [PRAWNS].
 //!
-//! - `F(x)` is the XOR of `H16(PRF || k_T || x)` over all terms `T`, so the holders of the terms share `F(x)` with no
+//! - `F(x)` is the XOR of `H18(PRF || k_T || x)` over all terms `T`, `x` a compressed address of one of the crate's types, so the holders of the terms share `F(x)` with no
 //!   messages.
 //! - `seed_T` keys the PRF, and `k_ij` keys the signing masks. The ceremonies also use them as PRSS keys under the tag
 //!   `rss-prss`, which keeps the streams apart.
 //! - A quorum of `t` operators holds every term, because a term contains only `t - 1` operators. Each term goes to its
 //!   first holder in the quorum.
-//! - A signer masks its part with `H16(MASK || k_ij || x || m || J)` for each co-signer `j`.
+//! - A signer masks its part with `H18(MASK || k_ij || x || m || J)` for each co-signer `j`.
 //!   - The masks cancel only among parts with the same `x`, `m` and `J`.
 //!   - So parts of signings that differ in one of them do not combine.
 //! - The tag blocks `PRF` and `MASK` are a difference from the note, which hashes the key first. They keep the PRF and
@@ -26,7 +26,9 @@ use tracing::instrument;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::node::net::Channel;
-use crate::wots::{self, CHAIN_LEN, Digest, Message, V, prf_address, randomizer_address, xor};
+use crate::wots::{
+    self, CHAIN_LEN, Digest, MESSAGE_LEN, Message, N, PrfInput, V, prf_address, randomizer_address, xor,
+};
 
 /// The tag of the threshold PRF.
 pub const PRF: &Tag = &tag(b"tlxmss-prf");
@@ -155,10 +157,14 @@ impl Group {
 /// A tag block, the first 32 bytes of each input of `H` except `Th`.
 pub type Tag = [u8; 32];
 
-/// The tag block of `name`, the ASCII name padded on the right with `_` to 32 bytes. Bytes 24 to 31 of each `Th` input
-/// `P || A || payload` are the zero bytes of the address `A`. A tag block has no zero byte, so no `Th` input starts
-/// with a tag block. A tag of 24 bytes or fewer can be equal to the start of a `Th` input, so a tag block is as long as
-/// `P || A`.
+/// The tag block of `name`, the ASCII name padded on the right with `_` to 32 bytes.
+///
+/// - Bytes 20 to 28 of each `Th` input `P || ADRSc || x` are the layer and the tree of the compressed address, zero
+///   at layer 0 and tree 0, as leanXMSS has them. A tag block has no zero byte, so no `Th` input starts with a tag
+///   block. A tag of 20 bytes or fewer could equal the start of a `Th` input, so a tag block is longer.
+/// - leanXMSS hashes two inputs that `Th` does not frame, both of a fixed length: the first randomizer (116 bytes,
+///   starting with the secret `SK.prf`) and the message digest (124 bytes, starting with the randomizer). The inputs
+///   of the threshold PRF (86 bytes) and of the masks (130 bytes) have neither length.
 pub const fn tag(name: &[u8]) -> Tag {
     assert!(name.len() <= 32, "a tag name has more than 32 bytes");
     let mut block = [b'_'; 32];
@@ -182,28 +188,33 @@ pub fn tagged_hash(tag: &Tag, parts: &[&[u8]]) -> Key {
 }
 
 pub fn truncated_hash(tag: &Tag, parts: &[&[u8]]) -> Digest {
-    tagged_hash(tag, parts)[..16].try_into().unwrap()
+    keccak256::truncate(tagged_hash(tag, parts))
 }
 
-/// The XOR of `H16(PRF || k_T || x)` over the seeds `k_T`. With the seeds of all terms, it is the threshold PRF `F(x)`.
-pub fn prf(seeds: &[Key], x: Digest) -> Digest {
+/// The bytes of an input of the threshold PRF, `PRF || k_T || x`.
+const PRF_INPUT_LEN: usize = 32 + 32 + wots::ADRS_LEN;
+const _: () = assert!(PRF_INPUT_LEN == 86 && 32 + 32 + wots::ADRS_LEN + MESSAGE_LEN + 4 == 130);
+
+/// The XOR of `H18(PRF || k_T || x)` over the seeds `k_T`. With the seeds of all terms, it is the threshold PRF `F(x)`.
+pub fn prf(seeds: &[Key], x: PrfInput) -> Digest {
     let mut inputs = Zeroizing::new([&PRF[..], &[0; 32], &x].concat().repeat(seeds.len()));
     inputs
-        .chunks_mut(80)
+        .chunks_mut(PRF_INPUT_LEN)
         .zip(seeds)
         .for_each(|(input, seed)| input[32..64].copy_from_slice(seed));
     let mut digests = vec![0; 32 * seeds.len()];
-    keccak256::hash_many(&inputs, 80, &mut digests);
+    keccak256::hash_many(&inputs, PRF_INPUT_LEN, &mut digests);
     digests
         .chunks(32)
-        .map(|digest| digest[..16].try_into().unwrap())
-        .fold([0; 16], xor)
+        .map(|digest| digest[..N].try_into().unwrap())
+        .fold([0; N], xor)
 }
 
 /// `Eval` of PRAWNS at each `x`. It gives the part of this operator for `F(x)` in the quorum `J`, with the masks of
-/// the evaluation context `ec`. The context is the signed message of 32 bytes, so the mask input has one layout. The
+/// the evaluation context `ec`. The context is the signed message of `MESSAGE_LEN` bytes, so the mask input has one
+/// layout. The
 /// pool of leanVM hashes each chunk of seeds at each `x` as one task.
-pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], xs: &[Digest], ec: &[u8]) -> Vec<Digest> {
+pub fn eval(group: &Group, operator: &Operator, quorum: &[usize], xs: &[PrfInput], ec: &[u8]) -> Vec<Digest> {
     eval_masked(group, operator, quorum, xs, MASK, ec)
 }
 
@@ -212,11 +223,11 @@ pub fn eval_masked(
     group: &Group,
     operator: &Operator,
     quorum: &[usize],
-    xs: &[Digest],
+    xs: &[PrfInput],
     mask_tag: &Tag,
     ec: &[u8],
 ) -> Vec<Digest> {
-    assert_eq!(ec.len(), 32);
+    assert_eq!(ec.len(), MESSAGE_LEN);
     let quorum_bits = quorum.iter().map(|&j| 1u32 << j).sum::<u32>().to_le_bytes();
     // The capacity is set first, so the copies of the seeds never move to a larger buffer and leave the old one behind.
     let mut seeds = Zeroizing::new(Vec::with_capacity(operator.sk.len()));
@@ -237,7 +248,7 @@ pub fn eval_masked(
                 .filter(|&&j| j != operator.id)
                 .map(|&j| truncated_hash(mask_tag, &[&operator.k_ij[j], x, ec, &quorum_bits]))
                 .chain(sums.iter().copied())
-                .fold([0; 16], xor)
+                .fold([0; N], xor)
         })
         .collect()
 }
@@ -251,7 +262,7 @@ pub async fn combine(
     group: &Group,
     operator: &Operator,
     quorum: &[usize],
-    xs: &[Digest],
+    xs: &[PrfInput],
     ec: &[u8],
 ) -> Result<Vec<Digest>, String> {
     let own = match quorum.contains(&operator.id) {
@@ -259,17 +270,17 @@ pub async fn combine(
         false => vec![],
     };
     let received = channel.exchange_bytes(vec![own.concat(); group.n]).await?;
-    let short = |&&j: &&usize| j != operator.id && received[j].len() < 16 * xs.len();
+    let short = |&&j: &&usize| j != operator.id && received[j].len() < N * xs.len();
     if let Some(j) = quorum.iter().find(short) {
         return Err(format!("operator {j} sends a short part"));
     }
     Ok((0..xs.len())
         .map(|k| {
-            quorum.iter().fold([0; 16], |value, &j| {
+            quorum.iter().fold([0; N], |value, &j| {
                 let part = if j == operator.id {
                     own[k]
                 } else {
-                    received[j][16 * k..16 * k + 16].try_into().unwrap()
+                    received[j][N * k..N * k + N].try_into().unwrap()
                 };
                 xor(value, part)
             })
@@ -277,11 +288,12 @@ pub async fn combine(
         .collect())
 }
 
-/// Signs the 32-byte message `m` at key `e` with a quorum, in two rounds and with no MPC.
+/// Signs the message `m` at key `e` with a quorum, in two rounds and with no MPC.
 ///
 /// - It runs PRAWNS `Sign` and `Combine` at each signer and returns the randomizer and the chain values, the part of
 ///   the leanXMSS signature between the leaf index and the path.
-/// - `cpk` holds the published rows of the chains of key `e`, and `c_e` is the commitment of `F(A_rnd(e))`.
+/// - `cpk` holds the published rows of the chains of key `e`, `c_e` is the commitment of `F(A_rnd(e))`, and `root` is
+///   the Merkle root of the key, which leanXMSS's message digest hashes.
 /// - The evaluation context of the masks is `m`.
 pub async fn sign(
     channel: &mut Channel,
@@ -290,14 +302,14 @@ pub async fn sign(
     quorum: &[usize],
     e: u32,
     m: &Message,
-    (cpk, c_e): (&[ChainRow], &Digest),
+    (cpk, c_e, root): (&[ChainRow], &Digest, &Digest),
 ) -> Result<Vec<u8>, String> {
-    let secret = combine(channel, group, operator, quorum, &[randomizer_address(e, 0)], m).await?[0];
+    let secret = combine(channel, group, operator, quorum, &[randomizer_address(e)], m).await?[0];
     if wots::commitment(&operator.public_parameter, e, secret) != *c_e {
         return Err("the randomizer value does not match its commitment".into());
     }
     let reveal = async |digits: &[usize; V]| {
-        let xs: Vec<Digest> = (0..V)
+        let xs: Vec<PrfInput> = (0..V)
             .filter(|&chain| digits[chain] < 3)
             .map(|chain| prf_address(e, chain, digits[chain]))
             .collect();
@@ -321,7 +333,7 @@ pub async fn sign(
             None => Ok(sigma),
         }
     };
-    wots::wots_sign(&operator.public_parameter, &secret, e, m, reveal).await
+    wots::wots_sign(&operator.public_parameter, root, &secret, e, m, reveal).await
 }
 
 #[cfg(test)]
@@ -339,8 +351,8 @@ pub mod tests {
     use crate::dealer;
     use crate::node::net::{Network, pack};
     use crate::prawns::*;
+    use crate::wots::LOG_LIFETIME;
     use crate::wots::tests::signature;
-    use crate::wots::{LOG_LIFETIME, address, tweak};
 
     /// Runs `run` at each operator of a `t`-of-`(2t - 1)` group in memory, with the [`crate::node::net::memory`]
     /// transport in place of TCP. Each operator gets its network and the random seeds of all terms.
@@ -428,19 +440,19 @@ pub mod tests {
             let rng = &mut StdRng::from_os_rng();
             let (all_seeds, all_pairs) = dealer::secrets(&group, rng);
             let operators: Vec<Operator> = (0..group.n)
-                .map(|id| dealer::operator(&group, id, [9; 16], &all_seeds, &all_pairs))
+                .map(|id| dealer::operator(&group, id, [9; N], &all_seeds, &all_pairs))
                 .collect();
-            let x = address(&tweak(0, 2, 3).step(1));
+            let x = prf_address(3, 2, 1);
             let expected = all_seeds
                 .iter()
                 .map(|seed| truncated_hash(PRF, &[seed, &x]))
-                .fold([0; 16], xor);
+                .fold([0; N], xor);
             for set in (0..1u32 << group.n).filter(|s| s.count_ones() as usize == t) {
                 let quorum: Vec<usize> = (0..group.n).filter(|id| set >> id & 1 == 1).collect();
                 let combined = quorum
                     .iter()
-                    .map(|&id| eval(&group, &operators[id], &quorum, &[x], &[0; 32])[0])
-                    .fold([0; 16], xor);
+                    .map(|&id| eval(&group, &operators[id], &quorum, &[x], &[0; MESSAGE_LEN])[0])
+                    .fold([0; N], xor);
                 assert_eq!(combined, expected, "{t}-of-{}", group.n);
             }
         }
@@ -472,7 +484,7 @@ pub mod tests {
 
     #[test]
     fn a_quorum_signature_passes_the_upstream_verifier_and_a_tampered_row_or_commitment_aborts_it() {
-        let (public_parameter, message, quorum, e) = ([9; 16], [3; 32], [1, 2], 9);
+        let (public_parameter, message, quorum, e) = ([9; N], [3; MESSAGE_LEN], [1, 2], 9);
         let group = Group::new(2);
         let (_, k_ij) = dealer::secrets(&group, &mut StdRng::from_os_rng());
         local_networks(2, async |network, all_seeds| {
@@ -481,29 +493,31 @@ pub mod tests {
             }
             let (pk, levels, cpk, commitments) = dealt_tree(&all_seeds, public_parameter, 16);
             let (cpk, c_e) = (&cpk[V * e as usize..V * (e as usize + 1)], commitments[e as usize]);
+            let root: Digest = pk[..N].try_into().unwrap();
             let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
             let sign = async |cpk: &[ChainRow], c_e: &Digest| {
                 let sent = network.sent.load(Ordering::Relaxed);
                 let mut channel = network.channel_among(&quorum);
-                let outcome = sign(&mut channel, &group, &operator, &quorum, e, &message, (cpk, c_e)).await;
+                let outcome = sign(&mut channel, &group, &operator, &quorum, e, &message, (cpk, c_e, &root)).await;
                 (outcome, network.sent.load(Ordering::Relaxed) - sent)
             };
             let wots = sign(cpk, &c_e).await.0.unwrap();
             let full = signature(e, &wots, &wots::path(&levels, e as usize));
             assert!(wots::verify(&pk, &message, &full));
-            assert!(!wots::verify(&pk, &[4; 32], &full));
-            let randomizer = wots[..16].try_into().unwrap();
-            let digits = codeword(&message_digest(&public_parameter, e, &randomizer, &message));
+            assert!(!wots::verify(&pk, &[4; MESSAGE_LEN], &full));
+            assert_eq!(full.len(), wots::SIG_SIZE);
+            let randomizer = wots[..wots::RANDOMIZER_LEN].try_into().unwrap();
+            let digits = codeword(&message_digest(&randomizer, &public_parameter, &root, e, &message));
             // The signing grinds to the same digits again. Only the row of the last chain below position 3 changes,
             // so every chain must be checked.
             let chain = digits.unwrap().iter().rposition(|&digit| digit < 3).unwrap();
             let mut tampered_rows = cpk.to_vec();
-            tampered_rows[chain] = tampered_rows[chain].map(|digest| xor(digest, [1; 16]));
+            tampered_rows[chain] = tampered_rows[chain].map(|digest| xor(digest, [1; N]));
             let outcome = sign(&tampered_rows, &c_e).await.0;
             assert_eq!(outcome, Err(format!("chain {chain} does not lead to its end")));
             // Each signer sends only its part of `F(A_rnd(e))` to its co-signer, so `reveal` never runs.
-            let no_reveal = 8 * pack(&[0; 16]).len() as u64;
-            let outcome = sign(cpk, &xor(c_e, [1; 16])).await;
+            let no_reveal = 8 * pack(&[0; N]).len() as u64;
+            let outcome = sign(cpk, &xor(c_e, [1; N])).await;
             assert_eq!(
                 outcome,
                 (
@@ -517,20 +531,30 @@ pub mod tests {
     #[test]
     fn each_operator_combines_the_same_signature_that_passes_the_upstream_verifier_and_a_tampered_commitment_aborts_it()
     {
-        let (public_parameter, message, quorum, e) = ([9; 16], [3; 32], [0, 1], 1);
+        let (public_parameter, message, quorum, e) = ([9; N], [3; MESSAGE_LEN], [0, 1], 1);
         let group = Group::new(2);
         let (_, k_ij) = dealer::secrets(&group, &mut StdRng::from_os_rng());
         let outcomes = local_networks(2, async |network, all_seeds| {
             let (pk, levels, cpk, commitments) = dealt_tree(&all_seeds, public_parameter, 2);
             let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
+            let root: Digest = pk[..N].try_into().unwrap();
             let sign = async |c_e: &Digest| {
                 let mut channel = network.channel();
-                sign(&mut channel, &group, &operator, &quorum, e, &message, (&cpk[V..], c_e)).await
+                sign(
+                    &mut channel,
+                    &group,
+                    &operator,
+                    &quorum,
+                    e,
+                    &message,
+                    (&cpk[V..], c_e, &root),
+                )
+                .await
             };
             // Operator 2 is outside the quorum. It sends no part and combines the parts of the quorum.
             let full = signature(e, &sign(&commitments[1]).await.unwrap(), &wots::path(&levels, 1));
             assert!(wots::verify(&pk, &message, &full));
-            (full, sign(&xor(commitments[1], [1; 16])).await)
+            (full, sign(&xor(commitments[1], [1; N])).await)
         });
         let tampered = Err("the randomizer value does not match its commitment".to_string());
         assert!(
@@ -543,38 +567,39 @@ pub mod tests {
     #[test]
     fn a_quorum_member_that_encodes_its_parts_itself_passes_and_a_short_part_in_round_1_or_2_aborts_each_other_operator()
      {
-        let (public_parameter, message, quorum) = ([9; 16], [3; 32], [0, 1]);
+        let (public_parameter, message, quorum) = ([9; N], [3; MESSAGE_LEN], [0, 1]);
         let group = Group::new(2);
         let (_, k_ij) = dealer::secrets(&group, &mut StdRng::from_os_rng());
         for short_round in [0, 1, 2] {
             let outcomes = local_networks(2, async |network, all_seeds| {
-                let (_, cpk, commitments) = dealer::keygen_wots(&all_seeds, public_parameter, &[0]);
+                let (leaves, cpk, commitments) = dealer::keygen_wots(&all_seeds, public_parameter, &[0]);
+                let root = wots::levels(&public_parameter, leaves)[LOG_LIFETIME][0];
                 let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
                 let mut channel = network.channel();
                 if network.id != 1 {
-                    let key = (&cpk[..], &commitments[0]);
+                    let key = (&cpk[..], &commitments[0], &root);
                     return sign(&mut channel, &group, &operator, &quorum, 0, &message, key).await;
                 }
                 // Operator 1 encodes its parts with the mask context of the message. Its part of round `short_round`
                 // has one byte less.
-                let parts = |xs: &[Digest], round: usize| {
+                let parts = |xs: &[PrfInput], round: usize| {
                     let mut part = eval(&group, &operator, &quorum, xs, &message).concat();
                     part.truncate(part.len() - usize::from(round == short_round));
                     vec![part; group.n]
                 };
-                let x = randomizer_address(0, 0);
+                let x = randomizer_address(0);
                 channel.exchange_bytes(parts(&[x], 1)).await?;
                 if short_round == 1 {
                     return Ok(vec![]);
                 }
                 let reveal = async |digits: &[usize; V]| {
-                    let xs: Vec<Digest> = (0..V)
+                    let xs: Vec<PrfInput> = (0..V)
                         .filter(|&chain| digits[chain] < 3)
                         .map(|chain| prf_address(0, chain, digits[chain]))
                         .collect();
                     channel.exchange_bytes(parts(&xs, 2)).await.map(|_| vec![])
                 };
-                wots::wots_sign(&public_parameter, &prf(&all_seeds, x), 0, &message, reveal).await
+                wots::wots_sign(&public_parameter, &root, &prf(&all_seeds, x), 0, &message, reveal).await
             });
             if short_round == 0 {
                 assert!(outcomes[0].is_ok() && outcomes[2] == outcomes[0]);

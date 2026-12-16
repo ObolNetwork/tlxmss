@@ -1,9 +1,16 @@
 //! This module holds the leaf guard of a signer: the durable record that keeps an operator from releasing round-2
-//! parts for two messages at one leaf, in constant space per range of leaves of its key.
+//! parts for two messages at one leaf, in constant space per partition of the leaves of its key.
 //!
-//! - Each range of the key, a region of the leaf layout (the reserved leaves, the attestation window, a counter class),
-//!   has a record of its own: a base, a window of [`WINDOW`] leaves from the base with a bit and the root of each used
-//!   leaf, and the last `(leaf, root)` that it accepted.
+//! - The leaves of a key are partitioned by the logical regions of the layouts ([`crate::layout::partitions`]): the
+//!   one-offs, the attestation region and each counter class. A partition never spans two regions, whatever the
+//!   canonical ranges of the key merge: two adjacent full classes are one SSZ range and two partitions.
+//! - Each partition has a record of its own: a state, a floor, a base, a window of [`WINDOW`] leaves from the base with
+//!   a bit and the root of each used leaf, and the last `(leaf, root)` that it accepted.
+//! - A partition is enabled, pending (it awaits its recovery fence) or exhausted (its floor is its exclusive end). A
+//!   pending or exhausted partition refuses both rounds; the others are unaffected.
+//! - The floor is the recovery cursor that the caller installed ([`LeafGuard::raise_floor`]), from the first leaf of
+//!   the partition to its exclusive end, and only grows. It is kept apart from the window: the window moves with the
+//!   leaves signed, the floor only with a fence.
 //! - A leaf below the base is closed. A leaf in the window that is used takes only its own root again: the signature is
 //!   deterministic, so an identical re-sign releases nothing new. A leaf above the window moves the base up so that the
 //!   leaf is the top of the window, and closes the leaves that fall below it, used or not. The last `(leaf, root)` stays
@@ -12,19 +19,22 @@
 //!   highest one signed: in the attestation class that is 64 epochs, in a counter class 64 duties.
 //! - A change is durable before [`LeafGuard::acquire`] returns: the record is written whole to a temporary file,
 //!   synced, renamed over the record, and the directory is synced. A record that does not parse, whose checksum does
-//!   not match, or whose header names another key, operator or range, refuses to open in every [`Mode`]: it is never
-//!   taken as a fresh start.
-//! - The header of a record binds it to one share: the group public key, the operator index and the range. A record of
-//!   another validator or another operator of the same validator, even one of an equal range, refuses to open.
+//!   not match, or whose header names another key, public data, search, operator or partition, refuses to open in
+//!   every [`Mode`]: it is never taken as a fresh start.
+//! - The header of a record binds it to one share and one view of its public data: the group public key, the digest of
+//!   the signer inputs (the cache's `hash_tree_root`, SHA-256 and size, the leaves and the layout), the version of the randomizer search
+//!   ([`crate::wots::GRIND_VERSION`]), the operator index and the partition. A record of another validator, of another
+//!   operator of the same validator, or kept under another cache or search refuses to open: a codeword is a function
+//!   of the commitment and of the search, so a record that holds a root is only sound under the ones it was made with.
 //! - The guard owns the single-writer rule: it takes an exclusive lock on `leafguard.lock` in the directory before it
 //!   reads or writes a record, and holds it for its lifetime, so a second guard of the directory, in this or another
 //!   process, refuses to open. The lock is advisory (`flock`): it binds every opener through this module.
 //! - Missing state never enables signing by itself. The caller names how it opens the records ([`Mode`]):
 //!   [`Mode::Provision`] the first time after the ceremony, [`Mode::Resume`] on every restart, [`Mode::Recover`] when
-//!   the records are lost or may be stale. A recovered range is disabled for both rounds, durably, until the caller
-//!   installs its fence with [`LeafGuard::raise_floor`].
+//!   the records are lost or may be stale. A recovered partition is pending, durably, until the caller installs its
+//!   fence with [`LeafGuard::raise_floor`]; a resume keeps it pending and opens the others.
 //! - Under [`Mode::Recover`], a directory with the `acknowledgement{leaf}` records of the networked signer
-//!   (`node::serve`) and no guard of a range imports them, as used leaves with their roots, in ascending order.
+//!   (`node::serve`) and no guard of a partition imports them, as used leaves with their roots, in ascending order.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -33,19 +43,34 @@ use std::sync::Mutex;
 
 use sha2::{Digest as _, Sha256};
 
+use crate::layout;
 use crate::node::serve;
 use crate::ranges::Ranges;
+use crate::wots::{MESSAGE_LEN, Message, PUB_KEY_SIZE, PublicKey};
 
 /// The leaves above the base of a range that may complete out of order.
 pub const WINDOW: u32 = 64;
 
 /// The magic of a guard record.
 const MAGIC: &[u8; 8] = b"TLXMSSLG";
-/// The version of the guard record. Version 1 had no identity in its header; it refuses to open.
-const VERSION: u32 = 2;
-/// The size of a guard record: magic, version, public key, operator, first, last, pending, base, used, has-last, last
-/// leaf, last root, the roots of the window, and the SHA-256 of all of it.
-pub const RECORD_SIZE: usize = 8 + 4 + 32 + 4 + 4 + 4 + 1 + 4 + 8 + 1 + 4 + 32 + 32 * WINDOW as usize + 32;
+/// The version of the guard record, v0 like the other formats of this crate.
+const VERSION: u32 = 0;
+/// The offset of the public data digest, after the magic, the version and the public key.
+const PUBLIC_DATA_AT: usize = 8 + 4 + PUB_KEY_SIZE;
+/// The offset of the version of the search, after the digest of the public data.
+const GRIND_AT: usize = PUBLIC_DATA_AT + 32;
+/// The offset of the operator word, after the version of the search.
+const OPERATOR_AT: usize = GRIND_AT + 4;
+/// The offset of the state byte, after the operator, first and last words.
+const STATE_AT: usize = OPERATOR_AT + 12;
+/// The offset of the has-last byte, after the state byte, the floor, the base and the used bits.
+const HAS_LAST_AT: usize = STATE_AT + 1 + 4 + 4 + 8;
+/// The offset of the roots of the window, after the has-last byte, the last leaf and the last root.
+const ROOTS_AT: usize = HAS_LAST_AT + 1 + 4 + MESSAGE_LEN;
+/// The size of a guard record: magic, version, public key, public data digest, search version, operator, first, last,
+/// state, floor, base, used, has-last, last leaf, last root, the roots of the window, and the SHA-256 of all of it.
+pub const RECORD_SIZE: usize = ROOTS_AT + MESSAGE_LEN * WINDOW as usize + 32;
+const _: () = assert!(RECORD_SIZE == 2754);
 /// The name of the lock file of a directory.
 const LOCK: &str = "leafguard.lock";
 /// The prefix of the name of a record.
@@ -54,41 +79,63 @@ const RECORD: &str = "leafguard-";
 /// How a signer opens its leaf records. There is no default: the caller states which case it is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The first open after the ceremony: it makes the directory if necessary and a fresh record for every range, and
-    /// refuses a directory with any record (of a guard or of the networked signer).
+    /// The first open after the ceremony: it makes the directory if necessary and a fresh record for every partition,
+    /// and refuses a directory with any record (of a guard or of the networked signer).
     Provision,
-    /// Every later open: a record must exist for every range, bound to this share, with no recovery fence pending. A
-    /// missing, damaged, foreign or pending record refuses to open. It never makes the directory.
+    /// Every later open: a record must exist for every partition, bound to this share. A missing, damaged or foreign
+    /// record refuses to open. A pending partition stays pending and refuses both rounds until its fence; the other
+    /// partitions sign. It never makes the directory.
     Resume,
     /// The records are lost, or may be stale, as after a restore from a backup. It keeps the records of this share that
-    /// exist, makes the missing ones, and marks every range pending, durably, before it returns: a pending range
-    /// refuses both rounds until [`LeafGuard::raise_floor`] installs its fence. A damaged or foreign record still
-    /// refuses to open: move it aside first.
+    /// exist, makes the missing ones, and marks every partition that is not exhausted pending, durably, before it
+    /// returns: a pending partition refuses both rounds until [`LeafGuard::raise_floor`] installs its fence. A damaged
+    /// or foreign record still refuses to open: move it aside first.
     Recover,
 }
 
-/// The share that a record belongs to: the group public key and the operator index.
+/// The share and the public data that a record belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
-    pub public_key: [u8; 32],
+    /// The group public key.
+    pub public_key: PublicKey,
+    /// The operator index.
     pub operator: u32,
+    /// The digest of the signer inputs ([`crate::signer`]'s `signer_inputs`): the commitment scheme and the cache's
+    /// `hash_tree_root`, its SHA-256 and size, the leaves, the layout and the search version, so every reopen uses the
+    /// same commitments and the same search. A signer that reads the cache and one that takes proofs agree on it.
+    pub public_data: [u8; 32],
+    /// The version of the randomizer search, [`crate::wots::GRIND_VERSION`].
+    pub grind: u32,
 }
 
-/// The guard state of one range of leaves.
+/// The state of a partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// It signs.
+    Enabled,
+    /// It awaits its recovery fence and refuses both rounds.
+    Pending,
+    /// Its floor is its exclusive end: every leaf is closed.
+    Exhausted,
+}
+
+/// The guard state of one partition of leaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Region {
     pub first: u32,
     pub last: u32,
-    /// Whether the range awaits its recovery fence: it refuses both rounds while it does.
-    pub pending: bool,
-    /// The lowest leaf that is not closed: every leaf below it is refused, but the last `(leaf, root)`.
-    pub base: u32,
+    pub state: State,
+    /// The recovery cursor installed: every leaf below it is closed. From `first` to `last + 1`, which is exhausted.
+    pub floor: u64,
+    /// The lowest leaf that is not closed: every leaf below it is refused, but the last `(leaf, root)`. At least the
+    /// floor.
+    pub base: u64,
     /// Bit `i` is set when leaf `base + i` is used.
     pub used: u64,
     /// The root of each used leaf of the window.
-    roots: Box<[[u8; 32]; WINDOW as usize]>,
+    roots: Box<[Message; WINDOW as usize]>,
     /// The last `(leaf, root)` accepted.
-    pub last_signed: Option<(u32, [u8; 32])>,
+    pub last_signed: Option<(u32, Message)>,
 }
 
 impl Region {
@@ -96,17 +143,28 @@ impl Region {
         Region {
             first,
             last,
-            pending: false,
-            base: first,
+            state: State::Enabled,
+            floor: first.into(),
+            base: first.into(),
             used: 0,
-            roots: Box::new([[0; 32]; WINDOW as usize]),
+            roots: Box::new([[0; MESSAGE_LEN]; WINDOW as usize]),
             last_signed: None,
         }
     }
 
+    /// Whether the partition awaits its recovery fence.
+    pub fn pending(&self) -> bool {
+        self.state == State::Pending
+    }
+
+    /// The exclusive end of the partition.
+    fn end(&self) -> u64 {
+        u64::from(self.last) + 1
+    }
+
     /// The root of a used leaf of the window.
-    pub fn root(&self, leaf: u32) -> Option<[u8; 32]> {
-        let offset = u64::from(leaf).checked_sub(u64::from(self.base))?;
+    pub fn root(&self, leaf: u32) -> Option<Message> {
+        let offset = u64::from(leaf).checked_sub(self.base)?;
         match offset < u64::from(WINDOW) && self.used >> offset & 1 == 1 {
             true => Some(self.roots[offset as usize]),
             false => None,
@@ -115,24 +173,28 @@ impl Region {
 
     /// The highest leaf used, the high-water mark, if any.
     pub fn mark(&self) -> Option<u32> {
-        let window = (self.used != 0).then(|| self.base + (63 - self.used.leading_zeros()));
+        let window = (self.used != 0).then(|| (self.base + u64::from(63 - self.used.leading_zeros())) as u32);
         window.max(self.last_signed.map(|(leaf, _)| leaf))
     }
 
     fn check_enabled(&self) -> Result<(), String> {
-        match self.pending {
-            true => Err(format!(
+        match self.state {
+            State::Enabled => Ok(()),
+            State::Pending => Err(format!(
                 "the range [{}, {}] awaits its recovery fence: raise its floor first",
                 self.first, self.last
             )),
-            false => Ok(()),
+            State::Exhausted => Err(format!(
+                "the range [{}, {}] is exhausted: its floor is its end",
+                self.first, self.last
+            )),
         }
     }
 
-    /// Fails unless the range is enabled and `leaf` is not closed: the check of round 1, which knows no root.
+    /// Fails unless the partition is enabled and `leaf` is not closed: the check of round 1, which knows no root.
     fn open(&self, leaf: u32) -> Result<(), String> {
         self.check_enabled()?;
-        if leaf < self.base && self.last_signed.map(|(last, _)| last) != Some(leaf) {
+        if u64::from(leaf) < self.base && self.last_signed.map(|(last, _)| last) != Some(leaf) {
             return Err(format!(
                 "leaf {leaf} is below the window of its range, which starts at {}",
                 self.base
@@ -142,19 +204,19 @@ impl Region {
     }
 
     /// The state after accepting `root` at `leaf`, `None` if it is accepted as it is, or why it is refused.
-    fn accept(&self, leaf: u32, root: &[u8; 32]) -> Result<Option<Region>, String> {
+    fn accept(&self, leaf: u32, root: &Message) -> Result<Option<Region>, String> {
         self.check_enabled()?;
         if self.last_signed == Some((leaf, *root)) {
             return Ok(None);
         }
-        if leaf < self.base {
+        if u64::from(leaf) < self.base {
             return Err(format!(
                 "leaf {leaf} is below the window of its range, which starts at {}",
                 self.base
             ));
         }
         let mut next = self.clone();
-        let mut offset = u64::from(leaf - self.base);
+        let mut offset = u64::from(leaf) - self.base;
         if offset < u64::from(WINDOW) && self.used >> offset & 1 == 1 {
             return match self.roots[offset as usize] == *root {
                 true => Ok(None),
@@ -173,43 +235,59 @@ impl Region {
 
     /// Moves the base up by `shift` leaves, closing the leaves that fall below it.
     fn slide(&mut self, shift: u64) {
-        self.base += shift as u32;
+        self.base += shift;
         if shift >= u64::from(WINDOW) {
             self.used = 0;
-            *self.roots = [[0; 32]; WINDOW as usize];
+            *self.roots = [[0; MESSAGE_LEN]; WINDOW as usize];
             return;
         }
         self.used >>= shift;
         self.roots.copy_within(shift as usize.., 0);
         for root in &mut self.roots[WINDOW as usize - shift as usize..] {
-            *root = [0; 32];
+            *root = [0; MESSAGE_LEN];
         }
     }
 
-    /// The state with the base raised to `floor` and the fence installed, `None` if it is already so. A last
-    /// `(leaf, root)` below the floor is forgotten: the floor closes every leaf below it, a re-sign too.
-    fn raise(&self, floor: u32) -> Option<Region> {
-        let below = self.last_signed.is_some_and(|(leaf, _)| leaf < floor);
-        if floor <= self.base && !self.pending && !below {
-            return None;
+    /// The state with the floor raised to `cursor` and the fence installed, `None` if it is already so, or why the
+    /// cursor is refused. `cursor` runs from the first leaf of the partition to its exclusive end; at the end the
+    /// partition is exhausted. A last `(leaf, root)` below the cursor is forgotten: the floor closes every leaf below
+    /// it, a re-sign too.
+    fn raise(&self, cursor: u64) -> Result<Option<Region>, String> {
+        if cursor < u64::from(self.first) || cursor > self.end() {
+            return Err(format!(
+                "the cursor {cursor} is outside the range [{}, {}] and its end {}",
+                self.first,
+                self.last,
+                self.end()
+            ));
+        }
+        if self.state == State::Exhausted {
+            return Ok(None);
+        }
+        let below = self.last_signed.is_some_and(|(leaf, _)| u64::from(leaf) < cursor);
+        if cursor <= self.floor && cursor <= self.base && self.state == State::Enabled && !below {
+            return Ok(None);
         }
         let mut next = self.clone();
-        next.pending = false;
+        next.state = State::Enabled;
+        next.floor = self.floor.max(cursor);
         if below {
             next.last_signed = None;
         }
-        if floor > self.base {
-            next.slide(u64::from(floor - self.base));
+        if cursor > self.base {
+            next.slide(cursor - self.base);
         }
-        Some(next)
+        if next.floor == self.end() {
+            next.state = State::Exhausted;
+        }
+        Ok(Some(next))
     }
 
-    /// The durable record of the range of `leaf` in `dir`, of the share `identity`, without taking the guard: `None` if
-    /// it has none.
+    /// The durable record of the partition of `leaf` of `ranges` in `dir`, of the share `identity`, without taking the
+    /// guard: `None` if it has none.
     pub fn load(dir: &Path, ranges: &Ranges, identity: &Identity, leaf: u32) -> Result<Option<Region>, String> {
-        let &(first, last) = ranges
-            .as_slice()
-            .iter()
+        let (first, last) = layout::partitions(ranges)
+            .into_iter()
             .find(|(first, last)| (*first..=*last).contains(&leaf))
             .ok_or_else(|| format!("leaf {leaf} has no key"))?;
         match fs::read(dir.join(record_name(first))) {
@@ -224,15 +302,23 @@ impl Region {
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&identity.public_key);
+        bytes.extend_from_slice(&identity.public_data);
+        bytes.extend_from_slice(&identity.grind.to_le_bytes());
         for word in [identity.operator, self.first, self.last] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
-        bytes.push(u8::from(self.pending));
-        bytes.extend_from_slice(&self.base.to_le_bytes());
+        bytes.push(match self.state {
+            State::Enabled => 0,
+            State::Pending => 1,
+            State::Exhausted => 2,
+        });
+        // The floor and the base are at most the exclusive end, below 2^32 (a partition never holds leaf 2^32 - 1).
+        bytes.extend_from_slice(&(self.floor as u32).to_le_bytes());
+        bytes.extend_from_slice(&(self.base as u32).to_le_bytes());
         bytes.extend_from_slice(&self.used.to_le_bytes());
         let (has, leaf, root) = match self.last_signed {
             Some((leaf, root)) => (1, leaf, root),
-            None => (0, 0, [0; 32]),
+            None => (0, 0, [0; MESSAGE_LEN]),
         };
         bytes.push(has);
         bytes.extend_from_slice(&leaf.to_le_bytes());
@@ -260,46 +346,68 @@ impl Region {
         if word(8) != VERSION {
             return Err(format!("the record version {} is not {VERSION}", word(8)));
         }
-        if body[12..44] != identity.public_key {
+        if body[12..PUBLIC_DATA_AT] != identity.public_key {
             return Err("the record is of another public key".into());
         }
-        if word(44) != identity.operator {
+        if body[PUBLIC_DATA_AT..GRIND_AT] != identity.public_data {
+            return Err("the record is of another cache or other signer inputs: reopen with the pinned cache and keystore of the key".into());
+        }
+        if word(GRIND_AT) != identity.grind {
+            return Err(format!(
+                "the record is of the randomizer search version {}, not {}",
+                word(GRIND_AT),
+                identity.grind
+            ));
+        }
+        if word(OPERATOR_AT) != identity.operator {
             return Err(format!(
                 "the record is of operator {}, not {}",
-                word(44),
+                word(OPERATOR_AT),
                 identity.operator
             ));
         }
-        if (word(48), word(52)) != (first, last) {
+        if (word(OPERATOR_AT + 4), word(OPERATOR_AT + 8)) != (first, last) {
             return Err(format!(
                 "the record is of the range [{}, {}], not [{first}, {last}]",
-                word(48),
-                word(52)
+                word(OPERATOR_AT + 4),
+                word(OPERATOR_AT + 8)
             ));
         }
-        let pending = match body[56] {
-            0 => false,
-            1 => true,
-            _ => return Err("the record is damaged".into()),
+        let damaged = || "the record is damaged".to_string();
+        let state = match body[STATE_AT] {
+            0 => State::Enabled,
+            1 => State::Pending,
+            2 => State::Exhausted,
+            _ => return Err(damaged()),
         };
-        let base = word(57);
-        let used = u64::from_le_bytes(body[61..69].try_into().unwrap());
-        if base < first || u64::from(base) > u64::from(last) + 1 {
-            return Err(format!("the record base {base} is outside its range"));
+        let (floor, base) = (u64::from(word(STATE_AT + 1)), u64::from(word(STATE_AT + 5)));
+        let used = u64::from_le_bytes(body[STATE_AT + 9..HAS_LAST_AT].try_into().unwrap());
+        let end = u64::from(last) + 1;
+        if floor < u64::from(first) || floor > end || base < floor || base > end {
+            return Err(format!("the record floor {floor} or base {base} is outside its range"));
         }
-        let last_signed = match body[69] {
+        if (state == State::Exhausted) != (floor == end) {
+            return Err(damaged());
+        }
+        let last_signed = match body[HAS_LAST_AT] {
             0 => None,
-            1 => Some((word(70), body[74..106].try_into().unwrap())),
-            _ => return Err("the record is damaged".into()),
+            1 => Some((
+                word(HAS_LAST_AT + 1),
+                body[HAS_LAST_AT + 5..ROOTS_AT].try_into().unwrap(),
+            )),
+            _ => return Err(damaged()),
         };
-        let mut roots = Box::new([[0; 32]; WINDOW as usize]);
+        let mut roots = Box::new([[0; MESSAGE_LEN]; WINDOW as usize]);
         for (k, root) in roots.iter_mut().enumerate() {
-            *root = body[106 + 32 * k..138 + 32 * k].try_into().unwrap();
+            *root = body[ROOTS_AT + MESSAGE_LEN * k..ROOTS_AT + MESSAGE_LEN * (k + 1)]
+                .try_into()
+                .unwrap();
         }
         Ok(Region {
             first,
             last,
-            pending,
+            state,
+            floor,
             base,
             used,
             roots,
@@ -308,22 +416,27 @@ impl Region {
     }
 }
 
-/// The leaf guard of the ranges of a key in a directory.
+/// The leaf guard of the partitions of a key in a directory.
 #[derive(Debug)]
 pub struct LeafGuard {
     dir: PathBuf,
     identity: Identity,
-    /// The first and last leaf of each range, with its state.
+    /// The first and last leaf of each partition, with its state.
     regions: Vec<(u32, u32, Mutex<Region>)>,
     /// The lock of the directory, held while the guard lives.
     _lock: File,
 }
 
 impl LeafGuard {
-    /// The guard of `ranges` of the share `identity` in `dir`, opened as `mode` says. It refuses a directory that
-    /// another guard holds, and a record that does not parse or is of another share or range.
+    /// The guard of the partitions of `ranges` ([`layout::partitions`]) of the share `identity` in `dir`, opened as
+    /// `mode` says. It refuses a directory that another guard holds, and a record that does not parse or is of another
+    /// share, public data, search or partition.
     pub fn open(dir: &Path, ranges: &Ranges, identity: &Identity, mode: Mode) -> Result<LeafGuard, String> {
         let display = |error: std::io::Error| format!("{}: {error}", dir.display());
+        let partitions = layout::partitions(ranges);
+        if partitions.iter().any(|&(_, last)| last == u32::MAX) {
+            return Err("a guard cannot hold the leaf 2^32 - 1".into());
+        }
         match mode {
             Mode::Provision | Mode::Recover => serve::create_records(dir).map_err(display)?,
             Mode::Resume => {
@@ -348,11 +461,11 @@ impl LeafGuard {
             }
             Err(fs::TryLockError::Error(error)) => return Err(display(error)),
         }
-        // Under the lock: a record of a range that the key does not have is of another key.
+        // Under the lock: a record of a partition that the key does not have is of another key.
         let (records, acknowledged) = scan(dir).map_err(display)?;
         if let Some(first) = records
             .iter()
-            .find(|first| !ranges.as_slice().iter().any(|(f, _)| f == *first))
+            .find(|first| !partitions.iter().any(|(f, _)| f == *first))
         {
             return Err(format!(
                 "{}: the record {RECORD}{first} is of a range that this key does not have",
@@ -365,8 +478,8 @@ impl LeafGuard {
                 dir.display()
             ));
         }
-        let mut regions = Vec::with_capacity(ranges.as_slice().len());
-        for &(first, last) in ranges.as_slice() {
+        let mut regions = Vec::with_capacity(partitions.len());
+        for &(first, last) in &partitions {
             let path = dir.join(record_name(first));
             let existing = match fs::read(&path) {
                 Ok(bytes) => Some(
@@ -389,15 +502,8 @@ impl LeafGuard {
                         path.display()
                     ));
                 }
-                (Mode::Resume, Some(region)) => {
-                    if region.pending {
-                        return Err(format!(
-                            "{}: the range [{first}, {last}] awaits its recovery fence; recover and raise its floor",
-                            path.display()
-                        ));
-                    }
-                    region
-                }
+                // A pending partition stays pending, an exhausted one exhausted: each refuses its own leaves.
+                (Mode::Resume, Some(region)) => region,
                 (Mode::Recover, existing) => {
                     let mut region = existing.unwrap_or_else(|| {
                         let mut region = Region::fresh(first, last);
@@ -408,7 +514,9 @@ impl LeafGuard {
                         }
                         region
                     });
-                    region.pending = true;
+                    if region.state != State::Exhausted {
+                        region.state = State::Pending;
+                    }
                     persist(dir, identity, &region)?;
                     region
                 }
@@ -431,15 +539,20 @@ impl LeafGuard {
             .ok_or_else(|| format!("leaf {leaf} has no key"))
     }
 
-    /// Fails unless round 1 may run at `leaf`: its range is not pending and `leaf` is not below its window (or is the
+    /// The partitions of the guard, `(first, last)` each, ascending.
+    pub fn partitions(&self) -> Vec<(u32, u32)> {
+        self.regions.iter().map(|&(first, last, _)| (first, last)).collect()
+    }
+
+    /// Fails unless round 1 may run at `leaf`: its partition is enabled and `leaf` is not below its window (or is the
     /// last leaf signed). It does no I/O.
     pub fn check_open(&self, leaf: u32) -> Result<(), String> {
         self.region(leaf)?.lock().unwrap().open(leaf)
     }
 
-    /// Accepts `root` at `leaf`, durably before it returns, or refuses it: a pending range, a leaf below the window of
-    /// its range, or a used leaf with another root. An identical re-sign does no I/O.
-    pub fn acquire(&self, leaf: u32, root: &[u8; 32]) -> Result<(), String> {
+    /// Accepts `root` at `leaf`, durably before it returns, or refuses it: a pending or exhausted partition, a leaf
+    /// below the window of its partition, or a used leaf with another root. An identical re-sign does no I/O.
+    pub fn acquire(&self, leaf: u32, root: &Message) -> Result<(), String> {
         let mut region = self.region(leaf)?.lock().unwrap();
         if let Some(next) = region.accept(leaf, root)? {
             persist_or_panic(&self.dir, &self.identity, &next);
@@ -448,19 +561,27 @@ impl LeafGuard {
         Ok(())
     }
 
-    /// Raises the base of the range of `floor` to `floor`, durably: the leaves below it are closed, the last signed
-    /// leaf too if it is below, as after a fresh start from a floor. It never lowers a base. On a pending range it is the recovery fence: the range takes
-    /// both rounds again once it returns.
-    pub fn raise_floor(&self, floor: u32) -> Result<(), String> {
-        let mut region = self.region(floor)?.lock().unwrap();
-        if let Some(next) = region.raise(floor) {
+    /// Raises the floor of the partition that starts at `first` to `cursor`, durably: the leaves below it are closed,
+    /// the last signed leaf too if it is below, as after a fresh start from a cursor. The partition is named by its
+    /// first leaf, not found by containment, so `cursor` may be its exclusive end: the partition is then exhausted and
+    /// refuses every leaf. It never lowers a floor. On a pending partition it is the recovery fence: the partition
+    /// takes both rounds again once it returns (unless exhausted), and the other partitions are unaffected.
+    pub fn raise_floor(&self, first: u32, cursor: u64) -> Result<(), String> {
+        let region = self
+            .regions
+            .iter()
+            .find(|(f, _, _)| *f == first)
+            .map(|(_, _, region)| region)
+            .ok_or_else(|| format!("no range of the guard starts at leaf {first}"))?;
+        let mut region = region.lock().unwrap();
+        if let Some(next) = region.raise(cursor)? {
             persist_or_panic(&self.dir, &self.identity, &next);
             *region = next;
         }
         Ok(())
     }
 
-    /// The state of the range of `leaf`.
+    /// The state of the partition of `leaf`.
     pub fn state(&self, leaf: u32) -> Result<Region, String> {
         Ok(self.region(leaf)?.lock().unwrap().clone())
     }
@@ -471,7 +592,7 @@ fn record_name(first: u32) -> String {
 }
 
 /// The `(leaf, root)` acknowledgements of the networked signer.
-type Acknowledged = Vec<(u32, [u8; 32])>;
+type Acknowledged = Vec<(u32, Message)>;
 
 /// The first leaves of the guard records in `dir`, and the `acknowledgement{leaf}` records of the networked signer,
 /// ascending.
@@ -536,8 +657,10 @@ mod tests {
 
     const A: u32 = 1 << 24;
     const ME: Identity = Identity {
-        public_key: [7; 32],
+        public_key: [7; PUB_KEY_SIZE],
         operator: 1,
+        public_data: [9; 32],
+        grind: 0,
     };
 
     fn open(dir: &Path, mode: Mode) -> Result<LeafGuard, String> {
@@ -556,43 +679,43 @@ mod tests {
         let dir = temp_dir();
         let guard = open(&dir, Mode::Provision).unwrap();
         for leaf in [A + 10, A + 3, A + 60, A, A + 63] {
-            guard.acquire(leaf, &[leaf as u8; 32]).unwrap();
+            guard.acquire(leaf, &[leaf as u8; MESSAGE_LEN]).unwrap();
         }
         let state = guard.state(A).unwrap();
-        assert_eq!((state.base, state.mark()), (A, Some(A + 63)));
-        assert_eq!(state.root(A + 3), Some([3; 32]));
+        assert_eq!((state.base as u32, state.mark()), (A, Some(A + 63)));
+        assert_eq!(state.root(A + 3), Some([3; MESSAGE_LEN]));
         assert_eq!(state.root(A + 4), None);
         // A leaf of the window that was skipped is still open.
-        guard.acquire(A + 4, &[4; 32]).unwrap();
+        guard.acquire(A + 4, &[4; MESSAGE_LEN]).unwrap();
         // The other range is independent.
-        guard.acquire(7, &[7; 32]).unwrap();
-        assert_eq!(guard.state(7).unwrap().base, 0);
+        guard.acquire(7, &[7; MESSAGE_LEN]).unwrap();
+        assert_eq!(guard.state(7).unwrap().base as u32, 0);
     }
 
     #[test]
     fn a_leaf_below_the_window_is_refused_in_both_rounds() {
         let dir = temp_dir();
         let guard = open(&dir, Mode::Provision).unwrap();
-        guard.acquire(A + 100, &[1; 32]).unwrap();
+        guard.acquire(A + 100, &[1; MESSAGE_LEN]).unwrap();
         let state = guard.state(A).unwrap();
-        assert_eq!(state.base, A + 100 - (WINDOW - 1));
+        assert_eq!(state.base as u32, A + 100 - (WINDOW - 1));
         // Never used, but below the window now.
         let below = Err(format!(
             "leaf {} is below the window of its range, which starts at {}",
             A + 36,
             A + 37
         ));
-        assert_eq!(guard.acquire(A + 36, &[2; 32]), below);
+        assert_eq!(guard.acquire(A + 36, &[2; MESSAGE_LEN]), below);
         assert_eq!(guard.check_open(A + 36), below);
         // The bottom of the window is open.
         guard.check_open(A + 37).unwrap();
-        guard.acquire(A + 37, &[2; 32]).unwrap();
+        guard.acquire(A + 37, &[2; MESSAGE_LEN]).unwrap();
         assert_eq!(
-            guard.acquire(A + 2000, &[0; 32]),
+            guard.acquire(A + 2000, &[0; MESSAGE_LEN]),
             Err(format!("leaf {} has no key", A + 2000))
         );
         // The floor closes round 1 too.
-        guard.raise_floor(A + 90).unwrap();
+        guard.raise_floor(A, (A + 90).into()).unwrap();
         assert!(guard.check_open(A + 89).is_err());
         guard.check_open(A + 100).unwrap();
     }
@@ -601,27 +724,27 @@ mod tests {
     fn an_identical_re_sign_is_allowed_and_another_root_is_refused() {
         let dir = temp_dir();
         let guard = open(&dir, Mode::Provision).unwrap();
-        guard.acquire(A + 5, &[5; 32]).unwrap();
-        guard.acquire(A + 2, &[2; 32]).unwrap();
+        guard.acquire(A + 5, &[5; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 2, &[2; MESSAGE_LEN]).unwrap();
         let before = io_counts::get();
         // Re-signs of the last and of an earlier used leaf of the window: no I/O.
-        guard.acquire(A + 2, &[2; 32]).unwrap();
-        guard.acquire(A + 5, &[5; 32]).unwrap();
+        guard.acquire(A + 2, &[2; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 5, &[5; MESSAGE_LEN]).unwrap();
         assert_eq!(io_counts::get(), before);
         assert_eq!(
-            guard.acquire(A + 5, &[6; 32]),
+            guard.acquire(A + 5, &[6; MESSAGE_LEN]),
             Err(format!("leaf {} holds another root", A + 5))
         );
         assert_eq!(
-            guard.acquire(A + 2, &[6; 32]),
+            guard.acquire(A + 2, &[6; MESSAGE_LEN]),
             Err(format!("leaf {} holds another root", A + 2))
         );
         // After the window moves past it, the last (leaf, root) is still a re-sign, any other root below is refused.
-        guard.acquire(A + 300, &[3; 32]).unwrap();
-        guard.acquire(A + 300, &[3; 32]).unwrap();
+        guard.acquire(A + 300, &[3; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 300, &[3; MESSAGE_LEN]).unwrap();
         guard.check_open(A + 300).unwrap();
-        assert!(guard.acquire(A + 5, &[5; 32]).is_err());
-        assert!(guard.acquire(A + 300, &[4; 32]).is_err());
+        assert!(guard.acquire(A + 5, &[5; MESSAGE_LEN]).is_err());
+        assert!(guard.acquire(A + 300, &[4; MESSAGE_LEN]).is_err());
     }
 
     #[test]
@@ -629,9 +752,9 @@ mod tests {
         let dir = temp_dir();
         {
             let guard = open(&dir, Mode::Provision).unwrap();
-            guard.acquire(A + 70, &[7; 32]).unwrap();
-            guard.acquire(A + 40, &[4; 32]).unwrap();
-            guard.raise_floor(9).unwrap();
+            guard.acquire(A + 70, &[7; MESSAGE_LEN]).unwrap();
+            guard.acquire(A + 40, &[4; MESSAGE_LEN]).unwrap();
+            guard.raise_floor(0, 9).unwrap();
             // A second opener of the directory is refused while the first lives, in every mode.
             for mode in [Mode::Provision, Mode::Resume, Mode::Recover] {
                 assert!(open(&dir, mode).unwrap_err().contains("another signer"));
@@ -639,15 +762,18 @@ mod tests {
         }
         let guard = open(&dir, Mode::Resume).unwrap();
         assert_eq!(
-            guard.acquire(A + 40, &[5; 32]),
+            guard.acquire(A + 40, &[5; MESSAGE_LEN]),
             Err(format!("leaf {} holds another root", A + 40))
         );
-        guard.acquire(A + 40, &[4; 32]).unwrap();
-        assert!(guard.acquire(A + 6, &[0; 32]).is_err());
-        assert!(guard.acquire(8, &[0; 32]).is_err());
-        guard.acquire(9, &[0; 32]).unwrap();
+        guard.acquire(A + 40, &[4; MESSAGE_LEN]).unwrap();
+        assert!(guard.acquire(A + 6, &[0; MESSAGE_LEN]).is_err());
+        assert!(guard.acquire(8, &[0; MESSAGE_LEN]).is_err());
+        guard.acquire(9, &[0; MESSAGE_LEN]).unwrap();
         let state = guard.state(A).unwrap();
-        assert_eq!((state.base, state.last_signed), (A + 7, Some((A + 40, [4; 32]))));
+        assert_eq!(
+            (state.base as u32, state.last_signed),
+            (A + 7, Some((A + 40, [4; MESSAGE_LEN])))
+        );
         drop(guard);
         // A damaged record never opens as a fresh start, in any mode.
         let path = dir.join(format!("leafguard-{A}"));
@@ -696,7 +822,7 @@ mod tests {
     fn records_of_another_share_or_range_are_refused() {
         let dir = provisioned();
         let other_key = Identity {
-            public_key: [8; 32],
+            public_key: [8; PUB_KEY_SIZE],
             ..ME
         };
         let other_operator = Identity { operator: 2, ..ME };
@@ -746,41 +872,58 @@ mod tests {
             );
             assert!(
                 guard
-                    .acquire(leaf, &[1; 32])
+                    .acquire(leaf, &[1; MESSAGE_LEN])
                     .unwrap_err()
                     .contains("awaits its recovery fence")
             );
         }
         // The fence of the attestation range does not enable the reserved range.
-        guard.raise_floor(A + 10).unwrap();
+        guard.raise_floor(A, (A + 10).into()).unwrap();
         assert!(guard.check_open(A + 9).unwrap_err().contains("below the window"));
-        assert!(guard.acquire(A + 9, &[1; 32]).unwrap_err().contains("below the window"));
+        assert!(
+            guard
+                .acquire(A + 9, &[1; MESSAGE_LEN])
+                .unwrap_err()
+                .contains("below the window")
+        );
         guard.check_open(A + 10).unwrap();
-        guard.acquire(A + 10, &[1; 32]).unwrap();
-        guard.acquire(A + 12, &[1; 32]).unwrap();
+        guard.acquire(A + 10, &[1; MESSAGE_LEN]).unwrap();
+        guard.acquire(A + 12, &[1; MESSAGE_LEN]).unwrap();
         assert!(guard.check_open(5).is_err());
-        guard.raise_floor(3).unwrap();
-        guard.acquire(5, &[1; 32]).unwrap();
+        guard.raise_floor(0, 3).unwrap();
+        guard.acquire(5, &[1; MESSAGE_LEN]).unwrap();
         drop(guard);
         // The fenced records resume.
         let guard = open(&dir, Mode::Resume).unwrap();
-        assert!(guard.acquire(A + 10, &[2; 32]).is_err());
-        guard.acquire(A + 11, &[2; 32]).unwrap();
+        assert!(guard.acquire(A + 10, &[2; MESSAGE_LEN]).is_err());
+        guard.acquire(A + 11, &[2; MESSAGE_LEN]).unwrap();
     }
 
     #[test]
-    fn a_recovery_that_stops_before_its_fence_leaves_the_records_pending() {
+    fn a_recovery_that_stops_before_its_fence_leaves_that_partition_pending_and_resume_opens_the_others() {
         let dir = provisioned();
         {
             let guard = open(&dir, Mode::Recover).unwrap();
-            guard.raise_floor(A + 1).unwrap();
+            guard.raise_floor(A, (A + 1).into()).unwrap();
             // The process stops before the fence of the reserved range.
         }
-        let error = open(&dir, Mode::Resume).unwrap_err();
+        // A resume opens the signer: the fenced partition signs, the pending one refuses both rounds.
+        let guard = open(&dir, Mode::Resume).unwrap();
+        guard.acquire(A + 1, &[1; MESSAGE_LEN]).unwrap();
         assert!(
-            error.contains("the range [0, 255] awaits its recovery fence"),
-            "{error}"
+            guard
+                .check_open(3)
+                .unwrap_err()
+                .contains("the range [0, 255] awaits its recovery fence")
         );
+        assert!(
+            guard
+                .acquire(3, &[1; MESSAGE_LEN])
+                .unwrap_err()
+                .contains("awaits its recovery fence")
+        );
+        assert!(guard.state(3).unwrap().pending());
+        drop(guard);
         // A wipe after the recovery started is a fresh recovery, not a resume.
         std::fs::remove_dir_all(&*dir).unwrap();
         assert!(open(&dir, Mode::Resume).is_err());
@@ -800,7 +943,7 @@ mod tests {
         };
         copy(&dir, &snapshot);
         let guard = open(&dir, Mode::Resume).unwrap();
-        guard.acquire(A + 20, &[1; 32]).unwrap();
+        guard.acquire(A + 20, &[1; MESSAGE_LEN]).unwrap();
         // A restore of the old records over the directory of the live signer: a second signer on them is refused.
         copy(&snapshot, &dir);
         assert!(open(&dir, Mode::Resume).unwrap_err().contains("another signer"));
@@ -811,6 +954,8 @@ mod tests {
         drop(open(&recovering, Mode::Recover).unwrap());
         assert!(
             open(&recovering, Mode::Resume)
+                .unwrap()
+                .check_open(A + 21)
                 .unwrap_err()
                 .contains("awaits its recovery fence")
         );
@@ -818,18 +963,18 @@ mod tests {
         // whose fence closes every leaf below the floor, whatever the stale record says.
         let guard = open(&dir, Mode::Recover).unwrap();
         assert_eq!(guard.state(A).unwrap().last_signed, None);
-        guard.raise_floor(A + 21).unwrap();
-        guard.raise_floor(0).unwrap();
-        assert!(guard.acquire(A + 20, &[2; 32]).is_err());
+        guard.raise_floor(A, (A + 21).into()).unwrap();
+        guard.raise_floor(0, 0).unwrap();
+        assert!(guard.acquire(A + 20, &[2; MESSAGE_LEN]).is_err());
         assert!(guard.check_open(A + 20).is_err());
-        guard.acquire(A + 21, &[2; 32]).unwrap();
+        guard.acquire(A + 21, &[2; MESSAGE_LEN]).unwrap();
     }
 
     #[test]
     fn a_fence_above_the_last_signed_leaf_of_a_restored_record_closes_it_in_both_rounds() {
         let dir = provisioned();
         let guard = open(&dir, Mode::Resume).unwrap();
-        guard.acquire(A + 20, &[1; 32]).unwrap();
+        guard.acquire(A + 20, &[1; MESSAGE_LEN]).unwrap();
         drop(guard);
         let snapshot = temp_dir();
         for entry in std::fs::read_dir(&*dir).unwrap() {
@@ -837,20 +982,20 @@ mod tests {
             std::fs::copy(entry.path(), snapshot.join(entry.file_name())).unwrap();
         }
         let guard = open(&snapshot, Mode::Recover).unwrap();
-        assert_eq!(guard.state(A).unwrap().last_signed, Some((A + 20, [1; 32])));
-        guard.raise_floor(A + 21).unwrap();
+        assert_eq!(guard.state(A).unwrap().last_signed, Some((A + 20, [1; MESSAGE_LEN])));
+        guard.raise_floor(A, (A + 21).into()).unwrap();
         assert_eq!(guard.state(A).unwrap().last_signed, None);
         assert!(guard.check_open(A + 20).unwrap_err().contains("below the window"));
         assert!(
             guard
-                .acquire(A + 20, &[1; 32])
+                .acquire(A + 20, &[1; MESSAGE_LEN])
                 .unwrap_err()
                 .contains("below the window")
         );
-        guard.acquire(A + 21, &[1; 32]).unwrap();
+        guard.acquire(A + 21, &[1; MESSAGE_LEN]).unwrap();
         // A floor at or below the last signed leaf keeps it, so its identical re-sign stays allowed.
-        guard.raise_floor(A + 21).unwrap();
-        guard.acquire(A + 21, &[1; 32]).unwrap();
+        guard.raise_floor(A, (A + 21).into()).unwrap();
+        guard.acquire(A + 21, &[1; MESSAGE_LEN]).unwrap();
     }
 
     #[test]
@@ -858,7 +1003,7 @@ mod tests {
         let dir = provisioned();
         assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
         let dir = temp_dir();
-        std::fs::write(dir.join("acknowledgement3"), [3; 32]).unwrap();
+        std::fs::write(dir.join("acknowledgement3"), [3; MESSAGE_LEN]).unwrap();
         assert!(open(&dir, Mode::Provision).unwrap_err().contains("holds leaf records"));
         // A provision makes the directory, which a resume then needs.
         let dir = temp_dir();
@@ -870,14 +1015,94 @@ mod tests {
     #[test]
     fn acknowledgements_of_the_networked_signer_are_imported_on_recover() {
         let dir = temp_dir();
-        std::fs::write(dir.join("acknowledgement3"), [3; 32]).unwrap();
-        std::fs::write(dir.join(format!("acknowledgement{}", A + 1)), [1; 32]).unwrap();
+        std::fs::write(dir.join("acknowledgement3"), [3; MESSAGE_LEN]).unwrap();
+        std::fs::write(dir.join(format!("acknowledgement{}", A + 1)), [1; MESSAGE_LEN]).unwrap();
         let guard = open(&dir, Mode::Recover).unwrap();
-        guard.raise_floor(0).unwrap();
-        guard.raise_floor(A).unwrap();
-        assert!(guard.acquire(3, &[4; 32]).is_err());
-        guard.acquire(3, &[3; 32]).unwrap();
-        assert!(guard.acquire(A + 1, &[0; 32]).is_err());
-        guard.acquire(A + 2, &[2; 32]).unwrap();
+        guard.raise_floor(0, 0).unwrap();
+        guard.raise_floor(A, (A).into()).unwrap();
+        assert!(guard.acquire(3, &[4; MESSAGE_LEN]).is_err());
+        guard.acquire(3, &[3; MESSAGE_LEN]).unwrap();
+        assert!(guard.acquire(A + 1, &[0; MESSAGE_LEN]).is_err());
+        guard.acquire(A + 2, &[2; MESSAGE_LEN]).unwrap();
+    }
+
+    /// Three adjacent full classes: one canonical range, three partitions.
+    fn merged_classes() -> Ranges {
+        use crate::layout::{CLASS_REGION, RARE_BASE};
+        Ranges::new(vec![
+            (0, 15),
+            (A, A + 12_599),
+            (RARE_BASE, RARE_BASE + 3 * CLASS_REGION - 1),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn adjacent_classes_merged_into_one_range_keep_a_guard_each() {
+        use crate::layout::{CLASS_REGION, RARE_BASE};
+        let (ranges, dir) = (merged_classes(), temp_dir());
+        assert_eq!(ranges.as_slice().len(), 3);
+        let (proposer, ptc) = (RARE_BASE, RARE_BASE + 2 * CLASS_REGION);
+        let guard = LeafGuard::open(&dir, &ranges, &ME, Mode::Recover).unwrap();
+        assert_eq!(guard.partitions().len(), 5);
+        // The fence of the proposer class does not enable PTC.
+        guard.raise_floor(proposer, (proposer + 1).into()).unwrap();
+        assert!(guard.check_open(ptc).unwrap_err().contains("awaits its recovery fence"));
+        guard.raise_floor(ptc, ptc.into()).unwrap();
+        // A PTC leaf does not move the window of the proposer class.
+        guard.acquire(ptc + 500, &[1; MESSAGE_LEN]).unwrap();
+        guard.acquire(proposer + 1, &[2; MESSAGE_LEN]).unwrap();
+        assert_eq!(guard.state(proposer).unwrap().base as u32, proposer + 1);
+        // The preferences class between them is still pending.
+        assert!(guard.check_open(proposer + CLASS_REGION).is_err());
+        // A floor names its partition: the first leaf of PTC is not a cursor of the preferences class by containment.
+        assert!(guard.raise_floor(proposer + 1, ptc.into()).is_err());
+    }
+
+    #[test]
+    fn a_cursor_at_the_exclusive_end_exhausts_its_partition_and_resume_and_recover_keep_it() {
+        let dir = temp_dir();
+        let guard = open(&dir, Mode::Recover).unwrap();
+        // Past the end is refused; the end itself exhausts the one-offs.
+        assert!(guard.raise_floor(0, 257).unwrap_err().contains("outside the range"));
+        guard.raise_floor(0, 256).unwrap();
+        guard.raise_floor(A, A.into()).unwrap();
+        let state = guard.state(3).unwrap();
+        assert_eq!((state.state, state.floor, state.base), (State::Exhausted, 256, 256));
+        assert!(guard.check_open(255).unwrap_err().contains("exhausted"));
+        assert!(guard.acquire(255, &[1; MESSAGE_LEN]).unwrap_err().contains("exhausted"));
+        // A lower cursor never reopens it.
+        guard.raise_floor(0, 3).unwrap();
+        assert_eq!(guard.state(3).unwrap().state, State::Exhausted);
+        guard.acquire(A + 1, &[1; MESSAGE_LEN]).unwrap();
+        drop(guard);
+        for mode in [Mode::Resume, Mode::Recover] {
+            let guard = open(&dir, mode).unwrap();
+            assert_eq!(guard.state(3).unwrap().state, State::Exhausted);
+            assert!(guard.check_open(5).is_err());
+        }
+        // After the recover the attestation range is pending again, the one-offs stay exhausted.
+        let guard = open(&dir, Mode::Resume).unwrap();
+        assert!(guard.state(A).unwrap().pending());
+    }
+
+    #[test]
+    fn records_kept_under_another_cache_or_search_are_refused() {
+        let dir = provisioned();
+        for (identity, reason) in [
+            (
+                Identity {
+                    public_data: [1; 32],
+                    ..ME
+                },
+                "another cache",
+            ),
+            (Identity { grind: 1, ..ME }, "randomizer search version 0, not 1"),
+        ] {
+            for mode in [Mode::Resume, Mode::Recover] {
+                let error = LeafGuard::open(&dir, &ranges(), &identity, mode).unwrap_err();
+                assert!(error.contains(reason), "{error}");
+            }
+        }
     }
 }

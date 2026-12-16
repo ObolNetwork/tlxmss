@@ -2,28 +2,40 @@
 //! transport and its own agreement, such as the consensus of a DV client, drives the rounds.
 //!
 //! - Round 1 opens `ρ_e = F(A_rnd(e))`. Its part does not depend on the message: its masks take the tag
-//!   [`MASK_ROUND1`] and a context of 32 bytes that the caller chooses, in place of the message. A caller binds the
+//!   [`MASK_ROUND1`] and a context of [`ROUND1_CONTEXT_LEN`] bytes that the caller chooses, in place of the message. A caller binds the
 //!   context to the agreement step that releases the part, as a consensus instance and round, so that parts of two
 //!   steps do not combine.
 //! - [`Signer::combine_round1`] checks the combined value against the commitment `c_e` of the key.
 //! - Round 2 opens the chain values for the codeword of `(ρ_e, m)`, with the masks of [`crate::prawns::eval`] bound to
 //!   `m`, as the networked signer does. So both give the same signature for the same `(e, m)`.
-//! - [`Signer::round2_shares`] first records `(e, m)` durably in the leaf guard of its range ([`crate::guard`]): a
-//!   constant-size record per range of a base, a window of 64 leaves above it and the last `(leaf, root)`. It refuses
-//!   another message at a used leaf and any leaf below the window. A guard is written and synced once for a
-//!   `(leaf, root)`: round 2 for another quorum of the same `(leaf, root)`, as a client that tries several quorums runs
+//! - [`Signer::round2_shares`] first records `(e, m)` durably in the leaf guard of its partition ([`crate::guard`]): a
+//!   constant-size record per partition of the key (one per layout region) of a base, a window of 64 leaves above it
+//!   and the last `(leaf, root)`. It refuses another message at a used leaf and any leaf below the window. A guard is
+//!   written and synced once for a `(leaf, root)`: round 2 for another quorum of the same `(leaf, root)`, as a client that tries several quorums runs
 //!   it, finds it in the window and does no I/O. [`Signer::round1_share`] consults the same guard, with no I/O: it
-//!   refuses a leaf below the window and a range that awaits its recovery fence.
+//!   refuses a leaf below the window and a partition that awaits its recovery fence or is exhausted.
 //! - A signer opens its records in a [`Mode`] that the caller states: provision after the ceremony, resume on every
 //!   restart, recover when the records are lost or stale. Missing records never enable signing: a resume refuses them,
-//!   and a recovery keeps every range disabled for both rounds until the caller raises its floor (the fence). The
-//!   records bind to the share (group public key, operator index, range), and the signer holds an exclusive lock on
-//!   the directory while it lives: the signer owns the single-writer rule.
-//! - The steps hold no state of a signing, except a cache of the randomizer searches.
+//!   and a recovery keeps every partition disabled for both rounds until the caller raises its floor (the fence). The
+//!   records bind to the share and its public data (group public key, the signer-input digest of the cache root and
+//!   identity, leaves, layout and search version, operator index, partition), and the signer holds an exclusive lock on the directory while it lives: the signer owns the
+//!   single-writer rule.
+//! - A signer opened without the cache ([`Signer::open_proved`]) takes each commitment by an SSZ proof against the
+//!   cache's `hash_tree_root` pinned from the lock, and releases no round-2 part at a leaf before it holds a verified
+//!   one ([`StepError::NoCommitment`]).
+//! - The steps hold no state of a signing, except a cache of the randomizer searches and, without the cache, the
+//!   bounded verified commitments.
 //! - Combining needs no secret: [`Combiner`] checks `ρ_e`, combines both rounds and verifies the signature from the
 //!   public cache and the clear fields of a keystore alone (the group public key, `t`, `n` and the leaves). It never
 //!   decrypts a share, so a DV client that only combines holds no key material. A [`Signer`] combines with the same
 //!   code.
+//!
+//! - One-offs ([`crate::layout::OneOff`]) sign at fixed leaves: the proof of possession at 0, the preregistration at 1,
+//!   the exit at 2. The guard already gives their policy: an identical re-sign is idempotent and another message at a
+//!   used leaf is refused, so the preregistration is signed once and the canonical messages never twice. For a key
+//!   whose keystore names a layout, [`Signer::round2_shares`] refuses the spare leaves from 3: a re-bind of the
+//!   preregistration there goes only through [`Signer::one_off_shares`] with [`OneOffRequest::Rebind`], the explicit
+//!   flag, and is recorded in the one-off partition's record like any leaf.
 //!
 //! Release a round-1 part only once the message at the key is fixed, as `doc/sign.md`, 4.1, asks: with a value of
 //! `ρ_e`, a quorum of parts of round 2 for any message gives a signature, and only the records keep an honest operator
@@ -33,14 +45,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::cache::Cache;
+use crate::cache::{Cache, ProofError};
 pub use crate::guard::Mode;
 use crate::guard::{Identity, LeafGuard};
-use crate::keystore::Keystore;
+use crate::keystore::{CacheId, Keystore};
+use crate::layout::{self, FIRST_SPARE_LEAF, OneOff, POP_LEAF, PREREGISTRATION_LEAF, REBIND_LAST_LEAF};
 use crate::prawns::{self, MASK, MASK_ROUND1};
 use crate::ranges::Ranges;
 use crate::signer::{KeyShare, PublicTree, Signature};
-use crate::wots::{self, Digest, Message, V, prf_address, randomizer_address, xor};
+use crate::wots::{
+    self, Digest, MESSAGE_LEN, Message, N, PrfInput, PublicKey, Randomizer, V, prf_address, randomizer_address, xor,
+};
 
 /// The error of a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,8 +65,12 @@ pub enum StepError {
     /// A request that this operator refuses: a leaf with no key, a quorum without this operator, or a leaf that holds
     /// another root. A retry cannot help.
     Refused(String),
-    /// The shares do not give a value that matches the commitment, or a signature that verifies.
+    /// The shares do not give a value that matches the commitment, or a signature that verifies; or a commitment proof
+    /// that does not verify.
     Failed(String),
+    /// A signer without a cache holds no verified commitment for the leaf yet: it releases nothing for round 2 until the
+    /// caller supplies the leaf's proof ([`Signer::add_proof`]), then the same call can be retried.
+    NoCommitment(String),
 }
 
 impl std::fmt::Display for StepError {
@@ -60,6 +79,7 @@ impl std::fmt::Display for StepError {
             StepError::Invalid(reason) => write!(f, "invalid: {reason}"),
             StepError::Refused(reason) => write!(f, "refused: {reason}"),
             StepError::Failed(reason) => write!(f, "failed: {reason}"),
+            StepError::NoCommitment(reason) => write!(f, "no commitment: {reason}"),
         }
     }
 }
@@ -67,7 +87,11 @@ impl std::fmt::Display for StepError {
 impl std::error::Error for StepError {}
 
 /// The randomizer and the chain positions of a `(leaf, root)`.
-type Grind = ([u8; 16], [usize; V]);
+type Grind = (Randomizer, [usize; V]);
+
+/// The bytes of the context of a round-1 part. The masks take it padded with zeros to [`MESSAGE_LEN`] bytes, so the
+/// mask inputs of both rounds have one length, under two tags.
+pub const ROUND1_CONTEXT_LEN: usize = 32;
 
 /// The searches that the cache keeps at most, a bound on its memory.
 const GRINDS: usize = 1024;
@@ -79,7 +103,7 @@ struct Grinds(Mutex<HashMap<(u32, Message), Grind>>);
 /// The public side of the steps of a key: what combining reads. It holds no secret.
 #[derive(Clone, Copy)]
 pub(crate) struct Public<'a> {
-    public_key: [u8; 32],
+    public_key: PublicKey,
     threshold: usize,
     operators: usize,
     tree: &'a PublicTree,
@@ -109,14 +133,16 @@ impl Public<'_> {
         }
     }
 
-    /// The parameter `P` of the key, the second half of the public key.
-    fn parameter(&self) -> [u8; 16] {
-        self.public_key[16..].try_into().unwrap()
+    /// The parameter `P` of the key, the second part of the public key.
+    fn parameter(&self) -> Digest {
+        wots::pk_parameter(&self.public_key)
     }
 
     /// Fails unless `rho` is the value of the commitment `c_e` of `leaf`.
     pub(crate) fn check_rho(&self, leaf: u32, rho: &Digest) -> Result<(), StepError> {
-        let commitment = self.tree.commitment(self.leaf(leaf)?);
+        let commitment = self.tree.commitment(self.leaf(leaf)?).ok_or_else(|| {
+            StepError::NoCommitment(format!("no verified commitment of leaf {leaf}: supply its proof"))
+        })?;
         match wots::commitment(&self.parameter(), leaf, *rho) == commitment {
             true => Ok(()),
             false => Err(StepError::Failed(
@@ -130,7 +156,8 @@ impl Public<'_> {
         if let Some(grind) = self.grinds.0.lock().unwrap().get(&(leaf, *root)) {
             return Ok(*grind);
         }
-        let grind = wots::grind(&self.parameter(), rho, leaf, root).map_err(StepError::Failed)?;
+        let root_of_key = wots::pk_root(&self.public_key);
+        let grind = wots::grind(&self.parameter(), &root_of_key, rho, leaf, root).map_err(StepError::Failed)?;
         let mut grinds = self.grinds.0.lock().unwrap();
         if grinds.len() >= GRINDS {
             grinds.clear();
@@ -145,7 +172,7 @@ impl Public<'_> {
         if shares.len() != quorum.len() {
             return Err(StepError::Invalid("one share for each quorum member".into()));
         }
-        let rho = shares.iter().fold([0; 16], |rho, share| xor(rho, *share));
+        let rho = shares.iter().fold([0; N], |rho, share| xor(rho, *share));
         self.check_rho(leaf, &rho)?;
         Ok(rho)
     }
@@ -161,24 +188,29 @@ impl Public<'_> {
         shares: &[&[u8]],
     ) -> Result<Signature, StepError> {
         self.quorum(quorum)?;
+        if !self.tree.has_rows() {
+            return Err(StepError::Refused(
+                "a signer without a cache does not combine round 2: a combiner holds the cache".into(),
+            ));
+        }
         if shares.len() != quorum.len() {
             return Err(StepError::Invalid("one share for each quorum member".into()));
         }
         self.check_rho(leaf, rho)?;
         let (randomizer, digits) = self.grind(leaf, root, rho)?;
         let count = digits.iter().filter(|&&digit| digit < 3).count();
-        if let Some(k) = shares.iter().position(|share| share.len() != 16 * count) {
+        if let Some(k) = shares.iter().position(|share| share.len() != N * count) {
             return Err(StepError::Invalid(format!(
                 "the share of operator {} has {} bytes, not {}",
                 quorum[k],
                 shares[k].len(),
-                16 * count
+                N * count
             )));
         }
         let cpk = self.tree.cpk(leaf);
         let mut opened = (0..count).map(|k| {
-            shares.iter().fold([0; 16], |value, share| {
-                xor(value, share[16 * k..16 * k + 16].try_into().unwrap())
+            shares.iter().fold([0; N], |value, share| {
+                xor(value, share[N * k..N * k + N].try_into().unwrap())
             })
         });
         // As in `prawns::sign`: position 3 is the public chain end, position 0 is `F(X_0)` itself, and positions 1 and
@@ -205,14 +237,16 @@ impl Public<'_> {
 }
 
 /// The fields of a key that the operators agreed and signed at the ceremony, as a DV client's cluster lock pins them:
-/// the group public key, the SHA-256 of the public cache, the shape and the leaves. A keystore's own `cache_checksum`
+/// the group public key, the SHA-256 of the public cache, the shape and the leaves. A keystore's own `cache.sha256`
 /// only shows that the keystore and the cache came together; a pin from the signed lock shows that they are the ones
 /// the operators agreed. [`Combiner::open_pinned`] and [`Signer::open_pinned`] refuse a keystore or a cache that differs
 /// from it in any field, before they read the cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
-    pub public_key: [u8; 32],
+    pub public_key: PublicKey,
     pub cache_checksum: [u8; 32],
+    /// The SSZ `hash_tree_root` of the cache, which every operator signed in the lock.
+    pub cache_root: [u8; 32],
     pub threshold: usize,
     pub operators: usize,
     pub ranges: Ranges,
@@ -222,8 +256,9 @@ impl Pin {
     /// Fails unless the clear fields of a keystore are the pinned ones.
     fn check(
         &self,
-        public_key: &[u8; 32],
+        public_key: &PublicKey,
         cache_checksum: &[u8; 32],
+        cache_root: Option<&[u8; 32]>,
         threshold: u32,
         operators: u32,
         ranges: &Ranges,
@@ -233,7 +268,10 @@ impl Pin {
             return differs("pubkey");
         }
         if *cache_checksum != self.cache_checksum {
-            return differs("cache_checksum");
+            return differs("cache.sha256");
+        }
+        if cache_root.is_some_and(|root| *root != self.cache_root) {
+            return differs("cache.hash_tree_root");
         }
         if (threshold as usize, operators as usize) != (self.threshold, self.operators) {
             return differs("shape");
@@ -249,7 +287,7 @@ impl Pin {
 /// `ρ_e`, combines the parts of both rounds of any quorum and verifies the signature, as [`Signer`] does, and holds no
 /// key share.
 pub struct Combiner {
-    public_key: [u8; 32],
+    public_key: PublicKey,
     threshold: usize,
     operators: usize,
     tree: PublicTree,
@@ -259,9 +297,10 @@ pub struct Combiner {
 impl Combiner {
     /// The combiner of the key of the keystore JSON `public`, with its cache. `public` may be the keystore itself or
     /// its public part, the keystore without `crypto`: only the clear fields `version`, `scheme`, `pubkey`,
-    /// `threshold`, `operators`, `leaves` and `cache_checksum` are read, and `crypto` may be absent or anything. The
-    /// SHA-256 of the cache must be `cache_checksum`, its chain ends must give the root of `pubkey`, and its leaves
-    /// must be `leaves`, as [`KeyShare::from_keystore`] checks them.
+    /// `threshold`, `operators`, `leaves` and `cache` are read, and `crypto` may be absent or anything. It runs steps
+    /// 1, 3 and 4 of the ERC's Loading, as [`KeyShare::from_keystore`] does: the size and SHA-256 of the cache must be
+    /// those of `cache`, its header must have the ranges `leaves` and the halves of `pubkey`, and its chain ends must
+    /// give the root.
     pub fn open(public: &Path, cache: &Path) -> Result<Combiner, String> {
         let json = std::fs::read_to_string(public).map_err(|error| format!("{}: {error}", public.display()))?;
         Combiner::from_json(&json, cache)
@@ -285,7 +324,8 @@ impl Combiner {
         if let Some(pin) = pin {
             pin.check(
                 &fields.pubkey,
-                &fields.cache_checksum,
+                &fields.cache.sha256,
+                fields.cache.hash_tree_root.as_ref(),
                 fields.threshold,
                 fields.operators,
                 &fields.leaves,
@@ -295,13 +335,12 @@ impl Combiner {
         if !(1..=31).contains(&n) || !(1..=n).contains(&t) {
             return Err(format!("the keystore shape {t}-of-{n} is not in 1 <= t <= n <= 31"));
         }
-        let cache = Cache::open(cache, &fields.pubkey, &fields.cache_checksum)?;
-        if cache.ranges != fields.leaves {
-            return Err(format!(
-                "the cache has the leaves {}, the keystore {}",
-                cache.ranges, fields.leaves
-            ));
-        }
+        // The pinned root, which the cache must give whatever the keystore says.
+        let id = CacheId {
+            hash_tree_root: pin.map(|pin| pin.cache_root).or(fields.cache.hash_tree_root),
+            ..fields.cache
+        };
+        let cache = Cache::open(cache, &fields.pubkey, &id, &fields.leaves)?;
         Ok(Combiner {
             public_key: fields.pubkey,
             threshold: t,
@@ -322,7 +361,7 @@ impl Combiner {
     }
 
     /// The group public key `root || P`.
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> PublicKey {
         self.public_key
     }
 
@@ -344,6 +383,25 @@ impl Combiner {
         self.public().check_rho(leaf, rho)
     }
 
+    /// The SSZ `hash_tree_root` of the cache, which the open computed (and checked against the pin, if any).
+    pub fn cache_root(&self) -> [u8; 32] {
+        let PublicTree::Cache(cache) = &self.tree else {
+            unreachable!("a combiner holds a cache")
+        };
+        cache.hash_tree_root()
+    }
+
+    /// The commitment proof of `leaf` against [`Combiner::cache_root`], [`crate::cache::CommitmentProof::bytes`]:
+    /// `52 + 32 d` bytes for `d = ceil(log2 L)` and `L` leaves. It refuses a leaf with no key, and fails if the cache
+    /// file changed after the open.
+    pub fn commitment_proof(&self, leaf: u32) -> Result<Vec<u8>, StepError> {
+        let PublicTree::Cache(cache) = &self.tree else {
+            unreachable!("a combiner holds a cache")
+        };
+        self.public().leaf(leaf)?;
+        cache.proof(leaf).map(|proof| proof.bytes()).map_err(StepError::Failed)
+    }
+
     /// As [`Signer::combine_round1`].
     pub fn combine_round1(&self, leaf: u32, quorum: &[usize], shares: &[Digest]) -> Result<Digest, StepError> {
         self.public().combine_round1(leaf, quorum, shares)
@@ -362,6 +420,66 @@ impl Combiner {
     }
 }
 
+/// Fails unless the clear fields of `keystore` are those of `pin`.
+fn check_pin(keystore: &Keystore, pin: &Pin) -> Result<(), String> {
+    let public = keystore.public()?;
+    pin.check(
+        &public.pubkey,
+        &public.cache.sha256,
+        public.cache.hash_tree_root.as_ref(),
+        public.threshold,
+        public.operators,
+        &public.leaves.ranges()?,
+    )
+}
+
+/// A one-off of [`Signer::one_off_shares`]: a fixed leaf of the one-off region ([`OneOff`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneOffRequest {
+    /// The EIP-8483 proof of possession at leaf 0, a canonical message.
+    ProofOfPossession,
+    /// The EIP-8205 preregistration at leaf 1: signed once, again only for the identical binding.
+    Preregistration,
+    /// The voluntary exit at leaf 2, a canonical message.
+    Exit,
+    /// The explicit flag of a re-bind: a different preregistration binding at the spare leaf `3 + spare`, at most
+    /// [`REBIND_LAST_LEAF`]. The caller names the leaf, so all operators sign at the same one whatever their records
+    /// hold. It is refused for a key with no binding at leaf 1, and for a binding that a one-off leaf holds already;
+    /// it warns [`layout::REBIND_WARNING`].
+    Rebind { spare: u32 },
+}
+
+impl OneOffRequest {
+    /// The kind of the one-off.
+    pub fn kind(self) -> OneOff {
+        match self {
+            OneOffRequest::ProofOfPossession => OneOff::ProofOfPossession,
+            OneOffRequest::Preregistration => OneOff::Preregistration,
+            OneOffRequest::Exit => OneOff::Exit,
+            OneOffRequest::Rebind { spare } => OneOff::Spare(spare),
+        }
+    }
+
+    /// The leaf of the one-off, for both rounds; a re-bind past [`REBIND_LAST_LEAF`] is refused.
+    pub fn leaf(self) -> Result<u32, StepError> {
+        match self.kind().leaf() {
+            Some(leaf) if leaf <= REBIND_LAST_LEAF => Ok(leaf),
+            _ => Err(StepError::Refused(format!(
+                "a re-bind takes a spare leaf from {FIRST_SPARE_LEAF} to {REBIND_LAST_LEAF}"
+            ))),
+        }
+    }
+}
+
+/// The round-2 part of a one-off, with its leaf and the warning that the caller must show, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OneOffShares {
+    pub leaf: u32,
+    pub shares: Vec<u8>,
+    /// [`layout::REBIND_WARNING`] for a re-bind.
+    pub warning: Option<&'static str>,
+}
+
 /// The signing steps of one operator: its key share and its leaf records.
 pub struct Signer {
     key: KeyShare,
@@ -376,6 +494,8 @@ impl Signer {
         let identity = Identity {
             public_key: key.public_key(),
             operator: key.id() as u32,
+            public_data: key.inputs,
+            grind: wots::GRIND_VERSION,
         };
         let guard = LeafGuard::open(records, key.tree.ranges(), &identity, mode)?;
         Ok(Signer {
@@ -403,16 +523,73 @@ impl Signer {
     ) -> Result<Signer, String> {
         let keystore = Keystore::read(keystore)?;
         if let Some(pin) = pin {
-            let public = keystore.public()?;
-            pin.check(
-                &public.pubkey,
-                &public.cache_checksum,
-                public.threshold,
-                public.operators,
-                &public.leaves,
-            )?;
+            check_pin(&keystore, pin)?;
         }
-        Signer::new(KeyShare::from_keystore(&keystore, password, cache)?, records, mode)
+        let root = pin.map(|pin| pin.cache_root);
+        Signer::new(
+            KeyShare::from_keystore_rooted(&keystore, password, cache, root)?,
+            records,
+            mode,
+        )
+    }
+
+    /// The steps of the key share of a keystore **without its cache**: a signer-only open. It takes the cache's
+    /// `hash_tree_root` from `pin`, the fields of the key in the operator-signed lock, which it requires, and checks
+    /// the keystore against every pinned field, its `cache.hash_tree_root` among them; a keystore without that field
+    /// does not support proofs and is refused. The signer then takes each commitment with a proof against the pinned
+    /// root ([`Signer::add_proof`]) and releases no round-2 part at a leaf before it holds one. The leaf records bind
+    /// the same signer-input digest as a signer that reads the cache, so the two are interchangeable for a key.
+    pub fn open_proved(
+        keystore: &Path,
+        password: &str,
+        records: &Path,
+        pin: &Pin,
+        mode: Mode,
+    ) -> Result<Signer, String> {
+        let keystore = Keystore::read(keystore)?;
+        check_pin(&keystore, pin)?;
+        Signer::new(
+            KeyShare::from_keystore_proved(&keystore, password, pin.cache_root)?,
+            records,
+            mode,
+        )
+    }
+
+    /// The SSZ `hash_tree_root` of the cache the commitments come from: the one the open computed, or the pinned one
+    /// for a signer-only open; none for a key from the files of the ceremony.
+    pub fn cache_root(&self) -> Option<[u8; 32]> {
+        self.key.tree.cache_root()
+    }
+
+    /// Whether the signer holds no cache and takes commitments by proof.
+    pub fn proved(&self) -> bool {
+        matches!(self.key.tree, PublicTree::Proved(_))
+    }
+
+    /// Takes the commitment proof of `leaf` ([`crate::cache::CommitmentProof::bytes`]) for a signer without a cache.
+    /// It refuses ([`StepError::Refused`]) a leaf with no key, one that its leaf guard closes, and one it did not ask
+    /// a proof for (by a round-1 part, or a round 2 that found no commitment): an unsolicited proof grants nothing. It
+    /// fails ([`StepError::Failed`]) a proof that does not verify against the pinned root. Neither writes a record nor
+    /// changes a kept commitment. A signer that reads the cache needs no proof and refuses one.
+    pub fn add_proof(&self, leaf: u32, proof: &[u8]) -> Result<(), StepError> {
+        let PublicTree::Proved(proved) = &self.key.tree else {
+            return Err(StepError::Refused(
+                "this signer reads the cache and takes no proof".into(),
+            ));
+        };
+        self.public().leaf(leaf)?;
+        self.guard.check_open(leaf).map_err(StepError::Refused)?;
+        proved.add(leaf, proof).map(|_| ()).map_err(|error| match error {
+            ProofError::Refused(reason) => StepError::Refused(reason),
+            ProofError::Failed(reason) => StepError::Failed(reason),
+        })
+    }
+
+    /// Asks for the proof of `leaf`, for a signer without a cache.
+    fn solicit(&self, leaf: u32) {
+        if let PublicTree::Proved(proved) = &self.key.tree {
+            proved.solicit(leaf);
+        }
     }
 
     pub fn key(&self) -> &KeyShare {
@@ -439,6 +616,11 @@ impl Signer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_rho_for_test(&self, leaf: u32, rho: &Digest) -> Result<(), StepError> {
+        self.public().check_rho(leaf, rho)
+    }
+
     /// The quorum sorted, if it is `t` distinct operators below `n` with this operator.
     fn member_quorum(&self, quorum: &[usize]) -> Result<Vec<usize>, StepError> {
         let sorted = self.public().quorum(quorum)?;
@@ -452,7 +634,7 @@ impl Signer {
     }
 
     /// The chain addresses that round 2 opens: position `digits[l]` of each chain `l` below position 3.
-    fn round2_inputs(leaf: u32, digits: &[usize; V]) -> Vec<Digest> {
+    fn round2_inputs(leaf: u32, digits: &[usize; V]) -> Vec<PrfInput> {
         (0..V)
             .filter(|&chain| digits[chain] < 3)
             .map(|chain| prf_address(leaf, chain, digits[chain]))
@@ -462,13 +644,21 @@ impl Signer {
     /// The round-1 part of this operator for `ρ_e` in `quorum`, under the masks of `context`. It does not depend on
     /// the message and writes no record, but it refuses what the leaf guard closes: a range that awaits its recovery
     /// fence, and a leaf below the window of its range.
-    pub fn round1_share(&self, leaf: u32, quorum: &[usize], context: &[u8; 32]) -> Result<Digest, StepError> {
+    pub fn round1_share(
+        &self,
+        leaf: u32,
+        quorum: &[usize],
+        context: &[u8; ROUND1_CONTEXT_LEN],
+    ) -> Result<Digest, StepError> {
         let quorum = self.member_quorum(quorum)?;
         self.public().leaf(leaf)?;
         self.guard.check_open(leaf).map_err(StepError::Refused)?;
         let (group, operator) = (&self.key.group, &self.key.operator);
-        let x = randomizer_address(leaf, 0);
-        Ok(prawns::eval_masked(group, operator, &quorum, &[x], MASK_ROUND1, context)[0])
+        let x = randomizer_address(leaf);
+        let mut padded = [0; MESSAGE_LEN];
+        padded[..ROUND1_CONTEXT_LEN].copy_from_slice(context);
+        self.solicit(leaf);
+        Ok(prawns::eval_masked(group, operator, &quorum, &[x], MASK_ROUND1, &padded)[0])
     }
 
     /// `ρ_e` from the round-1 parts of `quorum`, in the order of `quorum`, checked against `c_e`. An operator outside
@@ -477,9 +667,10 @@ impl Signer {
         self.public().combine_round1(leaf, quorum, shares)
     }
 
-    /// The round-2 part of this operator for `root` at `leaf` in `quorum`, 16 bytes for each chain below position 3.
+    /// The round-2 part of this operator for `root` at `leaf` in `quorum`, `N` bytes for each chain below position 3.
     /// It checks `rho` against `c_e`, and records `root` at `leaf` before it computes a part: it refuses a leaf that
-    /// holds another root. The record is written once for each `(leaf, root)`, whatever the quorum.
+    /// holds another root. The record is written once for each `(leaf, root)`, whatever the quorum. For a key whose
+    /// keystore names a layout it refuses the spare one-off leaves, which only [`Signer::one_off_shares`] signs.
     pub fn round2_shares(
         &self,
         leaf: u32,
@@ -487,9 +678,95 @@ impl Signer {
         quorum: &[usize],
         rho: &Digest,
     ) -> Result<Vec<u8>, StepError> {
+        self.key.check_spare(leaf).map_err(StepError::Refused)?;
+        self.round2_at(leaf, root, quorum, rho)
+    }
+
+    /// The round-2 part of the one-off `request` for `root` in `quorum`, at its fixed leaf ([`OneOffRequest::leaf`],
+    /// where round 1 ran). The proof of possession, the preregistration and the exit are [`Signer::round2_shares`] at
+    /// leaves 0, 1 and 2: the guard refuses another root at a used leaf and repeats an identical one, so the
+    /// preregistration is signed once. A re-bind ([`OneOffRequest::Rebind`]) reads the one-off partition's record: it
+    /// is refused unless leaf 1 holds another binding, and refused for a binding that leaf 1 or another spare holds
+    /// already; it then signs at the spare leaf, which the record keeps, and returns [`layout::REBIND_WARNING`]. Sign
+    /// one-offs from the same records every time: the policy is only as good as the record it reads.
+    ///
+    /// A tool also checks the chain before it signs a preregistration: it refuses if the chain shows a preregistration,
+    /// a pending deposit or a validator for the key. The records cannot see those.
+    pub fn one_off_shares(
+        &self,
+        request: OneOffRequest,
+        root: &Message,
+        quorum: &[usize],
+        rho: &Digest,
+    ) -> Result<OneOffShares, StepError> {
+        let leaf = request.leaf()?;
+        let refuse = |reason: String| Err(StepError::Refused(reason));
+        let warning = match request {
+            OneOffRequest::ProofOfPossession | OneOffRequest::Exit => None,
+            OneOffRequest::Preregistration => {
+                let region = self.one_off_record()?;
+                match region.root(PREREGISTRATION_LEAF) {
+                    Some(bound) if bound != *root => {
+                        return refuse(format!(
+                            "leaf {PREREGISTRATION_LEAF} holds another binding: a key is bound once; a different \
+                             binding needs a new key, or an explicit re-bind at a spare leaf"
+                        ));
+                    }
+                    _ => None,
+                }
+            }
+            OneOffRequest::Rebind { .. } => {
+                let region = self.one_off_record()?;
+                match region.root(PREREGISTRATION_LEAF) {
+                    None => {
+                        return refuse(format!(
+                            "leaf {PREREGISTRATION_LEAF} holds no binding: sign the preregistration there; a re-bind \
+                             is only for a key that is bound"
+                        ));
+                    }
+                    Some(bound) if bound == *root => {
+                        return refuse(format!(
+                            "leaf {PREREGISTRATION_LEAF} holds this binding: re-sign it there"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                let held = (FIRST_SPARE_LEAF..=REBIND_LAST_LEAF)
+                    .find(|&spare| spare != leaf && region.root(spare) == Some(*root));
+                if let Some(spare) = held {
+                    return refuse(format!("spare leaf {spare} holds this binding: re-sign it there"));
+                }
+                Some(layout::REBIND_WARNING)
+            }
+        };
+        let shares = self.round2_at(leaf, root, quorum, rho)?;
+        Ok(OneOffShares { leaf, shares, warning })
+    }
+
+    /// The record of the one-off partition, while it still shows the fixed leaves and the re-bind spares: a window
+    /// that slid past leaf 1 cannot show a binding.
+    fn one_off_record(&self) -> Result<crate::guard::Region, StepError> {
+        let region = self.guard.state(POP_LEAF).map_err(StepError::Refused)?;
+        match region.first == POP_LEAF && region.base <= u64::from(PREREGISTRATION_LEAF) {
+            true => Ok(region),
+            false => Err(StepError::Refused(format!(
+                "the one-off record no longer shows leaf {PREREGISTRATION_LEAF}: its window starts at {}",
+                region.base
+            ))),
+        }
+    }
+
+    fn round2_at(&self, leaf: u32, root: &Message, quorum: &[usize], rho: &Digest) -> Result<Vec<u8>, StepError> {
         let quorum = self.member_quorum(quorum)?;
         let public = self.public();
-        public.check_rho(leaf, rho)?;
+        // A missing commitment returns before the record: a signer without a cache asks for the proof and releases
+        // nothing, and the caller retries once it has supplied it.
+        if let Err(error) = public.check_rho(leaf, rho) {
+            if matches!(error, StepError::NoCommitment(_)) {
+                self.solicit(leaf);
+            }
+            return Err(error);
+        }
         self.guard.acquire(leaf, root).map_err(StepError::Refused)?;
         let (_, digits) = public.grind(leaf, root, rho)?;
         let xs = Signer::round2_inputs(leaf, &digits);
@@ -547,7 +824,8 @@ pub(crate) mod tests {
         dirs
     }
 
-    pub(crate) const PASSWORD: &str = "combiner";
+    pub(crate) static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::test_passwords::password("combiner"));
 
     /// The keystore and the cache of each key share, exported next to it.
     pub(crate) fn exported(dirs: &[TempDir]) -> Vec<(PathBuf, PathBuf)> {
@@ -555,7 +833,7 @@ pub(crate) mod tests {
         dirs.iter()
             .map(|dir| {
                 let (keystore, cache) = (dir.join("keystore.json"), dir.join("cache.ssz"));
-                crate::signer::export(dir, PASSWORD, fast, &keystore, &cache).unwrap();
+                crate::signer::export(dir, &PASSWORD, fast, &keystore, &cache).unwrap();
                 (keystore, cache)
             })
             .collect()
@@ -601,7 +879,7 @@ pub(crate) mod tests {
 
     /// The signature of `root` at `leaf` by the steps of `quorum`, as one combiner would run them.
     fn step_sign(signers: &[Signer], leaf: u32, root: &Message, quorum: &[usize]) -> Result<Signature, StepError> {
-        let context = [7; 32];
+        let context = [7; ROUND1_CONTEXT_LEN];
         let round1: Vec<Digest> = quorum
             .iter()
             .map(|&j| signers[j].round1_share(leaf, quorum, &context))
@@ -637,10 +915,10 @@ pub(crate) mod tests {
                 .collect();
             let public_key = signers[0].key().public_key();
             for (leaf, quorum) in [0, 3, 7].into_iter().zip(quorums(n, t)) {
-                let root = [leaf as u8 + 0x21; 32];
+                let root = [leaf as u8 + 0x21; MESSAGE_LEN];
                 let signature = step_sign(&signers, leaf, &root, &quorum).unwrap();
                 assert!(wots::verify(&public_key, &root, &signature));
-                assert!(!wots::verify(&public_key, &[0; 32], &signature));
+                assert!(!wots::verify(&public_key, &[0; MESSAGE_LEN], &signature));
                 let expected = networked[quorum[0]]
                     .submit_with_quorum(leaf, root, &quorum)
                     .wait()
@@ -654,7 +932,7 @@ pub(crate) mod tests {
     fn every_quorum_gives_one_signature_and_an_operator_outside_combines_it() {
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
-        let (leaf, root) = (5, [9; 32]);
+        let (leaf, root) = (5, [9; MESSAGE_LEN]);
         let all = quorums(5, 3);
         let signatures: Vec<Signature> = all
             .iter()
@@ -665,7 +943,11 @@ pub(crate) mod tests {
         let quorum = [0, 1, 2];
         let round1: Vec<Digest> = quorum
             .iter()
-            .map(|&j| signers[j].round1_share(leaf, &quorum, &[1; 32]).unwrap())
+            .map(|&j| {
+                signers[j]
+                    .round1_share(leaf, &quorum, &[1; ROUND1_CONTEXT_LEN])
+                    .unwrap()
+            })
             .collect();
         let rho = signers[4].combine_round1(leaf, &quorum, &round1).unwrap();
         let round2: Vec<Vec<u8>> = quorum
@@ -684,13 +966,13 @@ pub(crate) mod tests {
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
         let (leaf, quorum) = (2, [0, 2, 4]);
-        let parts = |context: [u8; 32]| -> Vec<Digest> {
+        let parts = |context: [u8; ROUND1_CONTEXT_LEN]| -> Vec<Digest> {
             quorum
                 .iter()
                 .map(|&j| signers[j].round1_share(leaf, &quorum, &context).unwrap())
                 .collect()
         };
-        let (a, b) = (parts([1; 32]), parts([2; 32]));
+        let (a, b) = (parts([1; ROUND1_CONTEXT_LEN]), parts([2; ROUND1_CONTEXT_LEN]));
         assert!(signers[1].combine_round1(leaf, &quorum, &a).is_ok());
         assert_eq!(
             signers[1].combine_round1(leaf, &quorum, &b),
@@ -702,25 +984,31 @@ pub(crate) mod tests {
         ));
         assert_eq!(signers[1].combine_round1(leaf, &quorum, &mixed), mismatch);
         // The part of operator 0 for another quorum does not combine with the parts for `quorum`.
-        let other = signers[0].round1_share(leaf, &[0, 1, 2], &[1; 32]).unwrap();
+        let other = signers[0]
+            .round1_share(leaf, &[0, 1, 2], &[1; ROUND1_CONTEXT_LEN])
+            .unwrap();
         assert_eq!(signers[1].combine_round1(leaf, &quorum, &[other, a[1], a[2]]), mismatch);
         // A round-1 part is not the round-2 style part of the same input, which the masks of the message take.
-        let x = randomizer_address(leaf, 0);
+        let x = randomizer_address(leaf);
         let key = signers[0].key();
-        let round2_style = prawns::eval(&key.group, &key.operator, &quorum, &[x], &[1; 32])[0];
+        let round2_style = prawns::eval(&key.group, &key.operator, &quorum, &[x], &[1; MESSAGE_LEN])[0];
         assert_ne!(round2_style, a[0]);
     }
 
     #[test]
     fn an_operator_that_signed_a_root_at_a_leaf_refuses_another_root_there_after_a_restart() {
         let dirs = dealt(2);
-        let (leaf, quorum, a, b) = (4, [0, 1], [0xa; 32], [0xb; 32]);
+        let (leaf, quorum, a, b) = (4, [0, 1], [0xa; MESSAGE_LEN], [0xb; MESSAGE_LEN]);
         let signers = steps(&dirs, "records");
         let signature = step_sign(&signers, leaf, &a, &quorum).unwrap();
         let rho = {
             let parts: Vec<Digest> = quorum
                 .iter()
-                .map(|&j| signers[j].round1_share(leaf, &quorum, &[0; 32]).unwrap())
+                .map(|&j| {
+                    signers[j]
+                        .round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN])
+                        .unwrap()
+                })
                 .collect();
             signers[0].combine_round1(leaf, &quorum, &parts).unwrap()
         };
@@ -734,7 +1022,7 @@ pub(crate) mod tests {
         assert!(again[2].round2_shares(leaf, &b, &[1, 2], &rho).is_ok());
         assert_eq!(step_sign(&again, leaf, &a, &quorum), Ok(signature));
         // A wrong `rho`, a leaf with no key and a quorum without the operator are refused before any record.
-        let wrong = xor(rho, [1; 16]);
+        let wrong = xor(rho, [1; N]);
         assert!(matches!(
             again[0].round2_shares(6, &b, &quorum, &wrong),
             Err(StepError::Failed(_))
@@ -745,11 +1033,11 @@ pub(crate) mod tests {
             Err(StepError::Refused("leaf 8 has no key".into()))
         );
         assert_eq!(
-            again[0].round1_share(1, &[1, 2], &[0; 32]),
+            again[0].round1_share(1, &[1, 2], &[0; ROUND1_CONTEXT_LEN]),
             Err(StepError::Refused("operator 0 is not in the quorum".into()))
         );
         assert!(matches!(
-            again[0].round1_share(1, &[0, 0], &[0; 32]),
+            again[0].round1_share(1, &[0, 0], &[0; ROUND1_CONTEXT_LEN]),
             Err(StepError::Invalid(_))
         ));
     }
@@ -757,7 +1045,7 @@ pub(crate) mod tests {
     #[test]
     fn a_signer_opens_its_records_only_in_the_mode_that_fits_them() {
         let dirs = dealt(2);
-        let (leaf, quorum, root) = (5, [0, 1], [0x55; 32]);
+        let (leaf, quorum, root) = (5, [0, 1], [0x55; MESSAGE_LEN]);
         // A resume before any provision, or after a wipe, refuses: missing records never enable signing.
         let key = || KeyShare::from_prawns(&dirs[0]).unwrap();
         let records = dirs[0].join("records");
@@ -795,7 +1083,14 @@ pub(crate) mod tests {
             Err(StepError::Refused(reason)) => reason,
             other => panic!("{other:?}"),
         };
-        assert!(refused(signers[0].round1_share(leaf, &quorum, &[0; 32]).map(|_| ())).contains("recovery fence"));
+        assert!(
+            refused(
+                signers[0]
+                    .round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN])
+                    .map(|_| ())
+            )
+            .contains("recovery fence")
+        );
         let rho = {
             // The value of rho from operators that kept their records, as a peer would send it.
             let fresh: Vec<Signer> = dirs
@@ -806,15 +1101,22 @@ pub(crate) mod tests {
                 .collect();
             let parts: Vec<Digest> = quorum
                 .iter()
-                .map(|&j| fresh[j].round1_share(leaf, &quorum, &[0; 32]).unwrap())
+                .map(|&j| fresh[j].round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN]).unwrap())
                 .collect();
             fresh[0].combine_round1(leaf, &quorum, &parts).unwrap()
         };
         assert!(refused(signers[0].round2_shares(leaf, &root, &quorum, &rho).map(|_| ())).contains("recovery fence"));
         for signer in &signers {
-            signer.guard().raise_floor(leaf + 1).unwrap();
+            signer.guard().raise_floor(0, (leaf + 1).into()).unwrap();
         }
-        assert!(refused(signers[0].round1_share(leaf, &quorum, &[0; 32]).map(|_| ())).contains("below the window"));
+        assert!(
+            refused(
+                signers[0]
+                    .round1_share(leaf, &quorum, &[0; ROUND1_CONTEXT_LEN])
+                    .map(|_| ())
+            )
+            .contains("below the window")
+        );
         assert!(refused(signers[0].round2_shares(leaf, &root, &quorum, &rho).map(|_| ())).contains("below the window"));
         let after = step_sign(&signers, leaf + 1, &root, &quorum).unwrap();
         assert_ne!(after, signature);
@@ -830,11 +1132,11 @@ pub(crate) mod tests {
         use crate::node::store::io_counts;
         let dirs = dealt(3);
         let signers = steps(&dirs, "records");
-        let (leaf, root) = (6, [0x66; 32]);
+        let (leaf, root) = (6, [0x66; MESSAGE_LEN]);
         let rho = |quorum: &[usize]| {
             let parts: Vec<Digest> = quorum
                 .iter()
-                .map(|&j| signers[j].round1_share(leaf, quorum, &[3; 32]).unwrap())
+                .map(|&j| signers[j].round1_share(leaf, quorum, &[3; ROUND1_CONTEXT_LEN]).unwrap())
                 .collect();
             signers[0].combine_round1(leaf, quorum, &parts).unwrap()
         };
@@ -845,6 +1147,8 @@ pub(crate) mod tests {
             let identity = Identity {
                 public_key: signers[0].key().public_key(),
                 operator: 0,
+                public_data: signers[0].key().inputs,
+                grind: wots::GRIND_VERSION,
             };
             let state = Region::load(
                 &dirs[0].join("records"),
@@ -859,7 +1163,7 @@ pub(crate) mod tests {
         let after = io_counts::get();
         assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
         // Another root at the leaf is still refused, with no write.
-        let refused = signers[0].round2_shares(leaf, &[0x67; 32], &[0, 1, 2], &rho(&[0, 1, 2]));
+        let refused = signers[0].round2_shares(leaf, &[0x67; MESSAGE_LEN], &[0, 1, 2], &rho(&[0, 1, 2]));
         assert!(matches!(refused, Err(StepError::Refused(_))));
         assert_eq!(io_counts::get(), after);
     }
@@ -882,7 +1186,7 @@ pub(crate) mod tests {
                 .iter()
                 .zip(&dirs)
                 .map(|((keystore, cache), dir)| {
-                    Signer::open(keystore, PASSWORD, cache, &dir.join("records"), Mode::Provision).unwrap()
+                    Signer::open(keystore, &PASSWORD, cache, &dir.join("records"), Mode::Provision).unwrap()
                 })
                 .collect();
             let public_key = signers[0].key().public_key();
@@ -910,10 +1214,14 @@ pub(crate) mod tests {
                 );
             }
             for (leaf, quorum) in cases {
-                let root = [leaf as u8 ^ 0x3c; 32];
+                let root = [leaf as u8 ^ 0x3c; MESSAGE_LEN];
                 let round1: Vec<Digest> = quorum
                     .iter()
-                    .map(|&j| signers[j].round1_share(leaf, &quorum, &[5; 32]).unwrap())
+                    .map(|&j| {
+                        signers[j]
+                            .round1_share(leaf, &quorum, &[5; ROUND1_CONTEXT_LEN])
+                            .unwrap()
+                    })
                     .collect();
                 let rho = signers[quorum[0]].combine_round1(leaf, &quorum, &round1).unwrap();
                 let round2: Vec<Vec<u8>> = quorum
@@ -946,19 +1254,19 @@ pub(crate) mod tests {
         let mismatch = Err(StepError::Failed(
             "the randomizer value does not match its commitment".into(),
         ));
-        assert_eq!(combiner.check_rho(3, &[0; 16]), mismatch);
+        assert_eq!(combiner.check_rho(3, &[0; N]), mismatch);
         assert_eq!(
             combiner
-                .combine_round1(3, &[0, 1, 2], &[[1; 16], [2; 16], [4; 16]])
+                .combine_round1(3, &[0, 1, 2], &[[1; N], [2; N], [4; N]])
                 .map(|_| ()),
             mismatch
         );
         assert_eq!(
-            combiner.check_rho(8, &[0; 16]),
+            combiner.check_rho(8, &[0; N]),
             Err(StepError::Refused("leaf 8 has no key".into()))
         );
         assert!(matches!(
-            combiner.combine_round1(3, &[0, 1], &[[0; 16], [0; 16]]),
+            combiner.combine_round1(3, &[0, 1], &[[0; N], [0; N]]),
             Err(StepError::Invalid(_))
         ));
         // A cache with one byte changed, the cache of another key, another scheme and leaves that are not the cache's.
@@ -971,7 +1279,13 @@ pub(crate) mod tests {
         let other = exported(&dealt_shape(4, 3));
         assert!(Combiner::open(keystore, &other[0].1).is_err());
         let json = std::fs::read_to_string(keystore).unwrap();
-        assert!(Combiner::from_json(&json.replace("\"tlxmss\"", "\"leanxmss\""), cache).is_err());
+        assert!(
+            Combiner::from_json(
+                &json.replace(&format!("\"{}\"", crate::keystore::SCHEME), "\"leanxmss\""),
+                cache
+            )
+            .is_err()
+        );
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
         value["leaves"] = serde_json::json!([{"first": 0, "last": 3}]);
         assert!(Combiner::from_json(&value.to_string(), cache).is_err());
@@ -982,10 +1296,11 @@ pub(crate) mod tests {
         let public = Keystore::read(keystore).unwrap().public().unwrap();
         Pin {
             public_key: public.pubkey,
-            cache_checksum: public.cache_checksum,
+            cache_checksum: public.cache.sha256,
+            cache_root: public.cache.hash_tree_root.unwrap(),
             threshold: public.threshold as usize,
             operators: public.operators as usize,
-            ranges: public.leaves,
+            ranges: public.leaves.ranges().unwrap(),
         }
     }
 
@@ -998,7 +1313,7 @@ pub(crate) mod tests {
         let pin = pin_of(keystore);
         assert!(Combiner::open_pinned(keystore, cache, &pin).is_ok());
         let records = dirs[0].join("pinned-records");
-        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&pin), Mode::Provision).is_ok());
+        assert!(Signer::open_pinned(keystore, &PASSWORD, cache, &records, Some(&pin), Mode::Provision).is_ok());
         // A cache with its commitments changed and a keystore whose checksum was rewritten to match: the pair is
         // consistent, so only the pin catches it.
         let replaced = dirs[0].join("replaced.ssz");
@@ -1007,7 +1322,8 @@ pub(crate) mod tests {
         bytes[last] ^= 1;
         std::fs::write(&replaced, &bytes).unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
-        json["cache_checksum"] = hex::encode(Sha256::digest(&bytes)).into();
+        json["cache"]["sha256"] = hex::encode(Sha256::digest(&bytes)).into();
+        json["cache"].as_object_mut().unwrap().remove("hash_tree_root");
         let rewritten = dirs[0].join("rewritten.json");
         std::fs::write(&rewritten, json.to_string()).unwrap();
         assert!(
@@ -1017,13 +1333,13 @@ pub(crate) mod tests {
         let refused = Combiner::open_pinned(&rewritten, &replaced, &pin)
             .map(|_| ())
             .unwrap_err();
-        assert_eq!(refused, "the keystore cache_checksum differs from the pinned one");
+        assert_eq!(refused, "the keystore cache.sha256 differs from the pinned one");
         // The keystore and cache of another key, a consistent pair too.
         let other_dirs = dealt_shape(4, 3);
         let other = exported(&other_dirs);
         assert!(Combiner::open(&other[0].0, &other[0].1).is_ok());
         assert!(Combiner::open_pinned(&other[0].0, &other[0].1, &pin).is_err());
-        assert!(Signer::open_pinned(&other[0].0, PASSWORD, &other[0].1, &records, Some(&pin), Mode::Resume).is_err());
+        assert!(Signer::open_pinned(&other[0].0, &PASSWORD, &other[0].1, &records, Some(&pin), Mode::Resume).is_err());
         // Import metadata that differs from the lock in one field.
         let mut wrong = pin.clone();
         wrong.threshold = 2;
@@ -1044,14 +1360,14 @@ pub(crate) mod tests {
         let mut wrong = pin.clone();
         wrong.public_key[0] ^= 1;
         assert!(
-            Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong), Mode::Resume)
+            Signer::open_pinned(keystore, &PASSWORD, cache, &records, Some(&wrong), Mode::Resume)
                 .err()
                 .unwrap()
                 .contains("pubkey")
         );
         let mut wrong = pin;
         wrong.cache_checksum[0] ^= 1;
-        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong), Mode::Resume).is_err());
+        assert!(Signer::open_pinned(keystore, &PASSWORD, cache, &records, Some(&wrong), Mode::Resume).is_err());
     }
 
     #[test]
@@ -1063,11 +1379,589 @@ pub(crate) mod tests {
             for leaf in 0..8 {
                 let signers = &signers;
                 s.spawn(move || {
-                    let root = [leaf as u8; 32];
+                    let root = [leaf as u8; MESSAGE_LEN];
                     let signature = step_sign(signers, leaf, &root, &[0, 2]).unwrap();
                     assert!(wots::verify(&public_key, &root, &signature));
                 });
             }
         });
+    }
+
+    /// The signers of keystores exported from 3-of-4 dealt keys, with their caches, opened in `mode`.
+    fn exported_signers(exported: &[(PathBuf, PathBuf)], records: &str, mode: Mode) -> Result<Vec<Signer>, String> {
+        exported
+            .iter()
+            .map(|(keystore, cache)| {
+                let records = keystore.parent().unwrap().join(records);
+                Signer::open(keystore, &PASSWORD, cache, &records, mode)
+            })
+            .collect()
+    }
+
+    /// Overwrites, in place, the commitment of `leaf` (of a prefix key) in `cache` with that of `rho`.
+    fn tamper_commitment(cache: &Path, public_key: &PublicKey, leaf: u32, rho: &Digest) {
+        use std::os::unix::fs::FileExt;
+        let commitment = wots::commitment(&wots::pk_parameter(public_key), leaf, *rho);
+        let at = crate::cache::keys_start(1) + crate::cache::KEY_SIZE * (leaf as usize + 1) - N;
+        let file = std::fs::OpenOptions::new().write(true).open(cache).unwrap();
+        file.write_all_at(&commitment, at as u64).unwrap();
+    }
+
+    fn round1_rho(signers: &[Signer], leaf: u32, quorum: &[usize]) -> Digest {
+        let parts: Vec<Digest> = quorum
+            .iter()
+            .map(|&j| signers[j].round1_share(leaf, quorum, &[1; ROUND1_CONTEXT_LEN]).unwrap())
+            .collect();
+        signers[0].combine_round1(leaf, quorum, &parts).unwrap()
+    }
+
+    #[test]
+    fn a_commitment_changed_in_the_cache_after_the_open_admits_no_other_randomizer_after_eviction() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let signers = exported_signers(&exported, "records", Mode::Provision).unwrap();
+        let (leaf, root, quorum) = (3, [0x33; MESSAGE_LEN], [0, 1, 2]);
+        let rho = round1_rho(&signers, leaf, &quorum);
+        let first = signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap();
+        // Another writer changes the commitment in place, and the cache of the searches is evicted.
+        let other: Digest = [0xab; N];
+        let public_key = signers[0].key().public_key();
+        for (_, cache) in &exported {
+            tamper_commitment(cache, &public_key, leaf, &other);
+        }
+        for signer in &signers {
+            signer.grinds.0.lock().unwrap().clear();
+        }
+        // The commitment of the scan still decides: the other value is refused before any search or part.
+        assert!(matches!(
+            signers[0].check_rho_for_test(leaf, &other),
+            Err(StepError::Failed(_))
+        ));
+        let refused = signers[0].round2_shares(leaf, &root, &quorum, &other);
+        assert!(matches!(refused, Err(StepError::Failed(_))), "{refused:?}");
+        let combiner = Combiner::open(&exported[3].0, &exported[3].1);
+        assert!(combiner.is_err(), "a changed file no longer opens");
+        // The true value gives the same part again.
+        assert_eq!(signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap(), first);
+    }
+
+    #[test]
+    fn a_retry_across_a_restart_gives_the_same_part_and_a_reopen_under_another_cache_is_refused() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let (leaf, root, quorum) = (5, [0x55; MESSAGE_LEN], [0, 1, 3]);
+        let (rho, first) = {
+            let signers = exported_signers(&exported, "records", Mode::Provision).unwrap();
+            let rho = round1_rho(&signers, leaf, &quorum);
+            (rho, signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap())
+        };
+        let signers = exported_signers(&exported, "records", Mode::Resume).unwrap();
+        assert_eq!(signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap(), first);
+        let public_key = signers[0].key().public_key();
+        drop(signers);
+        // A cache changed in place while the signer was down no longer matches the keystore.
+        let (keystore, cache) = &exported[0];
+        let original = std::fs::read(cache).unwrap();
+        let other: Digest = [0xcd; N];
+        tamper_commitment(cache, &public_key, leaf, &other);
+        let error = Signer::open(
+            keystore,
+            &PASSWORD,
+            cache,
+            &keystore.parent().unwrap().join("records"),
+            Mode::Resume,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("SHA-256"), "{error}");
+        // A keystore edited to name the changed cache opens unpinned, but its records were kept under the pinned
+        // cache: the guard refuses them in every mode.
+        let sha256: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(cache).unwrap()).into();
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
+        json["cache"]["sha256"] = hex::encode(sha256).into();
+        json["cache"].as_object_mut().unwrap().remove("hash_tree_root");
+        let edited = keystore.with_file_name("edited.json");
+        std::fs::write(&edited, json.to_string()).unwrap();
+        for mode in [Mode::Resume, Mode::Recover] {
+            let records = keystore.parent().unwrap().join("records");
+            let error = Signer::open(&edited, &PASSWORD, cache, &records, mode).err().unwrap();
+            assert!(error.contains("another cache"), "{error}");
+        }
+        std::fs::write(cache, original).unwrap();
+        let signers = exported_signers(&exported, "records", Mode::Resume).unwrap();
+        assert_eq!(signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap(), first);
+    }
+
+    /// The signers of `exported` without their caches, pinned to their keystores, opened in `mode`.
+    fn proved_signers(exported: &[(PathBuf, PathBuf)], records: &str, mode: Mode) -> Result<Vec<Signer>, String> {
+        exported
+            .iter()
+            .map(|(keystore, _)| {
+                let records = keystore.parent().unwrap().join(records);
+                Signer::open_proved(keystore, &PASSWORD, &records, &pin_of(keystore), mode)
+            })
+            .collect()
+    }
+
+    /// The files of a records directory with their bytes, by name.
+    fn record_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// For every quorum of each operator and two leaves, a signer without the cache gives the round-1 and round-2 parts
+    /// of a signer with it, once it holds the commitment from the combiner's proof, and the combiner verifies the
+    /// signature of the proved parts.
+    #[test]
+    fn a_signer_without_the_cache_gives_the_parts_of_a_signer_with_it_for_every_quorum() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let full = exported_signers(&exported, "full", Mode::Provision).unwrap();
+        let proved = proved_signers(&exported, "proved", Mode::Provision).unwrap();
+        let combiner = Combiner::open_pinned(&exported[0].0, &exported[0].1, &pin_of(&exported[0].0)).unwrap();
+        assert!(proved.iter().all(Signer::proved) && !full.iter().any(Signer::proved));
+        assert_eq!(proved[0].cache_root(), Some(combiner.cache_root()));
+        assert_eq!(full[0].cache_root(), Some(combiner.cache_root()));
+        let quorums: Vec<Vec<usize>> = (0..16u32)
+            .filter(|set| set.count_ones() == 3)
+            .map(|set| (0..4).filter(|j| set >> j & 1 == 1).collect())
+            .collect();
+        for (leaf, root) in [(2, [0x22; MESSAGE_LEN]), (7, [0x77; MESSAGE_LEN])] {
+            let proof = combiner.commitment_proof(leaf).unwrap();
+            assert_eq!(proof.len(), crate::cache::proof_size(8));
+            for quorum in &quorums {
+                let context = [quorum.len() as u8; ROUND1_CONTEXT_LEN];
+                let parts: Vec<Digest> = quorum
+                    .iter()
+                    .map(|&j| {
+                        let part = proved[j].round1_share(leaf, quorum, &context).unwrap();
+                        assert_eq!(full[j].round1_share(leaf, quorum, &context).unwrap(), part);
+                        part
+                    })
+                    .collect();
+                let rho = combiner.combine_round1(leaf, quorum, &parts).unwrap();
+                let mut shares = vec![];
+                for &j in quorum {
+                    proved[j].add_proof(leaf, &proof).unwrap();
+                    let part = proved[j].round2_shares(leaf, &root, quorum, &rho).unwrap();
+                    assert_eq!(full[j].round2_shares(leaf, &root, quorum, &rho).unwrap(), part);
+                    shares.push(part);
+                }
+                let shares: Vec<&[u8]> = shares.iter().map(Vec::as_slice).collect();
+                let signature = combiner.combine_round2(leaf, &root, quorum, &rho, &shares).unwrap();
+                assert!(wots::verify(&combiner.public_key(), &root, &signature));
+                // A signer without the cache does not combine round 2.
+                let refused = proved[quorum[0]].combine_round2(leaf, &root, quorum, &rho, &shares);
+                assert!(matches!(refused, Err(StepError::Refused(_))), "{refused:?}");
+            }
+        }
+    }
+
+    /// A signer without the cache: a withheld proof releases nothing and writes no record, a proof it did not ask for
+    /// or a wrong one is refused and changes nothing, a valid one admits round 2, and a keystore or pin without the
+    /// matching root does not open.
+    #[test]
+    fn a_signer_without_the_cache_refuses_wrong_unsolicited_and_withheld_proofs() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let full = exported_signers(&exported, "full", Mode::Provision).unwrap();
+        let proved = proved_signers(&exported, "proved", Mode::Provision).unwrap();
+        let combiner = Combiner::open_pinned(&exported[0].0, &exported[0].1, &pin_of(&exported[0].0)).unwrap();
+        let records = exported[0].0.parent().unwrap().join("proved");
+        let (leaf, root, quorum) = (4, [0x44; MESSAGE_LEN], [0, 1, 2]);
+        let before = record_files(&records);
+        // An unsolicited proof, even a valid one, is refused and changes nothing.
+        let proof = combiner.commitment_proof(leaf).unwrap();
+        assert!(matches!(proved[0].add_proof(leaf, &proof), Err(StepError::Refused(_))));
+        let rho = round1_rho(&full, leaf, &quorum);
+        let withheld = proved[0].round2_shares(leaf, &root, &quorum, &rho);
+        assert!(matches!(withheld, Err(StepError::NoCommitment(_))), "{withheld:?}");
+        assert_eq!(record_files(&records), before, "a withheld proof writes no record");
+        // Now asked for: wrong proofs fail and leave everything as it was.
+        let other_dirs = dealt_shape(4, 3);
+        let other = crate::steps::tests::exported(&other_dirs);
+        let other_combiner = Combiner::open(&other[0].0, &other[0].1).unwrap();
+        let mut flipped = proof.clone();
+        flipped[3] ^= 1;
+        let wrong = [
+            combiner.commitment_proof(leaf + 1).unwrap(),
+            flipped,
+            other_combiner.commitment_proof(leaf).unwrap(),
+            proof[..proof.len() - 32].to_vec(),
+            [&proof[..], &[0; 32]].concat(),
+            vec![],
+        ];
+        for bad in &wrong {
+            let error = proved[0].add_proof(leaf, bad);
+            assert!(matches!(error, Err(StepError::Failed(_))), "{error:?}");
+            let still = proved[0].round2_shares(leaf, &root, &quorum, &rho);
+            assert!(matches!(still, Err(StepError::NoCommitment(_))), "{still:?}");
+        }
+        assert_eq!(record_files(&records), before, "a wrong proof writes no record");
+        // A proof for a leaf with no key, and one for a leaf the guard closed, are refused.
+        assert!(matches!(
+            proved[0].add_proof(1 << 20, &proof),
+            Err(StepError::Refused(_))
+        ));
+        // The valid one: a wrong rho still fails before the record, the right one signs.
+        proved[0].add_proof(leaf, &proof).unwrap();
+        let bad_rho = proved[0].round2_shares(leaf, &root, &quorum, &[0; N]);
+        assert!(matches!(bad_rho, Err(StepError::Failed(_))), "{bad_rho:?}");
+        assert_eq!(record_files(&records), before);
+        let part = proved[0].round2_shares(leaf, &root, &quorum, &rho).unwrap();
+        assert_eq!(part, full[0].round2_shares(leaf, &root, &quorum, &rho).unwrap());
+        assert_ne!(record_files(&records), before);
+        // A second proof of the same leaf keeps the same commitment; a signer with the cache takes no proof.
+        proved[0].add_proof(leaf, &proof).unwrap();
+        assert!(matches!(full[0].add_proof(leaf, &proof), Err(StepError::Refused(_))));
+        // Raising the floor past a leaf closes it to proofs too.
+        proved[0].round1_share(1, &quorum, &[0; ROUND1_CONTEXT_LEN]).unwrap();
+        proved[0].guard().raise_floor(0, 2).unwrap();
+        let closed = proved[0].add_proof(1, &combiner.commitment_proof(1).unwrap());
+        assert!(matches!(closed, Err(StepError::Refused(_))), "{closed:?}");
+        drop(proved);
+        // A keystore without cache.hash_tree_root does not support proofs; a pin with another root is refused.
+        let (keystore, _) = &exported[1];
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
+        json["cache"].as_object_mut().unwrap().remove("hash_tree_root");
+        let rootless = keystore.with_file_name("rootless.json");
+        std::fs::write(&rootless, json.to_string()).unwrap();
+        let fresh = keystore.parent().unwrap().join("fresh");
+        let error = Signer::open_proved(&rootless, &PASSWORD, &fresh, &pin_of(keystore), Mode::Provision).err();
+        assert!(error.unwrap().contains("does not support commitment proofs"));
+        let mut wrong = pin_of(keystore);
+        wrong.cache_root[0] ^= 1;
+        let error = Signer::open_proved(keystore, &PASSWORD, &fresh, &wrong, Mode::Provision).err();
+        assert_eq!(
+            error.unwrap(),
+            "the keystore cache.hash_tree_root differs from the pinned one"
+        );
+        // A signer with the cache and a pin of another root: the keystore differs first, and with the keystore's
+        // root removed the cache itself refuses to give the pinned root.
+        let error = Signer::open_pinned(
+            &rootless,
+            &PASSWORD,
+            &exported[1].1,
+            &fresh,
+            Some(&wrong),
+            Mode::Provision,
+        );
+        assert!(error.err().unwrap().contains("SSZ root"));
+        assert!(Combiner::open_pinned(&rootless, &exported[1].1, &wrong).is_err());
+    }
+
+    /// A signer without the cache retries round 2 across a restart with a fresh proof and gives the same part; a signer
+    /// with the cache reopens the same records (the digests agree); a reopen under changed signer inputs (another
+    /// layout) is refused in every mode.
+    #[test]
+    fn a_signer_without_the_cache_retries_across_a_restart_and_refuses_changed_inputs() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let combiner = Combiner::open_pinned(&exported[0].0, &exported[0].1, &pin_of(&exported[0].0)).unwrap();
+        let (leaf, root, quorum) = (6, [0x66; MESSAGE_LEN], [0, 1, 3]);
+        let proof = combiner.commitment_proof(leaf).unwrap();
+        let (rho, first) = {
+            let signers = proved_signers(&exported, "records", Mode::Provision).unwrap();
+            let parts: Vec<Digest> = quorum
+                .iter()
+                .map(|&j| {
+                    signers[j]
+                        .round1_share(leaf, &quorum, &[1; ROUND1_CONTEXT_LEN])
+                        .unwrap()
+                })
+                .collect();
+            let rho = combiner.combine_round1(leaf, &quorum, &parts).unwrap();
+            signers[0].add_proof(leaf, &proof).unwrap();
+            (rho, signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap())
+        };
+        let signers = proved_signers(&exported, "records", Mode::Resume).unwrap();
+        let retry = signers[0].round2_shares(leaf, &root, &quorum, &rho);
+        assert!(matches!(retry, Err(StepError::NoCommitment(_))), "{retry:?}");
+        signers[0].add_proof(leaf, &proof).unwrap();
+        assert_eq!(signers[0].round2_shares(leaf, &root, &quorum, &rho).unwrap(), first);
+        // Another root at the used leaf is refused after the proof, as before the restart.
+        let other = signers[0].round2_shares(leaf, &root.map(|b| b ^ 1), &quorum, &rho);
+        assert!(matches!(other, Err(StepError::Refused(_))), "{other:?}");
+        drop(signers);
+        let full = exported_signers(&exported, "records", Mode::Resume).unwrap();
+        assert_eq!(full[0].round2_shares(leaf, &root, &quorum, &rho).unwrap(), first);
+        drop(full);
+        // Another layout in the keystore changes the signer inputs: the records are foreign.
+        let (keystore, _) = &exported[0];
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
+        json["layout"] = "gasper-v0".into();
+        let edited = keystore.with_file_name("edited.json");
+        std::fs::write(&edited, json.to_string()).unwrap();
+        let records = keystore.parent().unwrap().join("records");
+        for mode in [Mode::Resume, Mode::Recover] {
+            let error = Signer::open_proved(&edited, &PASSWORD, &records, &pin_of(keystore), mode).err();
+            assert!(error.unwrap().contains("another cache"), "{mode:?}");
+        }
+    }
+
+    /// The signer-input digest changes with each of its inputs.
+    #[test]
+    fn the_signer_input_digest_covers_the_root_the_cache_the_leaves_the_layout_and_the_search() {
+        use crate::keystore::CacheId;
+        use crate::signer::signer_inputs_with;
+        let id = CacheId {
+            sha256: [1; 32],
+            size: 100,
+            hash_tree_root: None,
+        };
+        let ranges = Ranges::prefix(8).unwrap();
+        let base = signer_inputs_with(&[2; 32], &id, &ranges, Some("orbit-v0"), 0);
+        let variants = [
+            signer_inputs_with(&[3; 32], &id, &ranges, Some("orbit-v0"), 0),
+            signer_inputs_with(
+                &[2; 32],
+                &CacheId { sha256: [9; 32], ..id },
+                &ranges,
+                Some("orbit-v0"),
+                0,
+            ),
+            signer_inputs_with(&[2; 32], &CacheId { size: 101, ..id }, &ranges, Some("orbit-v0"), 0),
+            signer_inputs_with(&[2; 32], &id, &Ranges::prefix(9).unwrap(), Some("orbit-v0"), 0),
+            signer_inputs_with(&[2; 32], &id, &ranges, None, 0),
+            signer_inputs_with(&[2; 32], &id, &ranges, Some("orbit-v0"), 1),
+        ];
+        let distinct: std::collections::HashSet<[u8; 32]> = variants.iter().copied().chain([base]).collect();
+        assert_eq!(distinct.len(), variants.len() + 1);
+        // The keystore's own root field is not an input: the root passed is.
+        let rooted = CacheId {
+            hash_tree_root: Some([5; 32]),
+            ..id
+        };
+        assert_eq!(
+            signer_inputs_with(&[2; 32], &rooted, &ranges, Some("orbit-v0"), 0),
+            base
+        );
+    }
+
+    #[test]
+    fn concurrent_first_calls_of_round_2_give_one_part() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let signers = exported_signers(&exported, "records", Mode::Provision).unwrap();
+        let (leaf, root, quorum) = (6, [0x66; MESSAGE_LEN], [0, 2, 3]);
+        let rho = round1_rho(&signers, leaf, &quorum);
+        let other_root = [0x67; MESSAGE_LEN];
+        let parts: Vec<Result<Vec<u8>, StepError>> = thread::scope(|scope| {
+            let calls: Vec<_> = (0..8)
+                .map(|k| {
+                    let signer = &signers[0];
+                    let root = if k % 4 == 3 { other_root } else { root };
+                    scope.spawn(move || {
+                        signer
+                            .round2_shares(leaf, &root, &quorum, &rho)
+                            .map(|part| (root, part))
+                    })
+                })
+                .collect();
+            calls
+                .into_iter()
+                .map(|call| call.join().unwrap().map(|(root, part)| [&root[..], &part].concat()))
+                .collect()
+        });
+        // One root wins the leaf; every call for it gets the same part, every call for the other is refused.
+        let accepted: std::collections::HashSet<Vec<u8>> = parts.iter().filter_map(|part| part.clone().ok()).collect();
+        assert_eq!(accepted.len(), 1, "{accepted:?}");
+        let winner = accepted.into_iter().next().unwrap();
+        for part in &parts {
+            match part {
+                Ok(part) => assert_eq!(part, &winner),
+                Err(error) => assert!(matches!(error, StepError::Refused(_)), "{error}"),
+            }
+        }
+    }
+
+    /// The signers of a dealt 2-of-3 key of the 16 one-off leaves, whose keystore names orbit-v0, on `records`.
+    fn one_off_signers(dirs: &[TempDir], records: &str, mode: Mode) -> Vec<Signer> {
+        dirs.iter()
+            .map(|dir| {
+                let mut key = KeyShare::from_prawns(dir).unwrap();
+                key.layout = Some(crate::layout::ORBIT_V0.into());
+                Signer::new(key, &dir.join(records), mode).unwrap()
+            })
+            .collect()
+    }
+
+    /// The leaf of a signature, its first word, little-endian.
+    fn signature_leaf(signature: &Signature) -> u32 {
+        u32::from_le_bytes(signature[..4].try_into().unwrap())
+    }
+
+    /// The signature of the one-off `request` for `root` by `quorum`, with the warning of each operator.
+    fn one_off_sign(
+        signers: &[Signer],
+        request: OneOffRequest,
+        root: &Message,
+        quorum: &[usize],
+    ) -> Result<(Signature, Option<&'static str>), StepError> {
+        let leaf = request.leaf()?;
+        let rho = round1_rho(signers, leaf, quorum);
+        let parts: Vec<OneOffShares> = quorum
+            .iter()
+            .map(|&j| signers[j].one_off_shares(request, root, quorum, &rho))
+            .collect::<Result<_, _>>()?;
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.leaf == leaf && part.warning == parts[0].warning)
+        );
+        let shares: Vec<&[u8]> = parts.iter().map(|part| part.shares.as_slice()).collect();
+        let signature = signers[0].combine_round2(leaf, root, quorum, &rho, &shares)?;
+        Ok((signature, parts[0].warning))
+    }
+
+    /// The proof of possession, the preregistration and the exit sign at leaves 0, 1 and 2, and an identical re-sign of
+    /// each, after a restart too, gives the same signature and no warning.
+    #[test]
+    fn one_offs_sign_at_fixed_leaves_and_an_identical_re_sign_is_idempotent() {
+        let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
+        let quorum = [0, 1];
+        let signers = one_off_signers(&dirs, "one-offs", Mode::Provision);
+        let public_key = signers[0].key().public_key();
+        let requests = [
+            (OneOffRequest::ProofOfPossession, 0, [0x10; MESSAGE_LEN]),
+            (OneOffRequest::Preregistration, 1, [0x11; MESSAGE_LEN]),
+            (OneOffRequest::Exit, 2, [0x12; MESSAGE_LEN]),
+        ];
+        let mut signatures = Vec::new();
+        for (request, leaf, root) in requests {
+            assert_eq!(request.leaf(), Ok(leaf));
+            let (signature, warning) = one_off_sign(&signers, request, &root, &quorum).unwrap();
+            assert!(wots::verify(&public_key, &root, &signature));
+            assert_eq!((signature_leaf(&signature), warning), (leaf, None));
+            signatures.push(signature);
+        }
+        drop(signers);
+        let again = one_off_signers(&dirs, "one-offs", Mode::Resume);
+        for ((request, _, root), signature) in requests.into_iter().zip(signatures) {
+            assert_eq!(one_off_sign(&again, request, &root, &[1, 2]), Ok((signature, None)));
+        }
+    }
+
+    /// A different binding at leaf 1 is refused, by the one-off path and by the generic round 2, after a restart too;
+    /// so is a second exit message: the exit is canonical.
+    #[test]
+    fn a_different_binding_or_exit_is_refused_once_its_leaf_is_used() {
+        let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
+        let quorum = [0, 1];
+        let signers = one_off_signers(&dirs, "one-offs", Mode::Provision);
+        let (a, b) = ([0xa; MESSAGE_LEN], [0xb; MESSAGE_LEN]);
+        let (exit, other_exit) = ([0xe; MESSAGE_LEN], [0xf; MESSAGE_LEN]);
+        one_off_sign(&signers, OneOffRequest::Preregistration, &a, &quorum).unwrap();
+        let (signature, _) = one_off_sign(&signers, OneOffRequest::Exit, &exit, &quorum).unwrap();
+        drop(signers);
+        let again = one_off_signers(&dirs, "one-offs", Mode::Resume);
+        let refused = one_off_sign(&again, OneOffRequest::Preregistration, &b, &quorum);
+        assert!(matches!(refused, Err(StepError::Refused(reason)) if reason.contains("another binding")));
+        let rho = round1_rho(&again, PREREGISTRATION_LEAF, &quorum);
+        let refused = Err(StepError::Refused("leaf 1 holds another root".into()));
+        assert_eq!(again[0].round2_shares(PREREGISTRATION_LEAF, &b, &quorum, &rho), refused);
+        let refused = Err(StepError::Refused("leaf 2 holds another root".into()));
+        assert_eq!(one_off_sign(&again, OneOffRequest::Exit, &other_exit, &quorum), refused);
+        assert_eq!(
+            one_off_sign(&again, OneOffRequest::Exit, &exit, &quorum),
+            Ok((signature, None))
+        );
+    }
+
+    /// A spare leaf signs only an explicit re-bind of a bound key: the generic round 2 refuses it for a layout key, a
+    /// re-bind needs a binding at leaf 1 that differs, signs at the leaf that the caller names with the warning, is
+    /// kept across a restart and repeats idempotently. The top re-bind leaf, 15, leaves the exit leaf open.
+    #[test]
+    fn a_re_bind_signs_at_a_spare_leaf_only_behind_the_flag() {
+        let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
+        let quorum = [0, 1];
+        let signers = one_off_signers(&dirs, "one-offs", Mode::Provision);
+        let (a, b, c) = ([0xa; MESSAGE_LEN], [0xb; MESSAGE_LEN], [0xc; MESSAGE_LEN]);
+        let rebind = |spare| OneOffRequest::Rebind { spare };
+        // Without the flag, a spare leaf is refused before any record.
+        let rho = round1_rho(&signers, FIRST_SPARE_LEAF, &quorum);
+        assert!(matches!(
+            signers[0].round2_shares(FIRST_SPARE_LEAF, &b, &quorum, &rho),
+            Err(StepError::Refused(reason)) if reason.contains("spare one-off leaf")
+        ));
+        // A re-bind of a key with no binding is refused: it signs at leaf 1.
+        assert!(matches!(
+            one_off_sign(&signers, rebind(0), &b, &quorum),
+            Err(StepError::Refused(reason)) if reason.contains("holds no binding")
+        ));
+        one_off_sign(&signers, OneOffRequest::Preregistration, &a, &quorum).unwrap();
+        // The binding of leaf 1 again, and a spare past leaf 15, are refused.
+        assert!(matches!(
+            one_off_sign(&signers, rebind(0), &a, &quorum),
+            Err(StepError::Refused(reason)) if reason.contains("holds this binding")
+        ));
+        assert!(rebind(13).leaf().is_err());
+        assert!(rebind(u32::MAX).leaf().is_err());
+        // With the flag, the different binding signs at the named spare leaf, with the warning.
+        let (signature, warning) = one_off_sign(&signers, rebind(0), &b, &quorum).unwrap();
+        assert_eq!(
+            (signature_leaf(&signature), warning),
+            (3, Some(crate::layout::REBIND_WARNING))
+        );
+        drop(signers);
+        let again = one_off_signers(&dirs, "one-offs", Mode::Resume);
+        assert_eq!(again[0].guard().state(3).unwrap().root(3), Some(b));
+        assert_eq!(
+            one_off_sign(&again, rebind(0), &b, &quorum),
+            Ok((signature, Some(crate::layout::REBIND_WARNING)))
+        );
+        // The same binding at another spare is refused, another binding at the used spare too.
+        assert!(matches!(
+            one_off_sign(&again, rebind(1), &b, &quorum),
+            Err(StepError::Refused(reason)) if reason.contains("spare leaf 3 holds this binding")
+        ));
+        let refused = Err(StepError::Refused("leaf 3 holds another root".into()));
+        assert_eq!(one_off_sign(&again, rebind(0), &c, &quorum), refused);
+        let (signature, _) = one_off_sign(&again, rebind(12), &c, &quorum).unwrap();
+        assert_eq!(signature_leaf(&signature), 15);
+        assert_eq!(again[0].guard().state(0).unwrap().base, 0);
+        one_off_sign(&again, OneOffRequest::Exit, &[0xe; MESSAGE_LEN], &quorum).unwrap();
+        // A key whose keystore names no layout has no spare gate.
+        let plain_dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
+        let plain = steps(&plain_dirs, "records");
+        assert!(step_sign(&plain, FIRST_SPARE_LEAF, &b, &quorum).is_ok());
+    }
+
+    /// A keystore that names gasper-v0 gets the spare gate on every path: round 2 of the steps (up to the end of the
+    /// gasper-v0 one-offs, 255) and the networked signer, which refuses before any acknowledgement.
+    #[test]
+    fn a_gasper_v0_keystore_refuses_spare_leaves_in_the_steps_and_the_networked_signer() {
+        let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
+        let fast = crate::keystore::Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
+        let (keystore, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
+        crate::signer::export_layout(&dirs[0], &PASSWORD, fast, Some("gasper-v0"), &keystore, &cache).unwrap();
+        let signer = Signer::open(&keystore, &PASSWORD, &cache, &dirs[0].join("records"), Mode::Provision).unwrap();
+        assert_eq!(signer.key().layout(), Some("gasper-v0"));
+        for leaf in [3, 5, 64, 255] {
+            assert!(matches!(
+                signer.round2_shares(leaf, &[1; MESSAGE_LEN], &[0, 1], &[0; N]),
+                Err(StepError::Refused(reason)) if reason.contains("spare one-off leaf")
+            ));
+        }
+        assert!(signer.key().check_spare(2).is_ok() && signer.key().check_spare(256).is_ok());
+        let key =
+            KeyShare::from_keystore(&crate::keystore::Keystore::read(&keystore).unwrap(), &PASSWORD, &cache).unwrap();
+        let network = net::memory(3).remove(0);
+        let networked =
+            ThresholdSigner::new(key, &dirs[0].join("net-records"), network, Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            networked.sign(5, [1; MESSAGE_LEN]),
+            Err(crate::signer::SignError::Refused(reason)) if reason.contains("spare one-off leaf")
+        ));
     }
 }
