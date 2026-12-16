@@ -183,9 +183,9 @@ def main() -> None:
             ok &= cli and py is not False and len(sig) == 2264
             if leaf == 0:
                 # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 40 + 40 +
-                # 2,264 = 2,392 B). leanVM writes the leaf index of a signature little-endian; sys-asm#62 reads the
-                # proof's big-endian, so the proof is BE32(leaf) ++ the 2,260 bytes after the index.
-                calldata = bls_pubkey + pk + vrf_root + leaf.to_bytes(4, "big") + sig[4:]
+                # 2,264 = 2,392 B). The signature goes in as leanVM produces it, with its little-endian leaf index
+                # inside: ethereum/lean-xmss#50 and sys-asm#62 at bc5fa024 read it that way.
+                calldata = bls_pubkey + pk + vrf_root + sig
                 open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
 
