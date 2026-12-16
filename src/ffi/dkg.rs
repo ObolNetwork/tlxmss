@@ -1235,8 +1235,8 @@ mod tests {
 
     #[test]
     fn a_peer_that_goes_mid_ceremony_fails_it_at_the_others_and_leaves_no_key() {
-        // Small batches, so the tree runs long enough to lose operator 2 in it.
-        let ceremony = Ceremony::start(3, 2, &[(0, 63)], 0, test_settings(4));
+        // Small batches and 1,024 leaves, so the tree runs long enough to lose operator 2 in it even on a fast runner.
+        let ceremony = Ceremony::start(3, 2, &[(0, 1023)], 0, test_settings(4));
         while ceremony.stats(0).batches_done == 0 {
             assert_eq!(ceremony.stats(0).status, RUNNING);
             thread::sleep(Duration::from_millis(5));
