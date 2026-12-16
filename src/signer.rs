@@ -575,7 +575,8 @@ mod tests {
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::signer::*;
 
-    static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("default"));
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::test_passwords::password("default"));
     const FAST: Kdf = Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
     /// Long, as for the other tests: an unoptimized signing grinds its randomizer for seconds, and longer beside the
     /// ceremonies of the other tests.
@@ -1075,7 +1076,10 @@ mod tests {
         assert_eq!(load(&|_| {}), None);
         assert_eq!(reshare(&|_| {}), None);
         let wrong = Some("the password is wrong or the keystore is damaged".to_string());
-        assert_eq!(KeyShare::from_keystore(&keystore, &crate::test_passwords::password("other"), &cache).err(), wrong);
+        assert_eq!(
+            KeyShare::from_keystore(&keystore, &crate::test_passwords::password("other"), &cache).err(),
+            wrong
+        );
 
         // 1. The version and the scheme, before the KDF: a KDF that cannot run is not reached.
         let other = Some("the keystore scheme Some(\"leanxmss\") is not \"leanxmss-threshold-prawns-v0\"".to_string());

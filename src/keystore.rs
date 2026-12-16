@@ -923,7 +923,10 @@ mod tests {
                 let read = Keystore::read(&path).unwrap();
                 assert_eq!(read, keystore);
                 assert_eq!(read.public().unwrap(), public);
-                assert_eq!(read.decrypt(&crate::test_passwords::password("default")).unwrap(), share);
+                assert_eq!(
+                    read.decrypt(&crate::test_passwords::password("default")).unwrap(),
+                    share
+                );
                 assert_eq!(public.check_share(&share), Ok(()));
                 // A second write does not replace the file.
                 assert!(keystore.write(&path).is_err());
@@ -934,7 +937,12 @@ mod tests {
     /// The fields and their shapes are those of the ERC's table; the optional ones are absent unless set.
     #[test]
     fn the_keystore_json_has_the_fields_of_the_erc() {
-        let keystore = Keystore::new(&share(Some([6; 32])), &public(), &crate::test_passwords::password("default"), FAST);
+        let keystore = Keystore::new(
+            &share(Some([6; 32])),
+            &public(),
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
         let value = serde_json::to_value(&keystore).unwrap();
         let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         let mut expected = [
@@ -984,14 +992,24 @@ mod tests {
     fn the_keystore_satisfies_the_json_schema_of_the_erc() {
         use crate::keystore::schema::{ERC_SCHEMA_3DAB0A8A, fixed_schema, validate};
         let erc: Value = serde_json::from_str(ERC_SCHEMA_3DAB0A8A).unwrap();
-        let with_vrf = Keystore::new(&share(Some([6; 32])), &public(), &crate::test_passwords::password("default"), FAST);
+        let with_vrf = Keystore::new(
+            &share(Some([6; 32])),
+            &public(),
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
         let optional = Public {
             vrf: None,
             layout: Some("gasper-v0".into()),
             context: Some([9; 32]),
             ..public()
         };
-        let without_vrf = Keystore::new(&share(None), &optional, &crate::test_passwords::password("default"), Kdf::Pbkdf2 { c: 1000 });
+        let without_vrf = Keystore::new(
+            &share(None),
+            &optional,
+            &crate::test_passwords::password("default"),
+            Kdf::Pbkdf2 { c: 1000 },
+        );
         let (with_vrf, without_vrf) = (
             serde_json::to_value(with_vrf).unwrap(),
             serde_json::to_value(without_vrf).unwrap(),
@@ -1019,7 +1037,12 @@ mod tests {
 
     #[test]
     fn a_keystore_refuses_a_wrong_password_a_changed_ciphertext_or_checksum_another_scheme_or_version() {
-        let keystore = Keystore::new(&share(Some([6; 32])), &public(), &crate::test_passwords::password("default"), FAST);
+        let keystore = Keystore::new(
+            &share(Some([6; 32])),
+            &public(),
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
         let wrong = Err("the password is wrong or the keystore is damaged".to_string());
         assert_eq!(keystore.decrypt("another password"), wrong);
         // The control codes and the NFKD form do not change the password.
@@ -1034,7 +1057,10 @@ mod tests {
         assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), wrong);
         let mut changed = keystore.clone();
         changed.crypto.kdf.params["dklen"] = json!(32);
-        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), Err("the kdf dklen must be 64".into()));
+        assert_eq!(
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err("the kdf dklen must be 64".into())
+        );
 
         let json = |change: &dyn Fn(&mut Value)| {
             let mut value = serde_json::to_value(&keystore).unwrap();
@@ -1053,9 +1079,15 @@ mod tests {
         // Loading, step 1: the version and the scheme are checked before the KDF, which here could not run.
         let mut changed = keystore.clone();
         changed.crypto.kdf.function = "no such kdf".into();
-        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), Err("unknown kdf no such kdf".into()));
+        assert_eq!(
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err("unknown kdf no such kdf".into())
+        );
         changed.scheme = "leanxmss".into();
-        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), Err(other.into()));
+        assert_eq!(
+            changed.decrypt(&crate::test_passwords::password("default")),
+            Err(other.into())
+        );
         changed.scheme = SCHEME.into();
         changed.version = 4;
         assert_eq!(
@@ -1136,7 +1168,12 @@ mod tests {
     /// Loading, step 3: the leaves are 1 to 16 sorted, disjoint ranges with `first <= last < 2^32`.
     #[test]
     fn the_leaves_are_a_list_of_valid_ranges() {
-        let keystore = Keystore::new(&share(None), &Public { vrf: None, ..public() }, &crate::test_passwords::password("default"), FAST);
+        let keystore = Keystore::new(
+            &share(None),
+            &Public { vrf: None, ..public() },
+            &crate::test_passwords::password("default"),
+            FAST,
+        );
         let value = serde_json::to_value(&keystore).unwrap();
         let ranges = json!([{"first": 0, "last": 7}, {"first": 1 << 30, "last": (1 << 30) + 7}]);
         assert_eq!(value["leaves"], ranges);

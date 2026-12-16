@@ -154,15 +154,21 @@ fn keyword_holds(keyword: &str, value: &Value, instance: &Value) -> bool {
         "type" => type_matches(value.as_str().unwrap(), instance),
         "enum" => value.as_array().unwrap().contains(instance),
         "const" => value == instance,
-        "pattern" => instance.as_str().is_none_or(|text| is_hex_of_length(text, pattern_length(value))),
+        "pattern" => instance
+            .as_str()
+            .is_none_or(|text| is_hex_of_length(text, pattern_length(value))),
         "format" => {
             assert_eq!(value, "uuid", "unknown format");
             instance.as_str().is_none_or(is_uuid)
         }
         "minimum" => instance.as_f64().is_none_or(|n| n >= value.as_f64().unwrap()),
         "maximum" => instance.as_f64().is_none_or(|n| n <= value.as_f64().unwrap()),
-        "minItems" => instance.as_array().is_none_or(|items| items.len() as u64 >= value.as_u64().unwrap()),
-        "maxItems" => instance.as_array().is_none_or(|items| items.len() as u64 <= value.as_u64().unwrap()),
+        "minItems" => instance
+            .as_array()
+            .is_none_or(|items| items.len() as u64 >= value.as_u64().unwrap()),
+        "maxItems" => instance
+            .as_array()
+            .is_none_or(|items| items.len() as u64 <= value.as_u64().unwrap()),
         other => panic!("the validator does not know the keyword {other}"),
     }
 }

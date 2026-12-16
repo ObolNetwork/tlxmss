@@ -824,7 +824,8 @@ pub(crate) mod tests {
         dirs
     }
 
-    pub(crate) static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("combiner"));
+    pub(crate) static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::test_passwords::password("combiner"));
 
     /// The keystore and the cache of each key share, exported next to it.
     pub(crate) fn exported(dirs: &[TempDir]) -> Vec<(PathBuf, PathBuf)> {
