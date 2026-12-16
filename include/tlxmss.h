@@ -211,6 +211,27 @@ int tlxmss_signer_guard_state(const TlxmssSigner *signer, uint32_t leaf, TlxmssG
 int tlxmss_signer_partitions(const TlxmssSigner *signer, TlxmssRange *partitions, size_t cap, size_t *len, char *err,
                              size_t err_len);
 
+/* EIP-8559 (ethereum/EIPs PR #12926), the interchange of the used leaves of a leanXMSS key. tlxmss knows no chain:
+ * the caller gives the 32-byte genesis_validators_root. The file has no per-leaf roots, so an import closes its leaves
+ * and cannot re-serve an identical signature at one of them. Call both only while the signer signs nothing.
+ *
+ * The export writes the file (UTF-8 JSON, no NUL) of the key's used leaves to `json`: every leaf below each window, the
+ * used leaves of the windows, the last signed leaves, and a pending or exhausted partition whole; empty signed_blocks
+ * and signed_attestations, which the records do not hold. `*json_len` gets its length, also with TLXMSS_BUFFER when
+ * `json_cap` is too small. */
+int tlxmss_signer_export_8559(const TlxmssSigner *signer, const uint8_t genesis_validators_root[32], uint8_t *json,
+                              size_t json_cap, size_t *json_len, char *err, size_t err_len);
+
+/* The import is a union with the records: every partition that is not exhausted becomes TLXMSS_GUARD_PENDING, durably
+ * (recovery level 1, as TLXMSS_OPEN_RECOVER), with its floor past the highest imported leaf in it, until
+ * tlxmss_signer_raise_floor installs its fence; no leaf is reopened. It sets level 1 whatever the open mode, so open
+ * existing records with TLXMSS_OPEN_RESUME: an open with TLXMSS_OPEN_RECOVER already marks them pending, even when
+ * the file is then refused. TLXMSS_INVALID for a file that does not parse; TLXMSS_REFUSED for another
+ * interchange_format_version, genesis_validators_root, or a file with no item of the key (nothing changes then). `*blocks` and `*attestations`, if not NULL, get the counts of the key's signed_blocks and
+ * signed_attestations, which the records do not hold: import them into the validator client's slashing protection. */
+int tlxmss_signer_import_8559(const TlxmssSigner *signer, const uint8_t genesis_validators_root[32], const uint8_t *json,
+                              size_t json_len, size_t *blocks, size_t *attestations, char *err, size_t err_len);
+
 /* Waits for the calls in flight, then drops the key share and releases the records (see "Handle lifetimes"). */
 void tlxmss_signer_free(TlxmssSigner *signer);
 

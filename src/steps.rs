@@ -48,6 +48,7 @@ use std::sync::Mutex;
 use crate::cache::{Cache, ProofError};
 pub use crate::guard::Mode;
 use crate::guard::{Identity, LeafGuard};
+use crate::interchange::{self, Imported};
 use crate::keystore::{CacheId, Keystore};
 use crate::layout::{self, FIRST_SPARE_LEAF, OneOff, POP_LEAF, PREREGISTRATION_LEAF, REBIND_LAST_LEAF};
 use crate::prawns::{self, MASK, MASK_ROUND1};
@@ -599,6 +600,28 @@ impl Signer {
     /// The directory of the leaf records.
     pub fn records(&self) -> &Path {
         &self.records
+    }
+
+    /// The EIP-8559 file of the key's used leaves on the chain of `genesis_validators_root`
+    /// ([`crate::interchange`]): every partition of the records, a pending or exhausted one whole. Export only while
+    /// this signer signs nothing: a leaf signed after the export is missing from the file.
+    pub fn export_8559(&self, genesis_validators_root: &[u8; 32]) -> String {
+        interchange::write(
+            &self.key.public_key(),
+            genesis_validators_root,
+            &self.guard.used_ranges(),
+        )
+    }
+
+    /// Imports the EIP-8559 file `json` into the records, a union: every partition that is not exhausted is pending,
+    /// durably (recovery level 1), with its floor past the highest imported leaf in it, until the caller installs its
+    /// fence ([`LeafGuard::raise_floor`]). No leaf is reopened. It refuses ([`StepError::Refused`]) a file of another
+    /// format version or chain, or without an item of this key, and changes nothing then. The result counts the
+    /// blocks and attestations of the file, which the records cannot hold: the validator client imports them.
+    pub fn import_8559(&self, genesis_validators_root: &[u8; 32], json: &str) -> Result<Imported, StepError> {
+        let imported = interchange::read(json, &self.key.public_key(), genesis_validators_root)?;
+        self.guard.import_used(&imported.ranges);
+        Ok(imported)
     }
 
     /// The leaf guard of the records.

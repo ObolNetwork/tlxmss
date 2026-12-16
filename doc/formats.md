@@ -1,6 +1,7 @@
 # File formats, v0
 
-tlxmss writes four kinds of files. Each has one format, **v0**, for leanXMSS at leanVM `bindings-v0.24.0-beta.1`
+tlxmss writes four kinds of files, and moves leaf records as EIP-8559 files ([below](#interchange-eip-8559)). Each
+of the four has one format, **v0**, for leanXMSS at leanVM `bindings-v0.24.0-beta.1`
 (bf2fbc09: `N = 20`, `V = 80`, 40-byte public key and message, 2,264-byte signature). leanVM 0.24 does not
 interoperate with 0.23, and nothing written for 0.23 loads. The formats change without migration
 until a key runs on a public devnet; from then on they will be versioned. No reader of an earlier format is kept.
@@ -158,15 +159,6 @@ and the directory synced; `leafguard.lock` holds the single-writer lock ([`src/g
 (`layout::partitions`). A record of another key, signer inputs, search version, operator or partition, a bad checksum
 or another size refuses to open.
 
-**Interchange (planned, not implemented).** Records leave and enter tlxmss as
-[EIP-8559](https://github.com/ethereum/EIPs/pull/12926) files: the EIP-3076 interchange format (version "6") with
-`used_leaf_ranges` per leanXMSS public key. An export (`export_8559`) covers every partition: all leaves below each
-base, the used leaves of the window, the last signed leaf, and the whole of a pending or exhausted partition, as
-ranges. EIP-8559 has no per-leaf roots, so it drops them: an imported used leaf is refused, never re-opened for its own
-root. An import (`import_8559`) is the union of the file's ranges with the records already there, and leaves the
-signer at recovery level 1 (behind its recovery fence). The `pubkey` is the group key, the same at every operator, so
-files are kept per operator. Export and import run only while no signer holds the records directory.
-
 The **signer-input digest** pins what fixes the codeword at each leaf across every reopen. For a keystore it is
 `SHA256` over the length-prefixed fields `"tlxmss-signer-inputs-v0"`, the commitment scheme
 `"ssz-cache-commitment-v0"`, the cache's `hash_tree_root` (the computed one, or the pinned one for a signer-only open),
@@ -205,6 +197,47 @@ production signer keeps the duty partitions; each layout region is a separate pa
 from the same records every time: the policy is only as good as the record it reads. Today a records directory holds
 every partition of the key, so each copy keeps its own directory and uses only its share of it. The records cannot see
 the chain: a tool also refuses a preregistration when the chain shows one, a pending deposit or a validator for the key.
+
+### Interchange (EIP-8559)
+
+Records leave and enter tlxmss as [EIP-8559](https://github.com/ethereum/EIPs/pull/12926) files (PR #12926 at
+`e279dc82`, [`src/interchange.rs`](../src/interchange.rs)): the EIP-3076 interchange format with
+`interchange_format_version` `"6"` and `used_leaf_ranges` per leanXMSS public key, leaves as decimal strings, `first`
+and `last` both included. `Signer::export_8559` / `import_8559`, `tlxmss_signer_export_8559` /
+`tlxmss_signer_import_8559` and `tlxmss signing-protection export|import` run them. Run them only while no signer
+signs from the records (the CLI takes the records' lock).
+
+- **Chain.** tlxmss knows no chain: the caller gives `genesis_validators_root`, which an export writes and an import
+  must match.
+- **Export.** One item, `pubkey` the 40-byte group key, with the used leaves of every partition, sorted and merged:
+  every leaf below the base, each used leaf of the window and the last signed leaf; a pending or exhausted partition
+  whole (a pending record may be stale), so export after the fence. `signed_blocks` and `signed_attestations` are
+  empty: the records hold `(leaf, root)`, no slot or epoch. The one-off leaves are part of it like any other.
+- **Import.** A union with the records, never a replacement:
+  - the file must have version `"6"`, the caller's `genesis_validators_root` and at least one item of the key, else
+    it is refused and nothing changes (the CLI checks it against the keystore's `pubkey` before it opens the records);
+    items of other keys are skipped and the ranges of all items of the key are united; unknown fields are ignored;
+  - every partition that is not exhausted becomes pending (recovery level 1, as `Mode::Recover`), durably, with its
+    floor raised past the highest imported leaf in it: every leaf below that floor is closed, gaps included. A range
+    over a partition's last leaf exhausts it. Leaves outside the key's partitions are ignored. A floor is never
+    lowered and an existing used leaf above the new floor keeps its root;
+  - a one-off partition is no exception: a file with leaves 0 and 2 (proof of possession and exit) closes the
+    unsigned preregistration at leaf 1 too;
+  - the partition then waits for its fence (`raise_floor`), which keeps the imported leaves closed;
+  - the file's `signed_blocks` and `signed_attestations` are counted, not kept: the validator client imports them
+    into its own EIP-3076 slashing protection.
+- **No per-leaf roots.** EIP-8559 has none, so an import is conservative: it marks a leaf used without being able to
+  re-serve its identical signature (an identical re-sign that the record would allow is refused after an import).
+  An imported used bit with no root is never written: a zero root would make a zero message a re-sign.
+- **One file per share.** `pubkey` is the group key, the same at every operator. A union of several operators'
+  files only over-refuses; another operator's file in place of this share's may miss leaves this share opened.
+- **Scope.** These are the leaf guard records of `steps::Signer` (`tlxmss_signer_open`). The networked signer
+  (`tlxmss serve --data-dir`) keeps `acknowledgement{leaf}` files instead, which an export does not read (its
+  `Mode::Resume` open needs guard records) and an import does not write; a `Mode::Recover` open of such a directory
+  turns them into guard records first.
+- **Interop.** A file of ethstaker-deposit-cli (branch `feat/eip-8483`, `signing_protection.py`) for a solo key with
+  its proof of possession at leaf 0 imports as is: leaf 0 closes, leaves 1 and 2 stay open
+  ([`vectors/eip-8559/`](../vectors/eip-8559/README.md)).
 
 ## Staging directory
 

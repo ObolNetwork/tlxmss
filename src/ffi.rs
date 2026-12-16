@@ -551,6 +551,77 @@ pub unsafe extern "C" fn tlxmss_signer_ranges(
     }
 }
 
+/// The EIP-8559 file of the key's used leaves ([`Signer::export_8559`]) on the chain of the 32-byte
+/// `genesis_validators_root`, as UTF-8 JSON without a NUL to `json`: every partition of the records, a pending or
+/// exhausted one whole. It writes the length to `*json_len`, and is [`BUFFER`] if `json_cap` is smaller. Call it only
+/// while the signer signs nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_export_8559(
+    signer: *const TlxmssSigner,
+    genesis_validators_root: *const u8,
+    json: *mut u8,
+    json_cap: usize,
+    json_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                let root = array::<32>(genesis_validators_root, "genesis_validators_root")?;
+                if json_len.is_null() {
+                    return Err(invalid("json_len is null"));
+                }
+                let held = signer.export_8559(&root);
+                *json_len = held.len();
+                if held.len() > json_cap {
+                    return Err(Error(BUFFER, format!("the file needs {} bytes", held.len())));
+                }
+                out(json, held.len(), "json")?.copy_from_slice(held.as_bytes());
+                Ok(())
+            })
+        })
+    }
+}
+
+/// Imports the EIP-8559 file `(json, json_len)` (UTF-8) into the records ([`Signer::import_8559`]), a union: every
+/// partition that is not exhausted then awaits its recovery fence ([`GUARD_PENDING`], recovery level 1) with its
+/// floor past the highest imported leaf, until [`tlxmss_signer_raise_floor`]; no leaf is reopened. [`INVALID`] for a
+/// file that does not parse; [`REFUSED`] for another format version, another `genesis_validators_root` or no item of
+/// the key, and nothing changes then. `*blocks` and `*attestations`, if not null, get the counts of the file's
+/// `signed_blocks` and `signed_attestations` for the key, which the records do not hold: the validator client
+/// imports them. Call it only while the signer signs nothing.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tlxmss_signer_import_8559(
+    signer: *const TlxmssSigner,
+    genesis_validators_root: *const u8,
+    json: *const u8,
+    json_len: usize,
+    blocks: *mut usize,
+    attestations: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                let root = array::<32>(genesis_validators_root, "genesis_validators_root")?;
+                let json =
+                    std::str::from_utf8(bytes(json, json_len, "json")?).map_err(|_| invalid("json is not UTF-8"))?;
+                let imported = signer.import_8559(&root, json)?;
+                if !blocks.is_null() {
+                    *blocks = imported.signed_blocks;
+                }
+                if !attestations.is_null() {
+                    *attestations = imported.signed_attestations;
+                }
+                Ok(())
+            })
+        })
+    }
+}
+
 /// The 20-byte round-1 part of this operator at `leaf` for `quorum`, under the 32-byte `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round1_share(
@@ -1620,6 +1691,93 @@ mod tests {
         unsafe { tlxmss_signer_free(signer) };
         let (code, signer, _) = open(keystore, cache, &records, password, OPEN_RESUME);
         assert_eq!(code, OK);
+        unsafe { tlxmss_signer_free(signer) };
+    }
+
+    /// EIP-8559 through the ABI: an export of fresh records holds no leaf, an import of another chain is refused, an
+    /// import leaves the signer at level 1 with the imported leaves closed after the fence, and the export then holds
+    /// them; a small buffer is TLXMSS_BUFFER with the length set.
+    #[test]
+    fn eip_8559_files_cross_the_c_abi() {
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let (keystore, cache) = &files[0];
+        let password = PASSWORD.as_bytes();
+        let (gvr, mut err) = ([0x4b; 32], [0 as c_char; 512]);
+        let export = |signer: *const TlxmssSigner| -> String {
+            let (mut json, mut len, mut err) = (vec![0u8; 8], 0usize, [0 as c_char; 512]);
+            let code = unsafe {
+                tlxmss_signer_export_8559(
+                    signer,
+                    gvr.as_ptr(),
+                    json.as_mut_ptr(),
+                    8,
+                    &mut len,
+                    err.as_mut_ptr(),
+                    512,
+                )
+            };
+            assert_eq!(code, BUFFER, "{}", error_text(&err));
+            json.resize(len, 0);
+            let code = unsafe {
+                tlxmss_signer_export_8559(
+                    signer,
+                    gvr.as_ptr(),
+                    json.as_mut_ptr(),
+                    len,
+                    &mut len,
+                    err.as_mut_ptr(),
+                    512,
+                )
+            };
+            assert_eq!(code, OK, "{}", error_text(&err));
+            String::from_utf8(json).unwrap()
+        };
+        let (code, signer, _) = open(keystore, cache, &dirs[0].join("records"), password, OPEN_PROVISION);
+        assert_eq!(code, OK);
+        let public_key = unsafe { (*signer).0.read().unwrap().as_ref().unwrap().key().public_key() };
+        let fresh = export(signer);
+        assert!(fresh.contains("\"used_leaf_ranges\": []"), "{fresh}");
+        unsafe { tlxmss_signer_free(signer) };
+
+        let file = crate::interchange::write(&public_key, &gvr, &[(0, 2)]);
+        let (code, signer, _) = open(keystore, cache, &dirs[0].join("imported"), password, OPEN_RECOVER);
+        assert_eq!(code, OK);
+        let import = |root: &[u8; 32], err: &mut [c_char]| {
+            let (mut blocks, mut attestations) = (9usize, 9usize);
+            let code = unsafe {
+                tlxmss_signer_import_8559(
+                    signer,
+                    root.as_ptr(),
+                    file.as_ptr(),
+                    file.len(),
+                    &mut blocks,
+                    &mut attestations,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            (code, blocks, attestations)
+        };
+        let (code, ..) = import(&[0; 32], &mut err);
+        assert_eq!(code, REFUSED, "{}", error_text(&err));
+        assert!(error_text(&err).contains("another chain"));
+        assert_eq!(import(&gvr, &mut err), (OK, 0, 0), "{}", error_text(&err));
+        let mut state = TlxmssGuardState::default();
+        let code = unsafe { tlxmss_signer_guard_state(signer, 3, &mut state, err.as_mut_ptr(), err.len()) };
+        assert_eq!((code, state.state, state.floor), (OK, GUARD_PENDING, 3));
+        assert_eq!(round1(signer, 3).0, REFUSED);
+        assert_eq!(
+            unsafe { tlxmss_signer_raise_floor(signer, 0, 0, err.as_mut_ptr(), err.len()) },
+            OK
+        );
+        assert_eq!(round1(signer, 2).0, REFUSED);
+        assert_eq!(round1(signer, 3).0, OK);
+        let again = export(signer);
+        assert_eq!(
+            crate::interchange::read(&again, &public_key, &gvr).unwrap().ranges,
+            vec![(0, 2)]
+        );
         unsafe { tlxmss_signer_free(signer) };
     }
 

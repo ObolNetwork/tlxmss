@@ -15,6 +15,7 @@ use tlxmss::node::serve::{KeySource, Session};
 use tlxmss::node::{net, serve};
 use tlxmss::ranges::Ranges;
 use tlxmss::signer::{self, KeyShare};
+use tlxmss::steps::{Mode, Signer};
 use tlxmss::wots;
 use tokio::net::TcpStream;
 use tracing_forest::ForestLayer;
@@ -171,6 +172,11 @@ enum Command {
         )]
         msg: Hex,
     },
+    #[command(
+        subcommand,
+        about = "Moves the leaf records of a keystore in and out as EIP-8559 signing protection files"
+    )]
+    SigningProtection(SigningProtection),
     #[command(about = "Verifies a signature with the unmodified leanXMSS verifier of leanVM")]
     Verify {
         #[arg(long, help = "The public key in hex")]
@@ -179,6 +185,56 @@ enum Command {
         msg: Hex,
         #[arg(long, help = "The signature in hex")]
         sig: Hex,
+    },
+}
+
+/// The key share and the records that an EIP-8559 export or import reads.
+#[derive(clap::Args)]
+struct RecordsArgs {
+    #[arg(
+        long,
+        help = "The keystore of the key share, with its password in TLXMSS_PASSWORD or --password-file"
+    )]
+    keystore: PathBuf,
+    #[arg(long, help = "The public cache of the keystore")]
+    cache: PathBuf,
+    #[arg(
+        long,
+        help = "The directory of the leaf records of the signer, the `records` of tlxmss_signer_open"
+    )]
+    data_dir: PathBuf,
+    #[arg(long, help = "A file that holds the password of the keystore")]
+    password_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_parser = parse_root,
+        help = "The genesis_validators_root of the chain in hex, 32 bytes: tlxmss knows no chain"
+    )]
+    genesis_validators_root: [u8; 32],
+}
+
+#[derive(clap::Subcommand)]
+enum SigningProtection {
+    #[command(
+        about = "Writes the used leaves of every partition of the records as an EIP-8559 file; run it only while no signer runs"
+    )]
+    Export {
+        #[command(flatten)]
+        records: RecordsArgs,
+        #[arg(
+            long,
+            help = "The new EIP-8559 file, written with mode 0600; standard output if not given"
+        )]
+        out: Option<PathBuf>,
+    },
+    #[command(
+        about = "Imports an EIP-8559 file into the records as a union, leaving every partition at recovery level 1 (pending its fence); run it only while no signer runs"
+    )]
+    Import {
+        #[command(flatten)]
+        records: RecordsArgs,
+        #[arg(long, help = "The EIP-8559 file")]
+        file: PathBuf,
     },
 }
 
@@ -327,6 +383,45 @@ async fn main() {
                 )
             )
         }
+        Command::SigningProtection(SigningProtection::Export { records, out }) => {
+            let signer = open_records(&records, Mode::Resume);
+            for (first, last) in signer.guard().partitions() {
+                if signer.guard().state(first).is_ok_and(|region| region.pending()) {
+                    eprintln!(
+                        "the range [{first}, {last}] awaits its recovery fence, so the file marks it used whole: \
+                         export after the fence"
+                    );
+                }
+            }
+            let json = signer.export_8559(&records.genesis_validators_root);
+            match out {
+                Some(out) => write_private(&out, json.as_bytes()).unwrap_or_else(fail),
+                None => print!("{json}"),
+            }
+        }
+        Command::SigningProtection(SigningProtection::Import { records, file }) => {
+            let json = fs::read_to_string(&file).unwrap_or_else(|error| fail(format!("{}: {error}", file.display())));
+            // Checked against the keystore's clear key first: a refused file must not leave the records pending.
+            let public = Keystore::read(&records.keystore)
+                .and_then(|keystore| keystore.public())
+                .unwrap_or_else(fail);
+            tlxmss::interchange::read(&json, &public.pubkey, &records.genesis_validators_root).unwrap_or_else(fail);
+            let signer = open_records(&records, Mode::Recover);
+            let imported = signer
+                .import_8559(&records.genesis_validators_root, &json)
+                .unwrap_or_else(fail);
+            for (first, last) in &imported.ranges {
+                eprintln!("used {first}-{last}");
+            }
+            if imported.signed_blocks + imported.signed_attestations > 0 {
+                eprintln!(
+                    "not imported: {} signed blocks and {} signed attestations; import the file into the validator \
+                     client's slashing protection too",
+                    imported.signed_blocks, imported.signed_attestations
+                );
+            }
+            eprintln!("every partition awaits its recovery fence (recovery level 1)");
+        }
         Command::Verify { pk, msg, sig } => {
             let valid = wots::verify(&pk.0, &msg.0, &sig.0);
             println!("{valid}");
@@ -354,6 +449,38 @@ fn password(file: Option<&Path>) -> Zeroizing<String> {
             env::var("TLXMSS_PASSWORD").unwrap_or_else(|_| fail("give --password-file or TLXMSS_PASSWORD")),
         ),
     }
+}
+
+/// The signer of the keystore of `records`, its records opened in `mode`.
+fn open_records(records: &RecordsArgs, mode: Mode) -> Signer {
+    let password = password(records.password_file.as_deref());
+    Signer::open(&records.keystore, &password, &records.cache, &records.data_dir, mode).unwrap_or_else(fail)
+}
+
+/// Writes `bytes` to a new file at `path` with mode 0600, through a synced temporary file renamed over it.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let at = |error: io::Error| format!("{}: {error}", path.display());
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(at)?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(at)?;
+    fs::rename(&temporary, path).map_err(at)
+}
+
+/// A 32-byte root in hex, with or without `0x`.
+fn parse_root(text: &str) -> Result<[u8; 32], String> {
+    hex::decode(text.strip_prefix("0x").unwrap_or(text))
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "not 32 bytes in hex".into())
 }
 
 fn fail<T>(error: impl std::fmt::Display) -> T {
