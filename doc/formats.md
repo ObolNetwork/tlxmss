@@ -15,7 +15,10 @@ proof of possession for sys-asm#62 (31048c87) is not these bytes: its contract r
 passes the 2,260 bytes after it, with the leaf index as a `uint32`, to the lean-xmss verifier
 `verify(bytes20 root, bytes20 P, uint32 e, bytes32 m0, bytes8 m1, bytes sig)`. So a proof is `BE32(e) ‖ signature[4..]`,
 and its message is `m0 ‖ m1` with `m0 = keccak256(keccak256("leanXMSS registration proof of possession v1") ‖
-uint256(chain_id) ‖ bls_pubkey ‖ xmss_pubkey)` and `m1` eight zero bytes.
+uint256(chain_id) ‖ bls_pubkey ‖ xmss_pubkey)` and `m1` eight zero bytes. *Superseded upstream:* lean-xmss #50 put the
+little-endian leaf index back inside the signature, and sys-asm#62 at bc5fa024 verifies with
+`verify(bytes20, bytes20, bytes32, bytes8, bytes)`, taking the 2,264-byte signature as produced. `demo/prereg.py` still
+writes the 31048c87 encoding until it is updated.
 
 ## Keystore (JSON)
 
@@ -154,6 +157,15 @@ and the directory synced; `leafguard.lock` holds the single-writer lock ([`src/g
 2,754 bytes in all, one record per partition: the key's ranges split at the regions of the layouts
 (`layout::partitions`). A record of another key, signer inputs, search version, operator or partition, a bad checksum
 or another size refuses to open.
+
+**Interchange (planned, not implemented).** Records leave and enter tlxmss as
+[EIP-8559](https://github.com/ethereum/EIPs/pull/12926) files: the EIP-3076 interchange format (version "6") with
+`used_leaf_ranges` per leanXMSS public key. An export (`export_8559`) covers every partition: all leaves below each
+base, the used leaves of the window, the last signed leaf, and the whole of a pending or exhausted partition, as
+ranges. EIP-8559 has no per-leaf roots, so it drops them: an imported used leaf is refused, never re-opened for its own
+root. An import (`import_8559`) is the union of the file's ranges with the records already there, and leaves the
+signer at recovery level 1 (behind its recovery fence). The `pubkey` is the group key, the same at every operator, so
+files are kept per operator. Export and import run only while no signer holds the records directory.
 
 The **signer-input digest** pins what fixes the codeword at each leaf across every reopen. For a keystore it is
 `SHA256` over the length-prefixed fields `"tlxmss-signer-inputs-v0"`, the commitment scheme
