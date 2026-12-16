@@ -575,7 +575,7 @@ mod tests {
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::signer::*;
 
-    const PASSWORD: &str = "a password";
+    static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("default"));
     const FAST: Kdf = Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
     /// Long, as for the other tests: an unoptimized signing grinds its randomizer for seconds, and longer beside the
     /// ceremonies of the other tests.
@@ -617,14 +617,14 @@ mod tests {
         dirs.iter()
             .map(|dir| {
                 let (keystore, cache) = (dir.join("keystore.json"), dir.join("cache.ssz"));
-                let written = export(dir, PASSWORD, FAST, &keystore, &cache).unwrap();
+                let written = export(dir, &PASSWORD, FAST, &keystore, &cache).unwrap();
                 let read = Keystore::read(&keystore).unwrap();
                 assert_eq!(read, written);
                 assert_eq!(
                     read.vrf.as_ref().map(|vrf| vrf.slots),
                     Some(LeafRange { first: 0, last: 63 })
                 );
-                KeyShare::from_keystore(&read, PASSWORD, &cache).unwrap()
+                KeyShare::from_keystore(&read, &PASSWORD, &cache).unwrap()
             })
             .collect()
     }
@@ -759,7 +759,7 @@ mod tests {
                 (3, 4, id as u32)
             );
             // The secret is the SSZ share of 3 term seeds, 4 pair keys and the VRF seed: no MPC key.
-            let share = keystore.decrypt(PASSWORD).unwrap();
+            let share = keystore.decrypt(&PASSWORD).unwrap();
             let counts = (share.term_seeds.len(), share.pair_keys.len(), share.vrf_seed.is_some());
             assert_eq!((counts, share.bytes().len()), ((3, 4, true), 35 + 32 * (3 + 4 + 1)));
         }
@@ -1032,11 +1032,11 @@ mod tests {
         let dirs = temp_dirs(3);
         dealt(&dirs);
         let (path, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
-        let keystore = export_layout(&dirs[0], PASSWORD, FAST, Some("gasper-v0"), &path, &cache).unwrap();
+        let keystore = export_layout(&dirs[0], &PASSWORD, FAST, Some("gasper-v0"), &path, &cache).unwrap();
         assert_eq!(Keystore::read(&path).unwrap().layout.as_deref(), Some("gasper-v0"));
-        assert!(KeyShare::from_keystore(&keystore, PASSWORD, &cache).is_ok());
+        assert!(KeyShare::from_keystore(&keystore, &PASSWORD, &cache).is_ok());
         let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
-        let keystore = export(&dirs[1], PASSWORD, FAST, &path, &cache).unwrap();
+        let keystore = export(&dirs[1], &PASSWORD, FAST, &path, &cache).unwrap();
         assert!(!keystore.to_json().contains("layout"));
     }
 
@@ -1051,7 +1051,7 @@ mod tests {
         store::write_vrf_seed(&dirs[1], &seed);
         store::write_vrf_root(&dirs[1], 16, &vrf_root);
         let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
-        let keystore = export(&dirs[1], PASSWORD, FAST, &path, &cache).unwrap();
+        let keystore = export(&dirs[1], &PASSWORD, FAST, &path, &cache).unwrap();
         assert_eq!(
             keystore.vrf,
             Some(crate::keystore::VrfField {
@@ -1062,20 +1062,20 @@ mod tests {
         let load = |change: &dyn Fn(&mut Keystore)| {
             let mut changed = keystore.clone();
             change(&mut changed);
-            KeyShare::from_keystore(&changed, PASSWORD, &cache).err()
+            KeyShare::from_keystore(&changed, &PASSWORD, &cache).err()
         };
         // The share of the keystore, changed and encrypted again under the same clear fields.
         let reshare = |change: &dyn Fn(&mut Share)| {
-            let mut share = keystore.decrypt(PASSWORD).unwrap();
+            let mut share = keystore.decrypt(&PASSWORD).unwrap();
             change(&mut share);
-            let mut changed = Keystore::new(&share, &keystore.public().unwrap(), PASSWORD, FAST);
+            let mut changed = Keystore::new(&share, &keystore.public().unwrap(), &PASSWORD, FAST);
             changed.uuid = keystore.uuid.clone();
-            KeyShare::from_keystore(&changed, PASSWORD, &cache).err()
+            KeyShare::from_keystore(&changed, &PASSWORD, &cache).err()
         };
         assert_eq!(load(&|_| {}), None);
         assert_eq!(reshare(&|_| {}), None);
         let wrong = Some("the password is wrong or the keystore is damaged".to_string());
-        assert_eq!(KeyShare::from_keystore(&keystore, "another", &cache).err(), wrong);
+        assert_eq!(KeyShare::from_keystore(&keystore, &crate::test_passwords::password("other"), &cache).err(), wrong);
 
         // 1. The version and the scheme, before the KDF: a KDF that cannot run is not reached.
         let other = Some("the keystore scheme Some(\"leanxmss\") is not \"leanxmss-threshold-prawns-v0\"".to_string());

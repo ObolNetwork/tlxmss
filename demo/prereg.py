@@ -17,7 +17,7 @@ The signing roots follow the `pq` branch where it defines them. Two are PROVISIO
 them yet: the proof-of-possession message (a TODO in pq/fork.md) and the exit message (the exit system contract's EIP
 is still "EIPXXXX"). Both are built the same way as the others, under DEMO domains.
 
-Usage: demo/prereg.py [--bin target/release/tlxmss] [--leaves 16] [--dir DIR]
+Usage: demo/prereg.py [--leaves 16] [--dir DIR]
 """
 
 import argparse
@@ -98,13 +98,13 @@ def pop_root(xmss_pubkey: bytes, bls_pubkey: bytes, chain_id: int) -> bytes:
     return keccak256(domain + chain_id.to_bytes(32, "big") + bls_pubkey + xmss_pubkey)
 
 
-def tlxmss_binary(path: str) -> str:
-    """The resolved path of the tlxmss CLI: an existing executable file named `tlxmss`, so that the demo never runs
-    another program or passes a flag-like path as its first argument."""
-    resolved = os.path.realpath(path)
-    if os.path.basename(resolved) != "tlxmss" or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
-        sys.exit(f"--bin must be the tlxmss executable, not {path!r}")
-    return resolved
+def tlxmss_binary() -> str:
+    """The tlxmss CLI of this checkout, `target/release/tlxmss` (build it with `cargo build --release`). It is never
+    taken from the command line, so the demo runs nothing else."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "target", "release", "tlxmss")
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        sys.exit(f"build the CLI first: cargo build --release ({path} is missing)")
+    return path
 
 
 def run(cmd: list[str]) -> str:
@@ -116,7 +116,6 @@ def run(cmd: list[str]) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="target/release/tlxmss")
     ap.add_argument("--leaves", type=int, default=16, help="a power of two, the key's prefix of leaves")
     ap.add_argument("--bls-pubkey", default="0x" + "aa" * 48, help="the DV's BLS validator pubkey, for EIP-8483")
     ap.add_argument("--chain-id", type=int, default=0x7A69, help="the chain the registration is for")
@@ -125,7 +124,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
     assert a.leaves & (a.leaves - 1) == 0 and a.leaves >= 4
-    a.bin = tlxmss_binary(a.bin)
+    a.bin = tlxmss_binary()
     if not re.fullmatch(r"(0x)?[0-9a-fA-F]{96}", a.bls_pubkey):
         sys.exit("--bls-pubkey must be 48 bytes of hex")
     if not 0 < a.port < 65536 - 100:

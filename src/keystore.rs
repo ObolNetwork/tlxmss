@@ -759,7 +759,7 @@ mod tests {
     /// The scrypt and PBKDF2 test vectors of ERC-8519, which encrypt the account seed of ERC-8517 test case 0.
     const SCRYPT: &str = r#"{"crypto":{"kdf":{"function":"scrypt","params":{"dklen":64,"n":262144,"p":1,"r":8,"salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003"},"cipher":{"function":"aes-256-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2"}},"description":"This is a test keystore that uses scrypt to secure the secret.","scheme":"leanxmss","pubkey":"9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04","path":"m/5326/3600/1/0/0","uuid":"8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60","version":5}"#;
     const PBKDF2: &str = r#"{"crypto":{"kdf":{"function":"pbkdf2","params":{"dklen":64,"c":262144,"prf":"hmac-sha256","salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168"},"cipher":{"function":"aes-256-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8"}},"description":"This is a test keystore that uses PBKDF2 to secure the secret.","scheme":"leanxmss","pubkey":"9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04","path":"m/5326/3600/1/0/0","uuid":"3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34","version":5}"#;
-    const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
+    static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("erc"));
     const SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
 
     /// A cheap KDF for the tests.
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn the_crypto_section_decrypts_both_test_vectors_of_erc_8519() {
-        let password = encode_password(PASSWORD);
+        let password = encode_password(&PASSWORD);
         assert_eq!(hex::encode(&password), "7465737470617373776f7264f09f9491");
         for json in [SCRYPT, PBKDF2] {
             let value: Value = serde_json::from_str(json).unwrap();
@@ -917,13 +917,13 @@ mod tests {
                 ),
             ] {
                 assert_eq!(share.bytes().len(), 195 + 32 * share.vrf_seed.is_some() as usize);
-                let keystore = Keystore::new(&share, &public, "a password", kdf);
+                let keystore = Keystore::new(&share, &public, &crate::test_passwords::password("default"), kdf);
                 let path = dir.join(format!("keystore{k}{}.json", share.vrf_seed.is_some()));
                 keystore.write(&path).unwrap();
                 let read = Keystore::read(&path).unwrap();
                 assert_eq!(read, keystore);
                 assert_eq!(read.public().unwrap(), public);
-                assert_eq!(read.decrypt("a password").unwrap(), share);
+                assert_eq!(read.decrypt(&crate::test_passwords::password("default")).unwrap(), share);
                 assert_eq!(public.check_share(&share), Ok(()));
                 // A second write does not replace the file.
                 assert!(keystore.write(&path).is_err());
@@ -934,7 +934,7 @@ mod tests {
     /// The fields and their shapes are those of the ERC's table; the optional ones are absent unless set.
     #[test]
     fn the_keystore_json_has_the_fields_of_the_erc() {
-        let keystore = Keystore::new(&share(Some([6; 32])), &public(), "a password", FAST);
+        let keystore = Keystore::new(&share(Some([6; 32])), &public(), &crate::test_passwords::password("default"), FAST);
         let value = serde_json::to_value(&keystore).unwrap();
         let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         let mut expected = [
@@ -984,14 +984,14 @@ mod tests {
     fn the_keystore_satisfies_the_json_schema_of_the_erc() {
         use crate::keystore::schema::{ERC_SCHEMA_3DAB0A8A, fixed_schema, validate};
         let erc: Value = serde_json::from_str(ERC_SCHEMA_3DAB0A8A).unwrap();
-        let with_vrf = Keystore::new(&share(Some([6; 32])), &public(), "a password", FAST);
+        let with_vrf = Keystore::new(&share(Some([6; 32])), &public(), &crate::test_passwords::password("default"), FAST);
         let optional = Public {
             vrf: None,
             layout: Some("gasper-v0".into()),
             context: Some([9; 32]),
             ..public()
         };
-        let without_vrf = Keystore::new(&share(None), &optional, "a password", Kdf::Pbkdf2 { c: 1000 });
+        let without_vrf = Keystore::new(&share(None), &optional, &crate::test_passwords::password("default"), Kdf::Pbkdf2 { c: 1000 });
         let (with_vrf, without_vrf) = (
             serde_json::to_value(with_vrf).unwrap(),
             serde_json::to_value(without_vrf).unwrap(),
@@ -1019,7 +1019,7 @@ mod tests {
 
     #[test]
     fn a_keystore_refuses_a_wrong_password_a_changed_ciphertext_or_checksum_another_scheme_or_version() {
-        let keystore = Keystore::new(&share(Some([6; 32])), &public(), "a password", FAST);
+        let keystore = Keystore::new(&share(Some([6; 32])), &public(), &crate::test_passwords::password("default"), FAST);
         let wrong = Err("the password is wrong or the keystore is damaged".to_string());
         assert_eq!(keystore.decrypt("another password"), wrong);
         // The control codes and the NFKD form do not change the password.
@@ -1028,13 +1028,13 @@ mod tests {
         let mut ciphertext = hex::decode(&changed.crypto.cipher.message).unwrap();
         ciphertext[17] ^= 1;
         changed.crypto.cipher.message = hex::encode(ciphertext);
-        assert_eq!(changed.decrypt("a password"), wrong);
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), wrong);
         let mut changed = keystore.clone();
         changed.crypto.checksum.message = hex::encode([0; 32]);
-        assert_eq!(changed.decrypt("a password"), wrong);
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), wrong);
         let mut changed = keystore.clone();
         changed.crypto.kdf.params["dklen"] = json!(32);
-        assert_eq!(changed.decrypt("a password"), Err("the kdf dklen must be 64".into()));
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), Err("the kdf dklen must be 64".into()));
 
         let json = |change: &dyn Fn(&mut Value)| {
             let mut value = serde_json::to_value(&keystore).unwrap();
@@ -1053,13 +1053,13 @@ mod tests {
         // Loading, step 1: the version and the scheme are checked before the KDF, which here could not run.
         let mut changed = keystore.clone();
         changed.crypto.kdf.function = "no such kdf".into();
-        assert_eq!(changed.decrypt("a password"), Err("unknown kdf no such kdf".into()));
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), Err("unknown kdf no such kdf".into()));
         changed.scheme = "leanxmss".into();
-        assert_eq!(changed.decrypt("a password"), Err(other.into()));
+        assert_eq!(changed.decrypt(&crate::test_passwords::password("default")), Err(other.into()));
         changed.scheme = SCHEME.into();
         changed.version = 4;
         assert_eq!(
-            changed.decrypt("a password"),
+            changed.decrypt(&crate::test_passwords::password("default")),
             Err("the keystore version Some(4) is not 5".into())
         );
         // The hex fields are lowercase, without 0x.
@@ -1136,7 +1136,7 @@ mod tests {
     /// Loading, step 3: the leaves are 1 to 16 sorted, disjoint ranges with `first <= last < 2^32`.
     #[test]
     fn the_leaves_are_a_list_of_valid_ranges() {
-        let keystore = Keystore::new(&share(None), &Public { vrf: None, ..public() }, "a password", FAST);
+        let keystore = Keystore::new(&share(None), &Public { vrf: None, ..public() }, &crate::test_passwords::password("default"), FAST);
         let value = serde_json::to_value(&keystore).unwrap();
         let ranges = json!([{"first": 0, "last": 7}, {"first": 1 << 30, "last": (1 << 30) + 7}]);
         assert_eq!(value["leaves"], ranges);

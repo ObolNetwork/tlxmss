@@ -824,7 +824,7 @@ pub(crate) mod tests {
         dirs
     }
 
-    pub(crate) const PASSWORD: &str = "combiner";
+    pub(crate) static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("combiner"));
 
     /// The keystore and the cache of each key share, exported next to it.
     pub(crate) fn exported(dirs: &[TempDir]) -> Vec<(PathBuf, PathBuf)> {
@@ -832,7 +832,7 @@ pub(crate) mod tests {
         dirs.iter()
             .map(|dir| {
                 let (keystore, cache) = (dir.join("keystore.json"), dir.join("cache.ssz"));
-                crate::signer::export(dir, PASSWORD, fast, &keystore, &cache).unwrap();
+                crate::signer::export(dir, &PASSWORD, fast, &keystore, &cache).unwrap();
                 (keystore, cache)
             })
             .collect()
@@ -1185,7 +1185,7 @@ pub(crate) mod tests {
                 .iter()
                 .zip(&dirs)
                 .map(|((keystore, cache), dir)| {
-                    Signer::open(keystore, PASSWORD, cache, &dir.join("records"), Mode::Provision).unwrap()
+                    Signer::open(keystore, &PASSWORD, cache, &dir.join("records"), Mode::Provision).unwrap()
                 })
                 .collect();
             let public_key = signers[0].key().public_key();
@@ -1312,7 +1312,7 @@ pub(crate) mod tests {
         let pin = pin_of(keystore);
         assert!(Combiner::open_pinned(keystore, cache, &pin).is_ok());
         let records = dirs[0].join("pinned-records");
-        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&pin), Mode::Provision).is_ok());
+        assert!(Signer::open_pinned(keystore, &PASSWORD, cache, &records, Some(&pin), Mode::Provision).is_ok());
         // A cache with its commitments changed and a keystore whose checksum was rewritten to match: the pair is
         // consistent, so only the pin catches it.
         let replaced = dirs[0].join("replaced.ssz");
@@ -1338,7 +1338,7 @@ pub(crate) mod tests {
         let other = exported(&other_dirs);
         assert!(Combiner::open(&other[0].0, &other[0].1).is_ok());
         assert!(Combiner::open_pinned(&other[0].0, &other[0].1, &pin).is_err());
-        assert!(Signer::open_pinned(&other[0].0, PASSWORD, &other[0].1, &records, Some(&pin), Mode::Resume).is_err());
+        assert!(Signer::open_pinned(&other[0].0, &PASSWORD, &other[0].1, &records, Some(&pin), Mode::Resume).is_err());
         // Import metadata that differs from the lock in one field.
         let mut wrong = pin.clone();
         wrong.threshold = 2;
@@ -1359,14 +1359,14 @@ pub(crate) mod tests {
         let mut wrong = pin.clone();
         wrong.public_key[0] ^= 1;
         assert!(
-            Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong), Mode::Resume)
+            Signer::open_pinned(keystore, &PASSWORD, cache, &records, Some(&wrong), Mode::Resume)
                 .err()
                 .unwrap()
                 .contains("pubkey")
         );
         let mut wrong = pin;
         wrong.cache_checksum[0] ^= 1;
-        assert!(Signer::open_pinned(keystore, PASSWORD, cache, &records, Some(&wrong), Mode::Resume).is_err());
+        assert!(Signer::open_pinned(keystore, &PASSWORD, cache, &records, Some(&wrong), Mode::Resume).is_err());
     }
 
     #[test]
@@ -1392,7 +1392,7 @@ pub(crate) mod tests {
             .iter()
             .map(|(keystore, cache)| {
                 let records = keystore.parent().unwrap().join(records);
-                Signer::open(keystore, PASSWORD, cache, &records, mode)
+                Signer::open(keystore, &PASSWORD, cache, &records, mode)
             })
             .collect()
     }
@@ -1465,7 +1465,7 @@ pub(crate) mod tests {
         tamper_commitment(cache, &public_key, leaf, &other);
         let error = Signer::open(
             keystore,
-            PASSWORD,
+            &PASSWORD,
             cache,
             &keystore.parent().unwrap().join("records"),
             Mode::Resume,
@@ -1483,7 +1483,7 @@ pub(crate) mod tests {
         std::fs::write(&edited, json.to_string()).unwrap();
         for mode in [Mode::Resume, Mode::Recover] {
             let records = keystore.parent().unwrap().join("records");
-            let error = Signer::open(&edited, PASSWORD, cache, &records, mode).err().unwrap();
+            let error = Signer::open(&edited, &PASSWORD, cache, &records, mode).err().unwrap();
             assert!(error.contains("another cache"), "{error}");
         }
         std::fs::write(cache, original).unwrap();
@@ -1497,7 +1497,7 @@ pub(crate) mod tests {
             .iter()
             .map(|(keystore, _)| {
                 let records = keystore.parent().unwrap().join(records);
-                Signer::open_proved(keystore, PASSWORD, &records, &pin_of(keystore), mode)
+                Signer::open_proved(keystore, &PASSWORD, &records, &pin_of(keystore), mode)
             })
             .collect()
     }
@@ -1636,11 +1636,11 @@ pub(crate) mod tests {
         let rootless = keystore.with_file_name("rootless.json");
         std::fs::write(&rootless, json.to_string()).unwrap();
         let fresh = keystore.parent().unwrap().join("fresh");
-        let error = Signer::open_proved(&rootless, PASSWORD, &fresh, &pin_of(keystore), Mode::Provision).err();
+        let error = Signer::open_proved(&rootless, &PASSWORD, &fresh, &pin_of(keystore), Mode::Provision).err();
         assert!(error.unwrap().contains("does not support commitment proofs"));
         let mut wrong = pin_of(keystore);
         wrong.cache_root[0] ^= 1;
-        let error = Signer::open_proved(keystore, PASSWORD, &fresh, &wrong, Mode::Provision).err();
+        let error = Signer::open_proved(keystore, &PASSWORD, &fresh, &wrong, Mode::Provision).err();
         assert_eq!(
             error.unwrap(),
             "the keystore cache.hash_tree_root differs from the pinned one"
@@ -1649,7 +1649,7 @@ pub(crate) mod tests {
         // root removed the cache itself refuses to give the pinned root.
         let error = Signer::open_pinned(
             &rootless,
-            PASSWORD,
+            &PASSWORD,
             &exported[1].1,
             &fresh,
             Some(&wrong),
@@ -1703,7 +1703,7 @@ pub(crate) mod tests {
         std::fs::write(&edited, json.to_string()).unwrap();
         let records = keystore.parent().unwrap().join("records");
         for mode in [Mode::Resume, Mode::Recover] {
-            let error = Signer::open_proved(&edited, PASSWORD, &records, &pin_of(keystore), mode).err();
+            let error = Signer::open_proved(&edited, &PASSWORD, &records, &pin_of(keystore), mode).err();
             assert!(error.unwrap().contains("another cache"), "{mode:?}");
         }
     }
@@ -1943,8 +1943,8 @@ pub(crate) mod tests {
         let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
         let fast = crate::keystore::Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
         let (keystore, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
-        crate::signer::export_layout(&dirs[0], PASSWORD, fast, Some("gasper-v0"), &keystore, &cache).unwrap();
-        let signer = Signer::open(&keystore, PASSWORD, &cache, &dirs[0].join("records"), Mode::Provision).unwrap();
+        crate::signer::export_layout(&dirs[0], &PASSWORD, fast, Some("gasper-v0"), &keystore, &cache).unwrap();
+        let signer = Signer::open(&keystore, &PASSWORD, &cache, &dirs[0].join("records"), Mode::Provision).unwrap();
         assert_eq!(signer.key().layout(), Some("gasper-v0"));
         for leaf in [3, 5, 64, 255] {
             assert!(matches!(
@@ -1954,7 +1954,7 @@ pub(crate) mod tests {
         }
         assert!(signer.key().check_spare(2).is_ok() && signer.key().check_spare(256).is_ok());
         let key =
-            KeyShare::from_keystore(&crate::keystore::Keystore::read(&keystore).unwrap(), PASSWORD, &cache).unwrap();
+            KeyShare::from_keystore(&crate::keystore::Keystore::read(&keystore).unwrap(), &PASSWORD, &cache).unwrap();
         let network = net::memory(3).remove(0);
         let networked =
             ThresholdSigner::new(key, &dirs[0].join("net-records"), network, Duration::from_secs(5)).unwrap();

@@ -22,7 +22,7 @@ use crate::steps::{Mode, ROUND1_CONTEXT_LEN, Signer};
 use crate::wots::{self, Digest, MESSAGE_LEN, N};
 
 /// The password of the ERC-8519 test vectors.
-pub const PASSWORD: &str = "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑";
+pub static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("erc"));
 
 /// Low-cost KDF parameters, so that a test decrypts the vectors quickly; real keystores use at least ERC-8519's
 /// scrypt `n = 2^18` or PBKDF2 `c = 2^18`.
@@ -106,7 +106,7 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
                 iv: at("iv")[..16].try_into().unwrap(),
                 uuid: at("uuid")[..16].try_into().unwrap(),
             };
-            let keystore = Keystore::new_with(&share, &public, PASSWORD, kdf, &fixed);
+            let keystore = Keystore::new_with(&share, &public, &PASSWORD, kdf, &fixed);
             let json = keystore.to_json() + "\n";
             files.insert(format!("{shape}/keystore-{i}-{name}.json"), json.into_bytes());
         }
@@ -122,14 +122,14 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
     for i in 0..n {
         let keystore =
             Keystore::parse(std::str::from_utf8(&files[&format!("{shape}/keystore-{i}-pbkdf2.json")]).unwrap());
-        let key = KeyShare::from_keystore(&keystore.unwrap(), PASSWORD, &cache_path).unwrap();
+        let key = KeyShare::from_keystore(&keystore.unwrap(), &PASSWORD, &cache_path).unwrap();
         assert_eq!((key.id(), key.threshold(), key.operators()), (i, t, n));
     }
     let signers: Vec<Signer> = (0..n)
         .map(|i| {
             let keystore = work.join(format!("keystore-{i}.json"));
             fs::write(&keystore, &files[&format!("{shape}/keystore-{i}-scrypt.json")]).unwrap();
-            let key = KeyShare::from_keystore(&Keystore::read(&keystore).unwrap(), PASSWORD, &cache_path).unwrap();
+            let key = KeyShare::from_keystore(&Keystore::read(&keystore).unwrap(), &PASSWORD, &cache_path).unwrap();
             Signer::new(key, &work.join(format!("records-{i}")), Mode::Provision).unwrap()
         })
         .collect();
@@ -239,7 +239,7 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
             iv: at("iv")[..16].try_into().unwrap(),
             uuid: at("uuid")[..16].try_into().unwrap(),
         };
-        let keystore = Keystore::new_with(&share, &public, PASSWORD, SCRYPT, &fixed);
+        let keystore = Keystore::new_with(&share, &public, &PASSWORD, SCRYPT, &fixed);
         files.insert(
             format!("{SPARSE}/keystore-{i}-scrypt.json"),
             (keystore.to_json() + "\n").into_bytes(),
@@ -253,7 +253,7 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
         .map(|i| {
             let keystore = work.join(format!("keystore-{i}.json"));
             fs::write(&keystore, &files[&format!("{SPARSE}/keystore-{i}-scrypt.json")]).unwrap();
-            let key = KeyShare::from_keystore(&Keystore::read(&keystore).unwrap(), PASSWORD, &cache_path).unwrap();
+            let key = KeyShare::from_keystore(&Keystore::read(&keystore).unwrap(), &PASSWORD, &cache_path).unwrap();
             Signer::new(key, &work.join(format!("records-{i}")), Mode::Provision).unwrap()
         })
         .collect();
