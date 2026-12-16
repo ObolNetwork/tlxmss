@@ -295,6 +295,32 @@ mod tests {
         assert_eq!(guard.used_ranges(), vec![(0, 255), (A, A + 999)]);
     }
 
+    /// In the one-off partition an import marks exactly its leaves: a leaf that holds a root keeps it, the leaves
+    /// between stay open; only a leaf above the window falls back to the floor.
+    #[test]
+    fn an_import_marks_one_off_leaves_one_by_one() {
+        let dir = temp_dir();
+        {
+            let guard = open(&dir, Mode::Provision);
+            guard.acquire(2, &[2; MESSAGE_LEN]).unwrap();
+        }
+        let guard = open(&dir, Mode::Recover);
+        guard.import_used(&[(0, 0), (2, 2), (9, 10)]);
+        let state = guard.state(0).unwrap();
+        assert_eq!((state.state, state.floor, state.base), (State::Pending, 0, 0));
+        guard.raise_floor(0, 0).unwrap();
+        all_closed(&guard, &[(0, 0), (9, 10)]);
+        guard.acquire(2, &[2; MESSAGE_LEN]).unwrap();
+        assert!(guard.acquire(2, &[3; MESSAGE_LEN]).is_err());
+        for leaf in [1, 3, 8, 11] {
+            guard.acquire(leaf, &[1; MESSAGE_LEN]).unwrap();
+        }
+        assert_eq!(guard.used_ranges()[0], (0, 3));
+        // A leaf above the window: the floor moves past it.
+        guard.import_used(&[(100, 100)]);
+        assert_eq!(guard.state(0).unwrap().floor, 101);
+    }
+
     #[test]
     fn a_file_of_another_key_chain_or_version_is_refused() {
         let file = write(&KEY, &GVR, &[(0, 0)]);

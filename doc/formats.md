@@ -217,18 +217,23 @@ signs from the records (the CLI takes the records' lock).
   - the file must have version `"6"`, the caller's `genesis_validators_root` and at least one item of the key, else
     it is refused and nothing changes (the CLI checks it against the keystore's `pubkey` before it opens the records);
     items of other keys are skipped and the ranges of all items of the key are united; unknown fields are ignored;
-  - every partition that is not exhausted becomes pending (recovery level 1, as `Mode::Recover`), durably, with its
-    floor raised past the highest imported leaf in it: every leaf below that floor is closed, gaps included. A range
-    over a partition's last leaf exhausts it. Leaves outside the key's partitions are ignored. A floor is never
-    lowered and an existing used leaf above the new floor keeps its root;
-  - a one-off partition is no exception: a file with leaves 0 and 2 (proof of possession and exit) closes the
-    unsigned preregistration at leaf 1 too;
+  - every partition that is not exhausted becomes pending (recovery level 1, as `Mode::Recover`), durably. Leaves
+    outside the key's partitions are ignored, and a floor is never lowered;
+  - a duty partition gets its floor raised past the highest imported leaf in it: every leaf below that floor is
+    closed, gaps included. A range over a partition's last leaf exhausts it. An existing used leaf above the new floor
+    keeps its root;
+  - the one-off partition (below leaf `2^24`), whose leaves are fixed per kind, gets exactly the imported leaves
+    marked used in its window, each with the reserved root `IMPORTED_ROOT` (`"tlxmss: EIP-8559 imported leaf, no
+    root!"`, 40 bytes), which no signing takes; both rounds refuse such a leaf. A file with leaves 0 and 2 (proof of
+    possession and exit) leaves the preregistration at leaf 1 open. A leaf that already holds a root keeps it. Only an
+    imported leaf above the window (64 leaves from the base) falls back to the floor;
   - the partition then waits for its fence (`raise_floor`), which keeps the imported leaves closed;
   - the file's `signed_blocks` and `signed_attestations` are counted, not kept: the validator client imports them
     into its own EIP-3076 slashing protection.
 - **No per-leaf roots.** EIP-8559 has none, so an import is conservative: it marks a leaf used without being able to
   re-serve its identical signature (an identical re-sign that the record would allow is refused after an import).
-  An imported used bit with no root is never written: a zero root would make a zero message a re-sign.
+  An imported used bit never holds a zero root, which would make a zero message a re-sign: it holds the reserved
+  `IMPORTED_ROOT`, which round 2 refuses as a root.
 - **One file per share.** `pubkey` is the group key, the same at every operator. A union of several operators'
   files only over-refuses; another operator's file in place of this share's may miss leaves this share opened.
 - **Scope.** These are the leaf guard records of `steps::Signer` (`tlxmss_signer_open`). The networked signer

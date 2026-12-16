@@ -223,8 +223,9 @@ int tlxmss_signer_export_8559(const TlxmssSigner *signer, const uint8_t genesis_
                               size_t json_cap, size_t *json_len, char *err, size_t err_len);
 
 /* The import is a union with the records: every partition that is not exhausted becomes TLXMSS_GUARD_PENDING, durably
- * (recovery level 1, as TLXMSS_OPEN_RECOVER), with its floor past the highest imported leaf in it, until
- * tlxmss_signer_raise_floor installs its fence; no leaf is reopened. It sets level 1 whatever the open mode, so open
+ * (recovery level 1, as TLXMSS_OPEN_RECOVER), until tlxmss_signer_raise_floor installs its fence. A duty partition gets
+ * its floor past the highest imported leaf in it; the one-off region gets exactly the imported leaves marked used, so
+ * leaves 0 and 2 leave the preregistration at leaf 1 open; no leaf is reopened. It sets level 1 whatever the open mode, so open
  * existing records with TLXMSS_OPEN_RESUME: an open with TLXMSS_OPEN_RECOVER already marks them pending, even when
  * the file is then refused. TLXMSS_INVALID for a file that does not parse; TLXMSS_REFUSED for another
  * interchange_format_version, genesis_validators_root, or a file with no item of the key (nothing changes then). `*blocks` and `*attestations`, if not NULL, get the counts of the key's signed_blocks and

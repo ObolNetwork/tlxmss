@@ -585,8 +585,9 @@ pub unsafe extern "C" fn tlxmss_signer_export_8559(
 }
 
 /// Imports the EIP-8559 file `(json, json_len)` (UTF-8) into the records ([`Signer::import_8559`]), a union: every
-/// partition that is not exhausted then awaits its recovery fence ([`GUARD_PENDING`], recovery level 1) with its
-/// floor past the highest imported leaf, until [`tlxmss_signer_raise_floor`]; no leaf is reopened. [`INVALID`] for a
+/// partition that is not exhausted then awaits its recovery fence ([`GUARD_PENDING`], recovery level 1) until
+/// [`tlxmss_signer_raise_floor`]: a duty partition with its floor past the highest imported leaf, the one-off region
+/// with exactly the imported leaves marked used. No leaf is reopened. [`INVALID`] for a
 /// file that does not parse; [`REFUSED`] for another format version, another `genesis_validators_root` or no item of
 /// the key, and nothing changes then. `*blocks` and `*attestations`, if not null, get the counts of the file's
 /// `signed_blocks` and `signed_attestations` for the key, which the records do not hold: the validator client
@@ -1765,12 +1766,14 @@ mod tests {
         assert_eq!(import(&gvr, &mut err), (OK, 0, 0), "{}", error_text(&err));
         let mut state = TlxmssGuardState::default();
         let code = unsafe { tlxmss_signer_guard_state(signer, 3, &mut state, err.as_mut_ptr(), err.len()) };
-        assert_eq!((code, state.state, state.floor), (OK, GUARD_PENDING, 3));
+        // The one-off region: the imported leaves are marked one by one, no floor.
+        assert_eq!((code, state.state, state.floor), (OK, GUARD_PENDING, 0));
         assert_eq!(round1(signer, 3).0, REFUSED);
         assert_eq!(
             unsafe { tlxmss_signer_raise_floor(signer, 0, 0, err.as_mut_ptr(), err.len()) },
             OK
         );
+        assert_eq!(round1(signer, 1).0, REFUSED);
         assert_eq!(round1(signer, 2).0, REFUSED);
         assert_eq!(round1(signer, 3).0, OK);
         let again = export(signer);
