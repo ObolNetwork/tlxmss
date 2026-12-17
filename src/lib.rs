@@ -10,6 +10,7 @@ pub mod dkg;
 mod erc_vectors;
 pub mod ffi;
 pub mod guard;
+pub mod interchange;
 pub mod keystore;
 pub mod layout;
 pub mod node;

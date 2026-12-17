@@ -35,6 +35,10 @@
 //!   fence with [`LeafGuard::raise_floor`]; a resume keeps it pending and opens the others.
 //! - Under [`Mode::Recover`], a directory with the `acknowledgement{leaf}` records of the networked signer
 //!   (`node::serve`) and no guard of a partition imports them, as used leaves with their roots, in ascending order.
+//! - Records leave and enter as EIP-8559 files ([`crate::interchange`]): [`LeafGuard::used_ranges`] for an export,
+//!   [`LeafGuard::import_used`] for an import, a union that leaves every partition pending (recovery level 1): a
+//!   duty partition with its floor past the imported leaves, the one-off partition with exactly the imported leaves
+//!   marked used ([`IMPORTED_ROOT`]). The file has no roots, so an imported leaf is closed, never re-signed.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -71,6 +75,13 @@ const ROOTS_AT: usize = HAS_LAST_AT + 1 + 4 + MESSAGE_LEN;
 /// state, floor, base, used, has-last, last leaf, last root, the roots of the window, and the SHA-256 of all of it.
 pub const RECORD_SIZE: usize = ROOTS_AT + MESSAGE_LEN * WINDOW as usize + 32;
 const _: () = assert!(RECORD_SIZE == 2754);
+/// The root that an EIP-8559 import records at a used leaf of the one-off region, whose root the file does not carry.
+/// No signing takes it ([`Region::accept`] refuses it as a root), so the leaf takes no root again, and round 1 is
+/// refused there too. Its last 8 bytes are not zero, unlike an Ethereum signing root padded to 40 bytes.
+pub const IMPORTED_ROOT: Message = *b"tlxmss: EIP-8559 imported leaf, no root!";
+/// The partitions below it are of the one-off region, whose leaves are fixed per kind: an import marks their leaves one
+/// by one instead of raising the floor.
+const ONE_OFF_REGION_END: u32 = layout::ATTESTATION_BASE;
 /// The name of the lock file of a directory.
 const LOCK: &str = "leafguard.lock";
 /// The prefix of the name of a record.
@@ -194,6 +205,9 @@ impl Region {
     /// Fails unless the partition is enabled and `leaf` is not closed: the check of round 1, which knows no root.
     fn open(&self, leaf: u32) -> Result<(), String> {
         self.check_enabled()?;
+        if self.root(leaf) == Some(IMPORTED_ROOT) {
+            return Err(format!("leaf {leaf} was imported as used (EIP-8559), with no root"));
+        }
         if u64::from(leaf) < self.base && self.last_signed.map(|(last, _)| last) != Some(leaf) {
             return Err(format!(
                 "leaf {leaf} is below the window of its range, which starts at {}",
@@ -206,6 +220,9 @@ impl Region {
     /// The state after accepting `root` at `leaf`, `None` if it is accepted as it is, or why it is refused.
     fn accept(&self, leaf: u32, root: &Message) -> Result<Option<Region>, String> {
         self.check_enabled()?;
+        if *root == IMPORTED_ROOT {
+            return Err("the root is reserved for leaves imported without a root".into());
+        }
         if self.last_signed == Some((leaf, *root)) {
             return Ok(None);
         }
@@ -281,6 +298,76 @@ impl Region {
             next.state = State::Exhausted;
         }
         Ok(Some(next))
+    }
+
+    /// The leaves that an EIP-8559 export holds as used, as ranges: the whole partition when it is pending (its record
+    /// may be stale) or exhausted; else every leaf below the base, each used leaf of the window and the last signed
+    /// leaf. The roots are not carried.
+    fn used_ranges(&self) -> Vec<(u32, u32)> {
+        if self.state != State::Enabled {
+            return vec![(self.first, self.last)];
+        }
+        let mut used = Vec::new();
+        if self.base > u64::from(self.first) {
+            used.push((self.first, (self.base - 1) as u32));
+        }
+        for offset in (0..u64::from(WINDOW)).filter(|offset| self.used >> offset & 1 == 1) {
+            let leaf = (self.base + offset) as u32;
+            used.push((leaf, leaf));
+        }
+        if let Some((leaf, _)) = self.last_signed {
+            used.push((leaf, leaf));
+        }
+        used
+    }
+
+    /// The state after an EIP-8559 import of `used` (inclusive ranges, any order, of any leaves), `None` if it is
+    /// already so: pending unless exhausted, at recovery level 1. It never lowers the floor, never reopens a leaf and
+    /// never enables the partition: the recovery fence ([`Region::raise`]) does that.
+    ///
+    /// - A duty partition gets its floor raised past the highest imported leaf in it. The import carries no roots, so
+    ///   every leaf below that floor is closed, a re-sign too, and the gaps between imported leaves with them.
+    /// - A one-off partition, whose leaves are fixed per kind, gets exactly the imported leaves marked used, each with
+    ///   [`IMPORTED_ROOT`], so an unsigned fixed leaf between them (the preregistration between the proof of
+    ///   possession and the exit) stays open. A used leaf keeps its own root. Only an imported leaf above the window
+    ///   falls back to the floor.
+    fn import(&self, used: &[(u32, u32)]) -> Option<Region> {
+        if self.state == State::Exhausted {
+            return None;
+        }
+        let clipped: Vec<(u32, u32)> = used
+            .iter()
+            .filter(|&&(first, last)| first <= self.last && last >= self.first)
+            .map(|&(first, last)| (first.max(self.first), last.min(self.last)))
+            .collect();
+        let top = clipped.iter().map(|&(_, last)| last).max();
+        let mut next = self.clone();
+        next.state = State::Pending;
+        let window_end = self.base + u64::from(WINDOW);
+        if self.last < ONE_OFF_REGION_END && top.is_none_or(|top| u64::from(top) < window_end) {
+            for &(first, last) in &clipped {
+                for leaf in u64::from(first).max(self.base)..=u64::from(last) {
+                    let offset = leaf - self.base;
+                    if next.used >> offset & 1 == 0 {
+                        next.used |= 1 << offset;
+                        next.roots[offset as usize] = IMPORTED_ROOT;
+                    }
+                }
+            }
+        } else if let Some(top) = top {
+            let cursor = u64::from(top) + 1;
+            next.floor = self.floor.max(cursor);
+            if next.last_signed.is_some_and(|(leaf, _)| u64::from(leaf) < cursor) {
+                next.last_signed = None;
+            }
+            if cursor > self.base {
+                next.slide(cursor - self.base);
+            }
+            if next.floor == self.end() {
+                next.state = State::Exhausted;
+            }
+        }
+        (next != *self).then_some(next)
     }
 
     /// The durable record of the partition of `leaf` of `ranges` in `dir`, of the share `identity`, without taking the
@@ -585,6 +672,46 @@ impl LeafGuard {
     pub fn state(&self, leaf: u32) -> Result<Region, String> {
         Ok(self.region(leaf)?.lock().unwrap().clone())
     }
+
+    /// The used leaves of every partition, for an EIP-8559 export ([`crate::interchange`]): sorted, disjoint, adjacent
+    /// ranges merged. A pending or exhausted partition is used whole. Export only from a stopped signer: a leaf that
+    /// it signs after the export is missing from the file.
+    pub fn used_ranges(&self) -> Vec<(u32, u32)> {
+        let used = self
+            .regions
+            .iter()
+            .flat_map(|(_, _, region)| region.lock().unwrap().used_ranges())
+            .collect();
+        merge(used)
+    }
+
+    /// Imports the used leaves of an EIP-8559 file, a union with the records: every partition that is not exhausted
+    /// becomes pending, durably (recovery level 1, as [`Mode::Recover`]); a duty partition gets its floor raised past
+    /// the highest imported leaf in it, the one-off partition exactly the imported leaves marked used. Leaves outside the partitions are ignored: the key cannot sign there. Nothing is ever
+    /// reopened, and a second import of the same ranges changes nothing. Each partition then waits for its fence
+    /// ([`LeafGuard::raise_floor`]), which keeps the imported leaves closed.
+    pub fn import_used(&self, used: &[(u32, u32)]) {
+        for (_, _, region) in &self.regions {
+            let mut region = region.lock().unwrap();
+            if let Some(next) = region.import(used) {
+                persist_or_panic(&self.dir, &self.identity, &next);
+                *region = next;
+            }
+        }
+    }
+}
+
+/// `ranges` sorted, with overlapping and adjacent ranges merged.
+pub(crate) fn merge(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match merged.last_mut() {
+            Some(top) if u64::from(first) <= u64::from(top.1) + 1 => top.1 = top.1.max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
 }
 
 fn record_name(first: u32) -> String {
