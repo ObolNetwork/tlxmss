@@ -38,6 +38,9 @@ use crate::dkg::mpc::reshare::Reshare;
 use crate::dkg::mpc::{Additive, LANES, LIMBS, Party, Shamir, Tuples, xor_into};
 use crate::node::net::Channel;
 
+/// The error of a check that the AND tuples fail.
+pub const FAILED: &str = "the AND tuples fail the check";
+
 pub const SLICES: usize = 128;
 /// The words of a block in `accumulate`. Its table of 2187 points and its rows of the slices stay
 /// in the L2 cache.
@@ -499,7 +502,7 @@ async fn randomization(
     let [a, b, c]: [F192; 3] = opened.try_into().unwrap();
     match a * b == c {
         true => Ok(()),
-        false => Err("the AND tuples fail the check".into()),
+        false => Err(FAILED.into()),
     }
 }
 

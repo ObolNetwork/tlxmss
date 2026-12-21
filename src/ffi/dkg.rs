@@ -236,6 +236,36 @@ pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char
     }
 }
 
+/// Measures the leaves per second that this machine hashes as one operator of `n`, and the bytes that it sends for
+/// each leaf, for about `millis` milliseconds on `threads` threads, or on all of them at 0. It runs the chain batches
+/// of [`crate::dkg::dry_run`] against an echo, so it needs no peer and writes no file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_dkg_dry_run(
+    n: u32,
+    threads: u32,
+    millis: u64,
+    leaves_per_second: *mut f64,
+    bytes_per_leaf: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            if leaves_per_second.is_null() || bytes_per_leaf.is_null() {
+                return Err(invalid("the result is null"));
+            }
+            let threads = match threads {
+                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                threads => threads as usize,
+            };
+            let run = crate::dkg::dry_run::operator(n as usize, threads, Duration::from_millis(millis));
+            let run = run.map_err(|reason| invalid(&reason))?;
+            (*leaves_per_second, *bytes_per_leaf) = (run.leaves_per_second, run.bytes_per_leaf);
+            Ok(())
+        })
+    }
+}
+
 /// The sizes of a ceremony of the leaves of some ranges, for a preflight before it starts.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1257,6 +1287,16 @@ mod tests {
             assert_eq!(stats.status, ABORTED);
             assert!(stats.batches_done < stats.batches_total);
         }
+    }
+
+    #[test]
+    fn the_dry_run_measures_an_operator_and_refuses_a_shape_or_a_null() {
+        let (mut leaves, mut bytes) = (0.0, 0.0);
+        let dry_run = |n, leaves, bytes| unsafe { tlxmss_dkg_dry_run(n, 1, 1, leaves, bytes, null_mut(), 0) };
+        assert_eq!(dry_run(4, &mut leaves, &mut bytes), OK);
+        assert!(leaves > 0.0 && bytes > 0.0, "{leaves} {bytes}");
+        assert_eq!(dry_run(0, &mut leaves, &mut bytes), INVALID);
+        assert_eq!(dry_run(4, null_mut(), &mut bytes), INVALID);
     }
 
     #[test]

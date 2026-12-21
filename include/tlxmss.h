@@ -375,6 +375,12 @@ typedef struct TlxmssDkgStats {
 /* TLXMSS_OK if the DKG supports t-of-n (2-of-3, 3-of-4, 3-of-5, ...), else TLXMSS_INVALID with the reason. */
 int tlxmss_dkg_check_shape(uint32_t n, uint32_t t, char *err, size_t err_len);
 
+/* The dry run of a ceremony: the leaves per second that this machine hashes as one operator of n, and the bytes that
+ * it sends for each leaf, measured for about millis milliseconds on threads threads (0: all). It runs the chain batches
+ * of a ceremony against an echo: no peer, no file. */
+int tlxmss_dkg_dry_run(uint32_t n, uint32_t threads, uint64_t millis, double *leaves_per_second, double *bytes_per_leaf,
+                       char *err, size_t err_len);
+
 /* The sizes of a ceremony of some leaves, for a preflight before it starts. */
 typedef struct TlxmssDkgSizes {
     uint64_t leaves;
