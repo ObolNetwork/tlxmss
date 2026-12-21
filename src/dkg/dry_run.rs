@@ -12,6 +12,7 @@
 //!   the least threshold, at which the MPC runs on the signing sharing itself.
 //! - The result is that of an operator whose peers and network never make it wait.
 
+use std::panic::resume_unwind;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -49,10 +50,29 @@ pub struct DryRun {
     pub bytes_per_leaf: f64,
 }
 
-/// The dry run of one operator of `n` on `threads` threads, for about `duration`. A leaf hashes three steps of
-/// each of its `V` chains and one commitment, and the dry run counts the hashes of its chain batches.
+/// The most operators of a dry run. The tuples of a batch grow with the terms that an operator holds: a batch takes
+/// about 0.7 GB at 10 operators, 1.4 GB at 11 and 2.7 GB at 12, on each thread.
+pub const MAX_OPERATORS: usize = 10;
+
+/// Checks that a dry run takes `n` operators: at least two, as an operator alone has no echo, and at most
+/// [`MAX_OPERATORS`].
+pub fn check_operators(n: usize) -> Result<(), String> {
+    match (2..=MAX_OPERATORS).contains(&n) {
+        true => Ok(()),
+        false => Err(format!("a dry run takes 2 to {MAX_OPERATORS} operators, not {n}")),
+    }
+}
+
+/// The dry run of one operator of `n`, for about `duration`. A leaf hashes three steps of each of its `V` chains and
+/// one commitment, and the dry run counts the hashes of its chain batches.
+///
+/// - It runs on `threads` threads, and on at most one for each core. Each thread ends the batch that it is in, and
+///   runs at least one batch, so a dry run can take longer than `duration`.
+/// - The speed is the sum of the speeds of the threads, each over its own time, so the last batch of a slow thread
+///   does not lower the speed of the others.
 pub fn operator(n: usize, threads: usize, duration: Duration) -> Result<DryRun, String> {
-    let sign = Group::shape(n, n.saturating_sub(1) / 2 + 1)?;
+    check_operators(n)?;
+    let sign = Group::shape(n, (n - 1) / 2 + 1)?;
     let rng = &mut StdRng::from_os_rng();
     // The keys are random: the echo stands for every peer, so no peer has to hold the same ones.
     let group = MpcGroup::new(sign);
@@ -69,7 +89,9 @@ pub fn operator(n: usize, threads: usize, duration: Duration) -> Result<DryRun, 
     let sinks = sinks.map(|(j, echo)| (j != 0).then(|| echo.clone() as Arc<dyn FrameSink>));
     let (network, inboxes) = Network::new(0, sinks.collect());
     for (echo, inbox) in echoes.iter().zip(inboxes) {
-        inbox.map(|inbox| echo.0.set(inbox));
+        if let Some(inbox) = inbox {
+            echo.0.set(inbox).ok();
+        }
     }
     let session = rng.random();
     let party = Party::new(
@@ -83,8 +105,10 @@ pub fn operator(n: usize, threads: usize, duration: Duration) -> Result<DryRun, 
     );
     // Each thread runs its batches on a runtime of its own. An echoed round never waits, so the tasks of one runtime
     // would not yield to each other.
-    let (start, threads) = (Instant::now(), threads.max(1));
-    let run = || -> Result<u64, String> {
+    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+    let (start, threads) = (Instant::now(), threads.clamp(1, cores));
+    // The batches of a thread and the seconds that they took.
+    let run = || -> Result<(u64, f64), String> {
         let runtime = runtime::Builder::new_current_thread().build();
         let runtime = runtime.map_err(|error| error.to_string())?;
         let mut batches = 0;
@@ -92,18 +116,20 @@ pub fn operator(n: usize, threads: usize, duration: Duration) -> Result<DryRun, 
             runtime.block_on(chain_batch(&party, &public_parameter))?;
             batches += 1;
         }
-        Ok(batches)
+        Ok((batches, start.elapsed().as_secs_f64()))
     };
-    let counts: Vec<Result<u64, String>> = thread::scope(|scope| {
+    let runs: Vec<Result<(u64, f64), String>> = thread::scope(|scope| {
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
-        let join = |worker: thread::ScopedJoinHandle<_>| worker.join().unwrap_or(Err("a batch panics".into()));
+        // A panic of a batch goes on to the caller.
+        let join = |worker: thread::ScopedJoinHandle<_>| worker.join().unwrap_or_else(|panic| resume_unwind(panic));
         workers.into_iter().map(join).collect()
     });
-    let batches = counts.into_iter().sum::<Result<u64, String>>()?;
-    let leaves = (3 * BATCH_SIZE as u64 * batches) as f64 / (3 * V + 1) as f64;
+    let runs = runs.into_iter().collect::<Result<Vec<_>, String>>()?;
+    let leaves = |batches: u64| (3 * BATCH_SIZE as u64 * batches) as f64 / (3 * V + 1) as f64;
+    let total = leaves(runs.iter().map(|run| run.0).sum());
     Ok(DryRun {
-        leaves_per_second: leaves / start.elapsed().as_secs_f64(),
-        bytes_per_leaf: party.network.sent.load(Ordering::Relaxed) as f64 / leaves,
+        leaves_per_second: runs.iter().map(|&(batches, seconds)| leaves(batches) / seconds).sum(),
+        bytes_per_leaf: party.network.sent.load(Ordering::Relaxed) as f64 / total,
     })
 }
 
@@ -140,6 +166,11 @@ mod tests {
             // An AND gate sends one to two bits, and a leaf has 241 hashes of 36,992 gates.
             assert!((1.0e6..3.0e6).contains(&run.bytes_per_leaf), "{n}: {run:?}");
         }
-        assert!(operator(0, 1, Duration::ZERO).is_err());
+        // More threads than cores run as one thread for each core.
+        assert!(operator(3, usize::MAX, Duration::ZERO).is_ok());
+        for n in [0, 1, MAX_OPERATORS + 1, 31, usize::MAX] {
+            let error = operator(n, 1, Duration::ZERO).unwrap_err();
+            assert!(error.starts_with("a dry run takes 2 to 10 operators"), "{error}");
+        }
     }
 }
