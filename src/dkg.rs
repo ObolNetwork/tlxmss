@@ -50,6 +50,7 @@ use crate::wots::{
 
 pub mod check;
 pub mod circuit;
+pub mod dry_run;
 pub mod mpc;
 
 /// The default chains or keys of a batch, in 32 words of `LANES` instances.
