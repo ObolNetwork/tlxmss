@@ -1009,6 +1009,7 @@ mod tests {
             ("TLXMSS_CACHE_ROOT_SIZE", 32),
             ("TLXMSS_PROOF_FIXED", crate::cache::PROOF_FIXED),
             ("TLXMSS_PROOF_MAX", PROOF_MAX),
+            ("TLXMSS_DKG_DRY_RUN_MAX_OPERATORS", crate::dkg::dry_run::MAX_OPERATORS),
         ];
         for (name, value) in expected {
             assert_eq!(define(name), value, "{name}");

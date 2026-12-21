@@ -12,7 +12,7 @@ fn main() {
         || std::thread::available_parallelism().map_or(1, |n| n.get()),
         |t| t as usize,
     );
-    let run = tlxmss::dkg::dry_run::operator(n, threads, Duration::from_secs(seconds)).expect("a supported shape");
+    let run = tlxmss::dkg::dry_run::operator(n, threads, Duration::from_secs(seconds)).expect("a dry run");
     println!(
         "{n} operators, {threads} threads: {:.1} leaves/s, {:.0} bytes sent per leaf",
         run.leaves_per_second, run.bytes_per_leaf

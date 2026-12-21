@@ -375,9 +375,17 @@ typedef struct TlxmssDkgStats {
 /* TLXMSS_OK if the DKG supports t-of-n (2-of-3, 3-of-4, 3-of-5, ...), else TLXMSS_INVALID with the reason. */
 int tlxmss_dkg_check_shape(uint32_t n, uint32_t t, char *err, size_t err_len);
 
+/* The most operators of a dry run: a batch takes about 0.7 GB on each thread at 10 operators, and twice as much for
+ * each operator more. */
+#define TLXMSS_DKG_DRY_RUN_MAX_OPERATORS 10
+
 /* The dry run of a ceremony: the leaves per second that this machine hashes as one operator of n, and the bytes that
- * it sends for each leaf, measured for about millis milliseconds on threads threads (0: all). It runs the chain batches
- * of a ceremony against an echo: no peer, no file. */
+ * it sends for each leaf, measured for about millis milliseconds. It runs the chain batches of a ceremony against an
+ * echo: no peer, no file.
+ * - n is 2 to TLXMSS_DKG_DRY_RUN_MAX_OPERATORS, else TLXMSS_INVALID. The dry run takes the least threshold of n.
+ * - It runs on threads threads, on all cores at 0, and on at most one thread for each core.
+ * - The call blocks and cannot be stopped. Each thread runs at least one batch, so it can take longer than millis.
+ * - A batch that fails returns TLXMSS_FAILED. */
 int tlxmss_dkg_dry_run(uint32_t n, uint32_t threads, uint64_t millis, double *leaves_per_second, double *bytes_per_leaf,
                        char *err, size_t err_len);
 
