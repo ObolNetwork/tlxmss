@@ -76,7 +76,7 @@ const ROOTS_AT: usize = HAS_LAST_AT + 1 + 4 + MESSAGE_LEN;
 pub const RECORD_SIZE: usize = ROOTS_AT + MESSAGE_LEN * WINDOW as usize + 32;
 const _: () = assert!(RECORD_SIZE == 2754);
 /// The root that an EIP-8559 import records at a used leaf of the one-off region, whose root the file does not carry.
-/// No signing takes it ([`Region::accept`] refuses it as a root), so the leaf takes no root again, and round 1 is
+/// No signing takes it (the guard refuses it as a root), so the leaf takes no root again, and round 1 is
 /// refused there too. Its last 8 bytes are not zero, unlike an Ethereum signing root padded to 40 bytes.
 pub const IMPORTED_ROOT: Message = *b"tlxmss: EIP-8559 imported leaf, no root!";
 /// The partitions below it are of the one-off region, whose leaves are fixed per kind: an import marks their leaves one
