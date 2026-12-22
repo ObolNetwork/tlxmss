@@ -236,8 +236,8 @@ pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char
     }
 }
 
-/// Measures the leaves per second that this machine hashes as one operator of `n`, and the bytes that it sends for
-/// each leaf, for about `millis` milliseconds. It runs the chain batches of [`crate::dkg::dry_run`] against an echo, so
+/// Measures the leaves per second that this machine hashes as one operator of `n`, the bytes that it sends for each
+/// leaf, and the leaves and the rounds of a chain batch, for about `millis` milliseconds. It runs the chain batches of [`crate::dkg::dry_run`] against an echo, so
 /// it needs no peer and writes no file.
 ///
 /// - `n` is 2 to [`crate::dkg::dry_run::MAX_OPERATORS`], else the call returns [`INVALID`]. The dry run takes the least
@@ -252,12 +252,18 @@ pub unsafe extern "C" fn tlxmss_dkg_dry_run(
     millis: u64,
     leaves_per_second: *mut f64,
     bytes_per_leaf: *mut f64,
+    leaves_per_batch: *mut f64,
+    rounds_per_batch: *mut u64,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
     unsafe {
         call(err, err_len, || {
-            if leaves_per_second.is_null() || bytes_per_leaf.is_null() {
+            if leaves_per_second.is_null()
+                || bytes_per_leaf.is_null()
+                || leaves_per_batch.is_null()
+                || rounds_per_batch.is_null()
+            {
                 return Err(invalid("the result is null"));
             }
             dkg::dry_run::check_operators(n as usize).map_err(|reason| invalid(&reason))?;
@@ -268,6 +274,7 @@ pub unsafe extern "C" fn tlxmss_dkg_dry_run(
             let run = dkg::dry_run::operator(n as usize, threads, Duration::from_millis(millis));
             let run = run.map_err(|reason| Error(FAILED, reason))?;
             (*leaves_per_second, *bytes_per_leaf) = (run.leaves_per_second, run.bytes_per_leaf);
+            (*leaves_per_batch, *rounds_per_batch) = (run.leaves_per_batch, run.rounds_per_batch);
             Ok(())
         })
     }
@@ -1298,15 +1305,26 @@ mod tests {
 
     #[test]
     fn the_dry_run_measures_an_operator_and_refuses_a_shape_or_a_null() {
-        let (mut leaves, mut bytes) = (0.0, 0.0);
-        let dry_run = |n, leaves, bytes| unsafe { tlxmss_dkg_dry_run(n, 1, 1, leaves, bytes, null_mut(), 0) };
-        assert_eq!(dry_run(4, &mut leaves, &mut bytes), OK);
-        assert!(leaves > 0.0 && bytes > 0.0, "{leaves} {bytes}");
+        let (mut leaves, mut bytes, mut batch, mut rounds) = (0.0, 0.0, 0.0, 0);
+        let dry_run = |n, leaves, bytes, batch, rounds| unsafe {
+            tlxmss_dkg_dry_run(n, 1, 1, leaves, bytes, batch, rounds, null_mut(), 0)
+        };
+        assert_eq!(dry_run(4, &mut leaves, &mut bytes, &mut batch, &mut rounds), OK);
+        assert!(
+            leaves > 0.0 && bytes > 0.0 && batch > 0.0 && rounds > 0,
+            "{leaves} {bytes} {batch} {rounds}"
+        );
         for n in [0, 1, 11, 31, u32::MAX] {
-            assert_eq!(dry_run(n, &mut leaves, &mut bytes), INVALID, "{n}");
+            assert_eq!(
+                dry_run(n, &mut leaves, &mut bytes, &mut batch, &mut rounds),
+                INVALID,
+                "{n}"
+            );
         }
-        assert_eq!(dry_run(4, null_mut(), &mut bytes), INVALID);
-        assert_eq!(dry_run(4, &mut leaves, null_mut()), INVALID);
+        assert_eq!(dry_run(4, null_mut(), &mut bytes, &mut batch, &mut rounds), INVALID);
+        assert_eq!(dry_run(4, &mut leaves, null_mut(), &mut batch, &mut rounds), INVALID);
+        assert_eq!(dry_run(4, &mut leaves, &mut bytes, null_mut(), &mut rounds), INVALID);
+        assert_eq!(dry_run(4, &mut leaves, &mut bytes, &mut batch, null_mut()), INVALID);
     }
 
     #[test]

@@ -379,15 +379,17 @@ int tlxmss_dkg_check_shape(uint32_t n, uint32_t t, char *err, size_t err_len);
  * each operator more. */
 #define TLXMSS_DKG_DRY_RUN_MAX_OPERATORS 10
 
-/* The dry run of a ceremony: the leaves per second that this machine hashes as one operator of n, and the bytes that
- * it sends for each leaf, measured for about millis milliseconds. It runs the chain batches of a ceremony against an
- * echo: no peer, no file.
+/* The dry run of a ceremony: the leaves per second that this machine hashes as one operator of n, the bytes that it
+ * sends for each leaf, and the leaves and the rounds of a chain batch, measured for about millis milliseconds. It
+ * runs the chain batches of a ceremony against an echo: no peer, no file.
+ * - The rounds of a batch follow each other and each waits for the peers, so a batch takes at least
+ *   rounds_per_batch network delays.
  * - n is 2 to TLXMSS_DKG_DRY_RUN_MAX_OPERATORS, else TLXMSS_INVALID. The dry run takes the least threshold of n.
  * - It runs on threads threads, on all cores at 0, and on at most one thread for each core.
  * - The call blocks and cannot be stopped. Each thread runs at least one batch, so it can take longer than millis.
  * - A batch that fails returns TLXMSS_FAILED. */
 int tlxmss_dkg_dry_run(uint32_t n, uint32_t threads, uint64_t millis, double *leaves_per_second, double *bytes_per_leaf,
-                       char *err, size_t err_len);
+                       double *leaves_per_batch, uint64_t *rounds_per_batch, char *err, size_t err_len);
 
 /* The sizes of a ceremony of some leaves, for a preflight before it starts. */
 typedef struct TlxmssDkgSizes {
