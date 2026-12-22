@@ -96,6 +96,15 @@ vectors was not repeated.)
 | `3-of-5` | `2338c4ac3d562ed5839fe0c9ba9e3e9148b0f54cf5b6eb57bff4c164ed9d759c` | `770125814bfab840af671edab1b1bdc0372a9cf7ca083adf330f7199efbcd3a7` | `158c57ce25ad5c4e1dacd5f62a8c3ce773965994662e32c5ee4d63c2abe495de` |
 | `sparse-3-of-4` | `72a3b6eeec9667c93fd1e2bf7b2393802300b2d70e70fd221373d82c70825905` | `328695e5d937068a4922df59d59111d6a71c2e75a7b0012f18f4bc1af3a2ee1b` | `8b80ab7c9190fcff5179e281c071545f25235a93d7be0c999fa5ca51d2473661` |
 
+## Checked with ethereum/lean-xmss
+
+The four `signature.json` files verify with `verify` of lean-xmss's `evm/xmss.py` at `3b90ffe` and with its EVM
+verifier `evm/bytecode/leanxmss.hex` at `3b90ffe` (go-ethereum v1.17.11 `evm run` on the canonical 2,596-byte
+`verify(bytes,bytes,bytes)` calldata), and with the verifier bytecode that ethereum/sys-asm#62 bundles (lean-xmss
+`627950c`). The sparse vector, at leaf 5 (index bytes `00000005`), pins the byte order. Both verifiers refuse every
+variant: the halves of `pubkey` swapped, the leaf index reversed, a flipped byte of the signature or the message, and
+the leanVM 0.24 signatures of the same keys.
+
 ## Not yet covered
 
 All vectors are positive. These cases are missing:
