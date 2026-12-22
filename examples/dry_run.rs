@@ -14,7 +14,7 @@ fn main() {
     );
     let run = tlxmss::dkg::dry_run::operator(n, threads, Duration::from_secs(seconds)).expect("a dry run");
     println!(
-        "{n} operators, {threads} threads: {:.1} leaves/s, {:.0} bytes sent per leaf",
-        run.leaves_per_second, run.bytes_per_leaf
+        "{n} operators, {threads} threads: {:.1} leaves/s, {:.0} bytes sent per leaf, {} rounds for a batch of {:.2} leaves",
+        run.leaves_per_second, run.bytes_per_leaf, run.rounds_per_batch, run.leaves_per_batch
     );
 }

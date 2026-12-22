@@ -48,6 +48,11 @@ pub struct DryRun {
     pub leaves_per_second: f64,
     /// The bytes of frame words that the operator sends to all its peers for one leaf.
     pub bytes_per_leaf: f64,
+    /// The leaves of the hashes of one chain batch.
+    pub leaves_per_batch: f64,
+    /// The rounds of one chain batch, each after the one before it: those of the dry run and the opening after the
+    /// check. A round waits for the messages of the peers, so a batch takes at least this many network delays.
+    pub rounds_per_batch: u64,
 }
 
 /// The most operators of a dry run. The tuples of a batch grow with the terms that an operator holds: a batch takes
@@ -107,18 +112,18 @@ pub fn operator(n: usize, threads: usize, duration: Duration) -> Result<DryRun, 
     // would not yield to each other.
     let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
     let (start, threads) = (Instant::now(), threads.clamp(1, cores));
-    // The batches of a thread and the seconds that they took.
-    let run = || -> Result<(u64, f64), String> {
+    // The batches of a thread, the seconds that they took and the rounds of a batch.
+    let run = || -> Result<(u64, f64, u64), String> {
         let runtime = runtime::Builder::new_current_thread().build();
         let runtime = runtime.map_err(|error| error.to_string())?;
-        let mut batches = 0;
+        let (mut batches, mut rounds) = (0, 0);
         while batches == 0 || start.elapsed() < duration {
-            runtime.block_on(chain_batch(&party, &public_parameter))?;
+            rounds = runtime.block_on(chain_batch(&party, &public_parameter))?;
             batches += 1;
         }
-        Ok((batches, start.elapsed().as_secs_f64()))
+        Ok((batches, start.elapsed().as_secs_f64(), rounds))
     };
-    let runs: Vec<Result<(u64, f64), String>> = thread::scope(|scope| {
+    let runs: Vec<Result<(u64, f64, u64), String>> = thread::scope(|scope| {
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
         // A panic of a batch goes on to the caller.
         let join = |worker: thread::ScopedJoinHandle<_>| worker.join().unwrap_or_else(|panic| resume_unwind(panic));
@@ -128,13 +133,18 @@ pub fn operator(n: usize, threads: usize, duration: Duration) -> Result<DryRun, 
     let leaves = |batches: u64| (3 * BATCH_SIZE as u64 * batches) as f64 / (3 * V + 1) as f64;
     let total = leaves(runs.iter().map(|run| run.0).sum());
     Ok(DryRun {
-        leaves_per_second: runs.iter().map(|&(batches, seconds)| leaves(batches) / seconds).sum(),
+        leaves_per_second: runs
+            .iter()
+            .map(|&(batches, seconds, _)| leaves(batches) / seconds)
+            .sum(),
         bytes_per_leaf: party.network.sent.load(Ordering::Relaxed) as f64 / total,
+        leaves_per_batch: leaves(1),
+        rounds_per_batch: runs[0].2 + 1,
     })
 }
 
-/// One chain batch of the operator against its echo.
-async fn chain_batch(party: &Party, public_parameter: &Digest) -> Result<(), String> {
+/// One chain batch of the operator against its echo, and its rounds up to the check.
+async fn chain_batch(party: &Party, public_parameter: &Digest) -> Result<u64, String> {
     let mut channel = party.network.channel();
     let chain = |instance: usize| ((instance / V) as u32, instance % V);
     let addresses = |position| {
@@ -145,7 +155,7 @@ async fn chain_batch(party: &Party, public_parameter: &Digest) -> Result<(), Str
         (instance < party.batch_size).then(|| hash_public(public_parameter, chain(instance).0, chain(instance).1, step))
     };
     match masked_batch(party, &mut channel, addresses, public).await {
-        Err(error) if error == check::FAILED => Ok(()),
+        Err(error) if error == check::FAILED => Ok(channel.rounds),
         Err(error) => Err(error),
         Ok(_) => Err("the echoed batch passes the check".into()),
     }
@@ -165,6 +175,8 @@ mod tests {
             );
             // An AND gate sends one to two bits, and a leaf has 241 hashes of 36,992 gates.
             assert!((1.0e6..3.0e6).contains(&run.bytes_per_leaf), "{n}: {run:?}");
+            assert_eq!(run.leaves_per_batch, 384.0 / 241.0);
+            assert!(run.rounds_per_batch > 1, "{n}: {run:?}");
         }
         // More threads than cores run as one thread for each core.
         assert!(operator(3, usize::MAX, Duration::ZERO).is_ok());
