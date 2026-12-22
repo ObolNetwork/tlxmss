@@ -1736,7 +1736,8 @@ mod tests {
         };
         let (code, signer, _) = open(keystore, cache, &dirs[0].join("records"), password, OPEN_PROVISION);
         assert_eq!(code, OK);
-        let public_key = unsafe { (*signer).0.read().unwrap().as_ref().unwrap().key().public_key() };
+        let handle = unsafe { signer.as_ref() }.expect("an open signer handle");
+        let public_key = handle.0.read().unwrap().as_ref().unwrap().key().public_key();
         let fresh = export(signer);
         assert!(fresh.contains("\"used_leaf_ranges\": []"), "{fresh}");
         unsafe { tlxmss_signer_free(signer) };
