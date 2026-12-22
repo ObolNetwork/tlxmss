@@ -57,7 +57,7 @@ pub fn deal(
     let keys: Vec<u32> = ranges.leaves().collect();
     let (leaves, cpk, commitments) = keygen_wots(all_seeds, public_parameter, &keys);
     let levels = wots::Levels::new(&public_parameter, ranges, leaves);
-    let pk = [levels.root(), public_parameter].concat();
+    let pk = wots::public_key(&levels.root(), &public_parameter);
     let tree = Tree::bytes(&levels.nodes, &cpk, &commitments);
     for (id, dir) in dirs.iter().enumerate() {
         operator(group, id, public_parameter, all_seeds, k_ij).write(dir.as_ref(), group);
@@ -156,7 +156,8 @@ mod tests {
             let (first, second) = (request(1).await, request(3).await);
             assert_eq!(first, second);
             first.is_none_or(|signature| {
-                signature[..4] == leaf.to_le_bytes() && wots::verify(&store::read_pk(dir), &message, &signature)
+                wots::signature_leaf(&signature) == Some(leaf)
+                    && wots::verify(&store::read_pk(dir), &message, &signature)
             })
         });
         assert_eq!(verifies, [true; 3]);

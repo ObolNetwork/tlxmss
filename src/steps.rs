@@ -223,13 +223,11 @@ impl Public<'_> {
                 position => xor(cpk[chain][position - 1], opened.next().unwrap()),
             })
             .collect();
-        let signature = [
-            &leaf.to_le_bytes()[..],
-            &randomizer,
-            &sigma.concat(),
+        let signature = wots::signature(
+            leaf,
+            &[&randomizer[..], &sigma.concat()].concat(),
             &self.tree.path(leaf),
-        ]
-        .concat();
+        );
         match wots::verify(&self.public_key, root, &signature) {
             true => Ok(signature.try_into().unwrap()),
             false => Err(StepError::Failed("the signature does not verify".into())),
@@ -361,7 +359,7 @@ impl Combiner {
         }
     }
 
-    /// The group public key `root || P`.
+    /// The group public key `P || root`.
     pub fn public_key(&self) -> PublicKey {
         self.public_key
     }
@@ -1820,9 +1818,9 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The leaf of a signature, its first word, little-endian.
+    /// The leaf of a signature, its first word, big-endian.
     fn signature_leaf(signature: &Signature) -> u32 {
-        u32::from_le_bytes(signature[..4].try_into().unwrap())
+        wots::signature_leaf(signature).unwrap()
     }
 
     /// The signature of the one-off `request` for `root` by `quorum`, with the warning of each operator.

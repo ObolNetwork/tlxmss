@@ -75,9 +75,9 @@ extern "C" {
 #define TLXMSS_OPEN_RESUME 2
 #define TLXMSS_OPEN_RECOVER 3
 
-/* The sizes of leanXMSS at leanVM bindings-v0.24.0-beta.1 (N = 20, V = 80) and of the PRAWNS parts. A test of the crate checks
+/* The sizes of leanXMSS at leanVM bindings-v0.26.0 (N = 20, V = 80) and of the PRAWNS parts. A test of the crate checks
  * them against the Rust constants. */
-#define TLXMSS_PUBLIC_KEY_SIZE 40 /* root || P */
+#define TLXMSS_PUBLIC_KEY_SIZE 40 /* P || root */
 #define TLXMSS_MESSAGE_SIZE 40    /* the signed root */
 #define TLXMSS_VALUE_SIZE 20      /* N: a round-1 share, rho, and each chain value of a round-2 share */
 #define TLXMSS_CONTEXT_SIZE 32    /* the context of a round-1 share */

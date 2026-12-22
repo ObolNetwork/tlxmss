@@ -352,7 +352,7 @@ pub mod tests {
     use crate::node::net::{Network, pack};
     use crate::prawns::*;
     use crate::wots::LOG_LIFETIME;
-    use crate::wots::tests::signature;
+    use crate::wots::signature;
 
     /// Runs `run` at each operator of a `t`-of-`(2t - 1)` group in memory, with the [`crate::node::net::memory`]
     /// transport in place of TCP. Each operator gets its network and the random seeds of all terms.
@@ -428,7 +428,7 @@ pub mod tests {
         let keys: Vec<u32> = (0..count).collect();
         let (leaves, cpk, commitments) = dealer::keygen_wots(all_seeds, public_parameter, &keys);
         let levels = wots::levels(&public_parameter, leaves);
-        let pk = [levels[LOG_LIFETIME][0], public_parameter].concat();
+        let pk = wots::public_key(&levels[LOG_LIFETIME][0], &public_parameter).to_vec();
         (pk, levels, cpk, commitments)
     }
 
@@ -493,7 +493,7 @@ pub mod tests {
             }
             let (pk, levels, cpk, commitments) = dealt_tree(&all_seeds, public_parameter, 16);
             let (cpk, c_e) = (&cpk[V * e as usize..V * (e as usize + 1)], commitments[e as usize]);
-            let root: Digest = pk[..N].try_into().unwrap();
+            let root: Digest = wots::pk_root(pk.as_slice().try_into().unwrap());
             let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
             let sign = async |cpk: &[ChainRow], c_e: &Digest| {
                 let sent = network.sent.load(Ordering::Relaxed);
@@ -537,7 +537,7 @@ pub mod tests {
         let outcomes = local_networks(2, async |network, all_seeds| {
             let (pk, levels, cpk, commitments) = dealt_tree(&all_seeds, public_parameter, 2);
             let operator = dealer::operator(&group, network.id, public_parameter, &all_seeds, &k_ij);
-            let root: Digest = pk[..N].try_into().unwrap();
+            let root: Digest = wots::pk_root(pk.as_slice().try_into().unwrap());
             let sign = async |c_e: &Digest| {
                 let mut channel = network.channel();
                 sign(

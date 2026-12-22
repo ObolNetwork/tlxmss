@@ -77,7 +77,7 @@ pub struct TlxmssDkgResult {
     pub status: u32,
     /// 1 if the key has a VRF tree, whose root is in `vrf_root`.
     pub has_vrf_root: u32,
-    /// The public key `root || P`, once done.
+    /// The public key `P || root`, once done.
     pub public_key: [u8; PUB_KEY_SIZE],
     pub vrf_root: [u8; lean_vrf::VRF_VALUE_LEN],
 }
@@ -1129,7 +1129,7 @@ mod tests {
         for (leaf, quorum) in [(1, [0, 1]), ((1 << 24) + 103, [1, 2]), (1 << 30, [0, 2])] {
             let message = [leaf as u8 ^ 0x5a; MESSAGE_LEN];
             let signature = sign(&signers, leaf, &message, &quorum);
-            assert_eq!(signature[..4], leaf.to_le_bytes());
+            assert_eq!(crate::wots::signature_leaf(&signature), Some(leaf));
             assert!(upstream_verify(&public_key, &message, &signature));
         }
         for gap in [4, (1 << 24) + 99, (1 << 24) + 104, (1 << 30) + 4] {
@@ -1416,7 +1416,7 @@ mod tests {
             TlxmssDkgSizes {
                 leaves: 16_952,
                 staged_tree_bytes: 82_389_660,
-                cache_bytes: 106 + 16 * 6 + 4_820 * 16_952,
+                cache_bytes: 113 + 16 * 6 + 4_820 * 16_952,
                 chain_batches: (80 * 16_952u64).div_ceil(128),
                 commitment_batches: 16_952u64.div_ceil(128),
             }

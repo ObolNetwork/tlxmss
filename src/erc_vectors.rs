@@ -354,10 +354,10 @@ fn root() -> PathBuf {
 /// ("Proposed: SSZ root of each cache"), cross-checked against an independent Python SSZ implementation that reads the file bytes alone.
 fn cache_root(shape: &str) -> [u8; 32] {
     let root = match shape {
-        "2-of-3" => "ca8934dc4a4cf9d6c7416164d62b70c108e342fab540476b9b3ecb7ff3fefb08",
-        "3-of-4" => "d55c7151f7aeeebc72b9fc2d5ee72de8e79c99949a07b796b58fc643aa8edb09",
-        "3-of-5" => "0e522258fad92143f2c22c67295aea709780dc63ce9cf8643247f5b81833c2c8",
-        "sparse-3-of-4" => "aaba2fd0df6e353a2d4fffededd84e5827cce0ef09e7cc78bea32847fc745278",
+        "2-of-3" => "017db32cf9b55ed13675d6ce5c62ec4ea01a508457218f657d797920669e7f1d",
+        "3-of-4" => "f966dfeb2aa3445e5093ba149a8fb208308b0ed60f9bd6bd07b0e79ec0b44c66",
+        "3-of-5" => "2338c4ac3d562ed5839fe0c9ba9e3e9148b0f54cf5b6eb57bff4c164ed9d759c",
+        "sparse-3-of-4" => "72a3b6eeec9667c93fd1e2bf7b2393802300b2d70e70fd221373d82c70825905",
         other => panic!("no vector {other}"),
     };
     hex::decode(root).unwrap().try_into().unwrap()

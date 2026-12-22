@@ -127,7 +127,7 @@ func requireSignedBy(t *testing.T, signers []*Signer, p Proposal, results []Resu
 
 	sig := results[nodes[0]].Signature
 	require.Len(t, sig, SignatureSize)
-	require.Equal(t, p.Leaf, binary.LittleEndian.Uint32(sig[:4]))
+	require.Equal(t, p.Leaf, binary.BigEndian.Uint32(sig[:4]))
 	require.True(t, Verify(signers[0].PublicKey, p.Root, sig[:]))
 	require.False(t, Verify(signers[0].PublicKey, [RootSize]byte{1}, sig[:]))
 }

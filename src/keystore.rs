@@ -77,7 +77,7 @@ pub struct Keystore {
     #[serde(default)]
     pub description: String,
     pub scheme: String,
-    /// The group public key `root || P` in hex, 40 bytes.
+    /// The group public key `P || root` in hex, 40 bytes.
     pub pubkey: String,
     /// No ERC-8517 path derives a key share, so it is empty.
     pub path: String,
@@ -379,7 +379,7 @@ impl Public {
             return Err("the share does not match the threshold, operators or index of the keystore".into());
         }
         if share.public_parameter != wots::pk_parameter(&self.pubkey) {
-            return Err("the public parameter of the share is not the second half of pubkey".into());
+            return Err("the public parameter of the share is not the first half of pubkey".into());
         }
         if share.term_seeds.len() as u64 != terms {
             return Err(format!(
@@ -804,7 +804,7 @@ mod tests {
 
     fn public() -> Public {
         Public {
-            pubkey: [[3; N], [7; N]].concat().try_into().unwrap(),
+            pubkey: wots::public_key(&[3; N], &[7; N]),
             threshold: 2,
             operators: 3,
             index: 1,
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(check(&|share| share.index = 2), shape);
         assert_eq!(
             check(&|share| share.public_parameter[0] ^= 1),
-            Some("the public parameter of the share is not the second half of pubkey".into())
+            Some("the public parameter of the share is not the first half of pubkey".into())
         );
         assert_eq!(
             check(&|share| share.term_seeds.push([1; 32])),

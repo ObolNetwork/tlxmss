@@ -3,16 +3,16 @@
 //!
 //! The file is the SSZ serialization of the container below, format v0: it changes without migration until a key runs
 //! on a public devnet, and is versioned from then on. `N = 20` and `V = 80` are the parameters of
-//! leanXMSS at leanVM bindings-v0.24.0-beta.1.
+//! leanXMSS at leanVM bindings-v0.26.0.
 //!
 //! ```text
 //! class Range(Container):           # 16 bytes
 //!     first: uint64                 # the first leaf of the range
 //!     last: uint64                  # its last leaf, inclusive
 //!
-//! class Header(Container):          # 98 + 16 r bytes for r ranges
+//! class Header(Container):          # 105 + 16 r bytes for r ranges
 //!     scheme: ByteList[32]          # b"leanxmss-threshold-prawns-v0", keystore::SCHEME
-//!     parameter_set: ByteList[32]   # b"leanXMSS:h32w4T160", the signed context of leanXMSS
+//!     parameter_set: ByteList[32]   # b"leanXMSS:160-v1:h32w4T160", wots::PARAMETER_SET
 //!     ranges: List[Range, 16]       # the leaves of the key, canonical (ranges::Ranges)
 //!     public_parameter: Bytes20     # P
 //!     root: Bytes20                 # the Merkle root of the tree
@@ -32,19 +32,19 @@
 //!
 //! ```text
 //! 0        uint32 8                 offset of the header
-//! 4        uint32 106 + 16 r        offset of the keys
+//! 4        uint32 113 + 16 r        offset of the keys
 //! 8        uint32 52                offset of the scheme, from the start of the header
 //! 12       uint32 80                offset of the parameter set
-//! 16       uint32 98                offset of the ranges
+//! 16       uint32 105               offset of the ranges
 //! 20       Bytes20                  P
 //! 40       Bytes20                  root
 //! 60       28 bytes                 the scheme
-//! 88       18 bytes                 the parameter set
-//! 106      r × (uint64, uint64)     the ranges
-//! 106+16r  n × Key                  the keys, n the count of leaves of the ranges
+//! 88       25 bytes                 the parameter set
+//! 113      r × (uint64, uint64)     the ranges
+//! 113+16r  n × Key                  the keys, n the count of leaves of the ranges
 //! ```
 //!
-//! The key of leaf `e` is at byte `106 + 16 r + 4820 · offset(e)`, with `offset(e)` its row among the leaves of the
+//! The key of leaf `e` is at byte `113 + 16 r + 4820 · offset(e)`, with `offset(e)` its row among the leaves of the
 //! ranges ([`Ranges::offset`]). The file leaves out the Merkle levels: [`Cache::open`] rebuilds them from the chain ends
 //! `y_3` with [`wots::Levels`] and checks the root against the public key.
 //!
@@ -525,10 +525,10 @@ impl Cache {
             return Err(format!("the cache of {keys} keys is not complete"));
         }
         if public_parameter != wots::pk_parameter(public_key) {
-            return Err("the public parameter of the cache is not the second half of pubkey".into());
+            return Err("the public parameter of the cache is not the first half of pubkey".into());
         }
         if header.root != wots::pk_root(public_key) {
-            return Err("the root of the cache is not the first half of pubkey".into());
+            return Err("the root of the cache is not the second half of pubkey".into());
         }
         let leaf_indices: Vec<u32> = header.ranges.leaves().collect();
         let mut leaves = Vec::with_capacity(keys);
@@ -851,8 +851,8 @@ pub mod tests {
         assert_eq!(hex::encode(key_hash_tree_root(&rows, &commitment)), KEY_ROOT);
     }
 
-    const HEADER_BYTES: &str = "340000005000000062000000111111111111111111111111111111111111111122222222222222222222222222222222222222226c65616e786d73732d7468726573686f6c642d707261776e732d76306c65616e584d53533a6833327734543136300000000000000000070000000000000064000001000000006b00000100000000";
-    const HEADER_ROOT: &str = "d820311fa1191a3bea68c933272cf5dc758a67fbbc32100874d1da143243c9bf";
+    const HEADER_BYTES: &str = "340000005000000069000000111111111111111111111111111111111111111122222222222222222222222222222222222222226c65616e786d73732d7468726573686f6c642d707261776e732d76306c65616e584d53533a3136302d76313a6833327734543136300000000000000000070000000000000064000001000000006b00000100000000";
+    const HEADER_ROOT: &str = "1da7b31adddac67f9d163fecd55afbe286592902984e27f6d29698b42ec9b781";
     const KEY_ROOT: &str = "6cd271a22345d0b19b24b96381f9297e98689e5ff5c214cd12cfa8de0db11355";
 
     /// The ranges of the dealt keys of `exported`: three ranges of 8 leaves, aligned or not, far apart.
@@ -890,7 +890,7 @@ pub mod tests {
             let pk: PublicKey = store::read_pk(&dirs[0]).try_into().unwrap();
             let r = ranges.as_slice().len();
             let size = keys_start(r) + ranges.count() as usize * KEY_SIZE;
-            assert_eq!(keys_start(r), 106 + 16 * r);
+            assert_eq!(keys_start(r), 113 + 16 * r);
             assert_eq!((fs::metadata(path).unwrap().len(), id.size), (size as u64, size as u64));
             let sha: [u8; 32] = Sha256::digest(fs::read(path).unwrap()).into();
             assert_eq!(id.sha256, sha);
@@ -1047,11 +1047,11 @@ pub mod tests {
         // P and the root of the header against pubkey.
         assert_eq!(
             changed(8 + 12 + 1).1,
-            Some("the public parameter of the cache is not the second half of pubkey".into())
+            Some("the public parameter of the cache is not the first half of pubkey".into())
         );
         assert_eq!(
             changed(8 + 12 + N + 1).1,
-            Some("the root of the cache is not the first half of pubkey".into())
+            Some("the root of the cache is not the second half of pubkey".into())
         );
         // A byte of a masked row, of a chain end and of a commitment of the key of row 5. With the SHA-256 of the
         // changed file, a changed chain end still fails the root, while the other rows and the commitment only fail a
@@ -1063,7 +1063,7 @@ pub mod tests {
         assert_eq!(changed(key + ROW_SIZE * V + 2), (sha_error.clone(), None));
         // The cache of another key over the same leaves, even with its own SHA-256 and size.
         let (other, other_id) = &caches[1];
-        let another = Some("the public parameter of the cache is not the second half of pubkey".to_string());
+        let another = Some("the public parameter of the cache is not the first half of pubkey".to_string());
         assert_eq!(Cache::open(other, &pk, other_id, &ranges).err(), another);
         assert!(Cache::open(path, &pk, id, &ranges).is_ok());
     }

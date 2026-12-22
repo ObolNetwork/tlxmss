@@ -1,25 +1,28 @@
 # File formats, v0
 
 tlxmss writes four kinds of files, and moves leaf records as EIP-8559 files ([below](#interchange-eip-8559)). Each
-of the four has one format, **v0**, for leanXMSS at leanVM `bindings-v0.24.0-beta.1`
-(bf2fbc09: `N = 20`, `V = 80`, 40-byte public key and message, 2,264-byte signature). leanVM 0.24 does not
-interoperate with 0.23, and nothing written for 0.23 loads. The formats change without migration
-until a key runs on a public devnet; from then on they will be versioned. No reader of an earlier format is kept.
+of the four has one format, **v0**, for leanXMSS at leanVM `bindings-v0.26.0`
+(5693a0f: `N = 20`, `V = 80`, 40-byte public key and message, 2,264-byte signature), which follows the
+ethereum/lean-xmss spec at `627950c` and `3b90ffe`. Its keys and signatures do not interoperate with leanVM 0.24 or
+earlier: the public key's halves swap, the leaf index is big-endian and the signed context changed. Nothing written
+for 0.24 loads (the cache's `parameter_set` differs); a devnet on the old format uses an older tlxmss commit. The
+formats change without migration until a key runs on a public devnet; from then on they will be versioned. No reader
+of an earlier format is kept.
 
 All integers are little-endian unless marked otherwise. `N = 20`, `V = 80`, `r` is the count of ranges of the key and
 `n` the count of its leaves.
 
-A signature is leanVM's `LeanXmssSignature::to_bytes`: the leaf index as 4 bytes **little-endian**, the 20-byte
-randomizer, the 80 chain values and the 32 path nodes (2,264 bytes), as the `pq-orbit` `XMSSSignature` has it. The
-message digest inside leanXMSS hashes the leaf index big-endian, which does not change the encoding. An EIP-8483
-proof of possession for sys-asm#62 (31048c87) is not these bytes: its contract reads the 4-byte prefix big-endian and
-passes the 2,260 bytes after it, with the leaf index as a `uint32`, to the lean-xmss verifier
-`verify(bytes20 root, bytes20 P, uint32 e, bytes32 m0, bytes8 m1, bytes sig)`. So a proof is `BE32(e) ‖ signature[4..]`,
-and its message is `m0 ‖ m1` with `m0 = keccak256(keccak256("leanXMSS registration proof of possession v1") ‖
-uint256(chain_id) ‖ bls_pubkey ‖ xmss_pubkey)` and `m1` eight zero bytes. *Superseded upstream:* lean-xmss #50 put the
-little-endian leaf index back inside the signature, and sys-asm#62 at bc5fa024 verifies with
-`verify(bytes20, bytes20, bytes32, bytes8, bytes)`, taking the 2,264-byte signature as produced. `demo/prereg.py` still
-writes the 31048c87 encoding until it is updated.
+A public key is `P ‖ root` (20 + 20 bytes), leanVM's `LeanXmssPublicKey::to_bytes` and the lean-xmss spec's order.
+A signature is leanVM's `LeanXmssSignature::to_bytes`: the leaf index as 4 bytes **big-endian**, the 20-byte
+randomizer, the 80 chain values and the 32 path nodes (2,264 bytes). The message digest hashes the framed context
+`leanXMSS:160-v1` ‖ `0^3` (18 bytes). These are the bytes of the standalone verifier of ethereum/lean-xmss
+(`verify(bytes pk, bytes message, bytes sig)`, selector `0xde8f50a1`, 2,596 bytes of canonical calldata), which the
+EIP-8483 registration contracts of ethereum/sys-asm#62 (merged at f5e68060) call. An EIP-8483 registration is
+`bls_pubkey (48) ‖ xmss_pubkey (40) ‖ vrf_root (40) ‖ sweep_threshold (2, little-endian) ‖ signature (2,264)`, 2,394
+bytes; its proof of possession signs `m0 ‖ 0^8` with `m0 = keccak256(keccak256("leanXMSS registration proof of
+possession v1") ‖ uint256(chain_id) ‖ bls_pubkey ‖ xmss_pubkey)`. The EIP-8394 deposit binding of ethereum/EIPs#12968
+(an open draft) signs `keccak256(keccak256("PQ validator deposit v1") ‖ uint256(chain_id) ‖ contract ‖ xmss_pubkey ‖
+vrf_root ‖ withdrawal_credentials ‖ sweep_threshold (8, little-endian gwei)) ‖ 0^8`. `demo/prereg.py` writes both.
 
 ## Keystore (JSON)
 
@@ -32,7 +35,7 @@ version 5 ([`src/keystore.rs`](../src/keystore.rs)). Test vectors are in [`vecto
 | `crypto` | ERC-8519: `kdf` (`scrypt`, or `pbkdf2` with `hmac-sha256`; `dklen` 64), `cipher` (`aes-256-ctr` under `dk[0..32]`), `checksum` (`SHA256(dk[32..64] ‖ ciphertext)`) |
 | `description` | free text |
 | `scheme` | `"leanxmss-threshold-prawns-v0"`; any other scheme is refused |
-| `pubkey` | hex of the group public key `root ‖ P`, 40 bytes |
+| `pubkey` | hex of the group public key `P ‖ root`, 40 bytes |
 | `path` | `""` |
 | `uuid` | a random UUID v4 |
 | `version` | `5`, the ERC-8519 version |
@@ -102,7 +105,7 @@ The SSZ serialization of `Cache` ([`src/cache.rs`](../src/cache.rs) has the byte
 class Range(Container):  first: uint64, last: uint64
 class Header(Container):
     scheme: ByteList[32]          # b"leanxmss-threshold-prawns-v0"
-    parameter_set: ByteList[32]   # b"leanXMSS:h32w4T160", leanXMSS's signed context (it names neither n nor v)
+    parameter_set: ByteList[32]   # b"leanXMSS:160-v1:h32w4T160": the spec's context, then h, w and T
     ranges: List[Range, 16]
     public_parameter: Bytes20     # P
     root: Bytes20
@@ -110,11 +113,11 @@ class Key(Container):             # 4,820 bytes
     rows: Vector[Vector[Bytes20, 3], 80]  # per chain y_1 ^ F(X_1), y_2 ^ F(X_2), y_3
     commitment: Bytes20           # c_e = Th(P, ADRSc(17, e, 0, 0), F(A_rnd(e)))
 class Cache(Container):
-    header: Header                # 98 + 16 r bytes
+    header: Header                # 105 + 16 r bytes
     keys: List[Key, 2^31]         # range by range, in leaf order; the ERC writes the limit 2^32
 ```
 
-The keys start at byte `106 + 16 r`; the key of leaf `e` is at `106 + 16 r + 4820 · offset(e)`. This is the ERC's
+The keys start at byte `113 + 16 r`; the key of leaf `e` is at `113 + 16 r + 4820 · offset(e)`. This is the ERC's
 `Cache` (`LeafRange`, `CacheHeader` and `CacheLeaf` there). A load runs step 4 above. All operators write the same
 bytes.
 
