@@ -64,8 +64,9 @@ extern "C" {
  *              records of this share that exist, makes the missing ones, and marks every partition that is not
  *              exhausted pending, durably, before it returns. A pending partition refuses round 1 and round 2
  *              (TLXMSS_REFUSED) until tlxmss_signer_raise_floor installs its fence: for the attestation partition the
- *              leaf of the startup epoch + 2, for a counter partition its accepted recovery cursor, which may be its
- *              exclusive end (the partition is then exhausted). A damaged or foreign record is refused here too: move
+ *              leaf of epoch F = C + k + 1, C the epoch of the first trusted upper bound on the time at boot and k
+ *              the epochs of lookahead (C + 3 at k = 1; the caller computes it), for a counter partition its accepted
+ *              recovery cursor, which may be its exclusive end (the partition is then exhausted). A damaged or foreign record is refused here too: move
  *              it aside.
  * The partitions of the records are the ranges of the key split at the regions of the layouts (the one-offs, the
  * attestation region, each counter class: tlxmss_signer_partitions), whatever the canonical ranges merge.
@@ -110,7 +111,13 @@ typedef struct TlxmssPin {
     uint32_t operators;
     const TlxmssRange *ranges;
     size_t range_count;
+    uint32_t origin; /* who made the key, as the lock records it: TLXMSS_ORIGIN_DKG (0) or TLXMSS_ORIGIN_DEALER */
 } TlxmssPin;
+
+/* The origin of a key. A keystore of a dealer (keystore field "origin": "dealer") opens only under a pin of
+ * TLXMSS_ORIGIN_DEALER, and a key ceremony's only under TLXMSS_ORIGIN_DKG; the unpinned opens expect a key ceremony's. */
+#define TLXMSS_ORIGIN_DKG 0
+#define TLXMSS_ORIGIN_DEALER 1
 
 /* Opens a key share without a pin: for ceremony tooling that checks its own output before a lock exists. A validator
  * client imports with tlxmss_signer_open_pinned. `mode` is a TLXMSS_OPEN_*. */
@@ -457,6 +464,50 @@ int tlxmss_dkg_export_layout(const char *dir, const uint8_t *password, size_t pa
  * exist; TLXMSS_ERASURE with every failure (files that may still hold secrets) otherwise; TLXMSS_INVALID, touching
  * nothing, for a directory that holds anything a ceremony does not write. Safe to call again. */
 int tlxmss_dkg_cleanup_staging(const char *staging_dir, char *err, size_t err_len);
+
+/*
+ * A trusted dealer (src/dealer.rs, src/ffi/deal.rs): one call makes one validator key alone and writes, for each
+ * operator, the artifacts of a key ceremony and its export (the keystore, encrypted under the operator's password,
+ * and the cache, the same bytes at every operator), plus the provisioned leaf records ("one_off_records/"), the round-1
+ * values rho of the layout's one-off region ("one_off_rho.json", {"0x<pubkey>": {"<leaf>": "0x<rho>"}}, each checked
+ * against its commitment) and a public manifest ("deal.json"). The keystores carry "origin": "dealer": open them
+ * only with TLXMSS_ORIGIN_DEALER in the pin. A dealer sees every secret and can sign alone for as long as it keeps
+ * them: use it for disposable keys, or where the dealer is trusted. The seed comes from the operating system and is
+ * zeroized; nothing secret but the keystores is written.
+ */
+typedef struct TlxmssDealSpec {
+    uint32_t threshold;
+    uint32_t operators;
+    const TlxmssRange *ranges; /* the leaves, as for tlxmss_dkg_new_ranges */
+    size_t range_count;
+    const char *layout;        /* the keystores' layout, e.g. "orbit-v0", or null for none */
+    uint64_t anchor_epoch;     /* the layout's parameters for the manifest, if lifetime_epochs is not 0 */
+    uint64_t start_epoch;
+    uint64_t lifetime_epochs;
+    const char *role;          /* "core" or "orbit" for orbit-v0, or null */
+    uint32_t has_vrf;          /* 1 for a VRF tree over vrf_first_slot..=vrf_last_slot, 0 for none */
+    uint32_t vrf_first_slot;
+    uint32_t vrf_last_slot;
+    uint32_t kdf;              /* TLXMSS_KDF_*, with kdf_param (0 for the default) */
+    uint32_t kdf_param;
+} TlxmssDealSpec;
+
+typedef struct TlxmssDealResult {
+    uint8_t public_key[TLXMSS_PUBLIC_KEY_SIZE];
+    uint8_t cache_sha256[32];
+    uint8_t cache_root[TLXMSS_CACHE_ROOT_SIZE];
+    uint64_t cache_size;
+    uint32_t has_vrf_root;
+    uint8_t vrf_root[TLXMSS_VRF_ROOT_SIZE];
+    uint8_t deal_id[16];
+    uint32_t one_off_leaves; /* the one-off leaves whose rho the dealer wrote */
+} TlxmssDealResult;
+
+/* Deals one key to `count` operators: output_dirs[i] (new or empty) gets operator i's files, its keystore under the
+ * password (passwords[i], password_lens[i] bytes, UTF-8). TLXMSS_INVALID for a bad argument, TLXMSS_FAILED if the deal
+ * refuses (shape, layout, output directory) or a write fails; a failed deal can leave files behind. */
+int tlxmss_deal(const TlxmssDealSpec *spec, const char *const *output_dirs, const uint8_t *const *passwords,
+                const size_t *password_lens, size_t count, TlxmssDealResult *result, char *err, size_t err_len);
 
 #ifdef __cplusplus
 }

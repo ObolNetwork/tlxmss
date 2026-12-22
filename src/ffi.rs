@@ -22,8 +22,10 @@ use std::sync::{PoisonError, RwLock};
 
 use crate::steps::{Combiner, Mode, Pin, Public, Signer, StepError};
 
+pub mod deal;
 pub mod dkg;
 use crate::guard;
+use crate::keystore::Origin;
 use crate::ranges::Ranges;
 use crate::steps::ROUND1_CONTEXT_LEN;
 use crate::wots::{self, Digest, MESSAGE_LEN, N, PUB_KEY_SIZE};
@@ -285,6 +287,25 @@ pub struct TlxmssPin {
     pub operators: u32,
     pub ranges: *const TlxmssRange,
     pub range_count: usize,
+    /// Who made the key, as the lock records it: [`ORIGIN_DKG`] (0, the default of a zeroed field) or
+    /// [`ORIGIN_DEALER`].
+    pub origin: u32,
+}
+
+/// [`TlxmssPin::origin`] of a key from the key ceremony.
+pub const ORIGIN_DKG: u32 = 0;
+/// [`TlxmssPin::origin`] of a key from a trusted dealer ([`crate::dealer`]).
+pub const ORIGIN_DEALER: u32 = 1;
+
+/// The [`Origin`] of a C origin.
+fn origin(origin: u32) -> Result<Origin, Error> {
+    match origin {
+        ORIGIN_DKG => Ok(Origin::Ceremony),
+        ORIGIN_DEALER => Ok(Origin::Dealer),
+        other => Err(invalid(&format!(
+            "the origin {other} is not TLXMSS_ORIGIN_DKG or TLXMSS_ORIGIN_DEALER"
+        ))),
+    }
 }
 
 /// The [`Pin`] of a non-null [`TlxmssPin`].
@@ -306,6 +327,7 @@ unsafe fn pin(pin: *const TlxmssPin) -> Result<Pin, Error> {
         threshold: pin.threshold as usize,
         operators: pin.operators as usize,
         ranges,
+        origin: origin(pin.origin)?,
     })
 }
 
@@ -1081,6 +1103,8 @@ mod tests {
             ("TLXMSS_CACHE_ROOT_SIZE", 32),
             ("TLXMSS_PROOF_FIXED", crate::cache::PROOF_FIXED),
             ("TLXMSS_PROOF_MAX", PROOF_MAX),
+            ("TLXMSS_ORIGIN_DKG", ORIGIN_DKG as usize),
+            ("TLXMSS_ORIGIN_DEALER", ORIGIN_DEALER as usize),
         ];
         for (name, value) in expected {
             assert_eq!(define(name), value, "{name}");
@@ -1116,6 +1140,7 @@ mod tests {
             operators: 4,
             ranges: ranges.as_ptr(),
             range_count: 1,
+            origin: ORIGIN_DKG,
         };
         let (ks, cache_c) = (c(keystore.to_str().unwrap()), c(cache.to_str().unwrap()));
         let open = |records: &str, proved: bool| {
@@ -1353,6 +1378,7 @@ mod tests {
             operators: 4,
             ranges: held_ranges.as_ptr(),
             range_count: 1,
+            origin: ORIGIN_DKG,
         };
         let mut combiners = vec![];
         for (k, crypto) in [None, Some("garbage".into())].into_iter().enumerate() {
@@ -1843,6 +1869,7 @@ mod tests {
             operators: 4,
             ranges: held_ranges.as_ptr(),
             range_count: 1,
+            origin: ORIGIN_DKG,
         };
         let (public, cache) = (c(keystore.to_str().unwrap()), c(cache.to_str().unwrap()));
         let mut combiner = ptr::null_mut();
