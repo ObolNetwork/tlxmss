@@ -29,7 +29,7 @@
 //! written; the derived seeds, pair keys and VRF seed are zeroized too, best effort (a copy on the stack is not
 //! reached). Nothing else secret is written, and no plaintext share is staged: the public tree is staged in a
 //! temporary directory beside the outputs and removed. A test build, or the Cargo feature `dealer-test-seed`, adds
-//! [`deal_key_seeded`], which takes the seed: deterministic keys for tests only.
+//! `deal_key_seeded`, which takes the seed: deterministic keys for tests only.
 
 use std::array::from_fn;
 use std::fs::{self, DirBuilder, OpenOptions};
