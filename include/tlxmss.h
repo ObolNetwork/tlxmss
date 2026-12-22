@@ -64,10 +64,10 @@ extern "C" {
  *              records of this share that exist, makes the missing ones, and marks every partition that is not
  *              exhausted pending, durably, before it returns. A pending partition refuses round 1 and round 2
  *              (TLXMSS_REFUSED) until tlxmss_signer_raise_floor installs its fence: for the attestation partition the
- *              leaf of epoch F = C + k + 1, C the epoch of the first trusted upper bound on the time at boot and k
- *              the epochs of lookahead (C + 3 at k = 1; the caller computes it), for a counter partition its accepted
- *              recovery cursor, which may be its exclusive end (the partition is then exhausted). A damaged or foreign record is refused here too: move
- *              it aside.
+ *              leaf of epoch F = U + k + 1, U the epoch of the first trusted upper bound on the time at boot and k
+ *              the epochs of lookahead: C + 3 for the boot epoch C at k = 1 (U = C + 1). The caller computes it. For a
+ *              counter partition the fence is its accepted recovery cursor, which may be its exclusive end (the
+ *              partition is then exhausted). A damaged or foreign record is refused here too: move it aside.
  * The partitions of the records are the ranges of the key split at the regions of the layouts (the one-offs, the
  * attestation region, each counter class: tlxmss_signer_partitions), whatever the canonical ranges merge.
  * A byte-identical restore of old records cannot be told from current ones by the files alone: any restore of the
