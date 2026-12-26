@@ -4,16 +4,19 @@
 //! - `pp` is the public parameter `P`, and `e` is the leaf index of a one-time key.
 //! - [`Levels`] builds a tree of the keys of a few ranges of leaves only, with a public surrogate node beside each node
 //!   whose sibling subtree has no key; `levels` is its prefix `0..2^k`. `doc/dkg.md`, Section 3.1, describes this
-//!   addition. leanVM has its own pruned keys, whose `P` and surrogates derive from the secret seed; a threshold key
-//!   has no such seed, so its surrogates are hashes of `P` alone. Only `lean_xmss::verify` under `root || P` has to
-//!   accept the signatures.
+//!   addition. leanVM's pruned key (`keygen S b` of the lean-xmss spec at `3b90ffe`) covers only the leaves `0..2^b`,
+//!   and its surrogates derive from the secret seed; a threshold key covers any ranges and has no such seed, so its
+//!   surrogates are hashes of `P` alone. Only `lean_xmss::verify` under `P || root` has to accept the signatures.
+//! - The bytes are those of the lean-xmss spec at `627950c`, which leanVM follows from bindings-v0.25.0: the public key
+//!   `P || root` ([`public_key`]), the signature's leaf index big-endian ([`signature`]) and the signed context
+//!   `leanXMSS:160-v1` and 3 zero bytes.
 //! - The randomizer search of `wots_sign` takes a value of the threshold PRF that a quorum opens, in place of `SK.prf`.
 //! - Every hash of this crate that `Th` keys by an address uses an address type of its own, [`ADRS_SURROGATE`] to
 //!   [`ADRS_PRF_RANDOMIZER`], which neither leanXMSS (0, 1, 2, 5, 8, 9) nor leanSPHINCS (3, 4, 6, 7, 8) uses. A test
 //!   checks this.
 //!
 //! [EIP-8450]: https://eips.ethereum.org/EIPS/eip-8450
-//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss
 
 use std::array::from_fn;
 
@@ -56,32 +59,46 @@ pub const ADRS_PRF_CHAIN: u8 = 19;
 /// randomizer of key `e`. It is an input of `F`, never of `Th`.
 pub const ADRS_PRF_RANDOMIZER: u8 = 20;
 
-/// The leanXMSS parameter set of this crate, which the cache header names: `n`, `h`, `w`, `v` and `T` of the signed
-/// context of leanVM.
-pub const PARAMETER_SET: &[u8] = &::lean_xmss::internals::CONTEXT;
+/// The leanXMSS parameter set of this crate, which the cache header names: the signed context of the lean-xmss spec
+/// (`leanXMSS:160-v1`, without its padding) and `h`, `w` and `T`. It is not the context of leanVM before
+/// bindings-v0.25.0 (`leanXMSS:h32w4T160`), so a cache of that format, whose keys sign in another format, is refused.
+pub const PARAMETER_SET: &[u8] = b"leanXMSS:160-v1:h32w4T160";
+const _: () = assert!(::lean_xmss::internals::CONTEXT.len() == 18 && PARAMETER_SET.len() <= 32);
 
 /// An input of the threshold PRF: a compressed address of one of this crate's types.
 pub type PrfInput = Adrs;
 
-/// A public key `root || P`, as leanVM encodes it.
+/// A public key `P || root`, as leanVM and the lean-xmss spec encode it.
 pub type PublicKey = [u8; PUB_KEY_SIZE];
 
-/// The Merkle root of a public key.
+/// The Merkle root of a public key, its second half.
 pub fn pk_root(public_key: &PublicKey) -> Digest {
-    public_key[..N].try_into().unwrap()
-}
-
-/// The public parameter `P` of a public key.
-pub fn pk_parameter(public_key: &PublicKey) -> Digest {
     public_key[N..].try_into().unwrap()
 }
 
-/// The public key `root || P`.
+/// The public parameter `P` of a public key, its first half.
+pub fn pk_parameter(public_key: &PublicKey) -> Digest {
+    public_key[..N].try_into().unwrap()
+}
+
+/// The public key `P || root`.
 pub fn public_key(root: &Digest, public_parameter: &Digest) -> PublicKey {
     let mut out = [0; PUB_KEY_SIZE];
-    out[..N].copy_from_slice(root);
-    out[N..].copy_from_slice(public_parameter);
+    out[..N].copy_from_slice(public_parameter);
+    out[N..].copy_from_slice(root);
     out
+}
+const _: () = assert!(PUB_KEY_SIZE == 2 * N);
+
+/// The full signature of key `e`: its leaf index, 4 bytes big-endian, then the randomizer and the chain values
+/// (`wots`), then the path.
+pub fn signature(e: u32, wots: &[u8], path: &[u8]) -> Vec<u8> {
+    [&e.to_be_bytes()[..], wots, path].concat()
+}
+
+/// The leaf index of a signature, its first 4 bytes, big-endian; none for a signature of fewer bytes.
+pub fn signature_leaf(signature: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(signature.get(..4)?.try_into().unwrap()))
 }
 
 pub fn xor(a: Digest, b: Digest) -> Digest {
@@ -132,9 +149,10 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
 /// - leanVM reads SHAKE256 of `P`, the address and the secret seed, which no operator holds. This function hashes no
 ///   secret.
 /// - leanVM uses the address type 8. This function uses [`ADRS_SURROGATE`].
-/// - leanVM keeps one range of leaves. [`Levels`] keeps the ranges of the key, up to `ranges::MAX_RANGES`.
+/// - leanVM keeps the prefix `0..2^b` of a key pruned at `b`. [`Levels`] keeps the ranges of the key, up to
+///   `ranges::MAX_RANGES`.
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss/src/tree.rs
 pub fn surrogate(pp: &Digest, level: usize, j: u32) -> Digest {
     th(pp, &adrs(ADRS_SURROGATE, 0, level as u32, j), &[])
 }
@@ -152,7 +170,7 @@ pub fn levels(pp: &Digest, leaves: Vec<Digest>) -> Vec<Vec<Digest>> {
 /// The authentication path of key `k` in the levels of a prefix, as [`levels`] gives them: the sibling at each level
 /// from the leaf up. It follows `Tree::path` of [`tree.rs`].
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss/src/tree.rs
 pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
     (0..LOG_LIFETIME)
         .flat_map(|level| levels[level][(k >> level) ^ 1])
@@ -167,7 +185,7 @@ pub fn path(levels: &[Vec<Digest>], k: usize) -> Vec<u8> {
 ///   the edge of a range that does not start or end on an even leaf.
 /// - For the prefix of `2^k` leaves, the levels are those of the first keys: `nodes[l]` is the dense level `0..`.
 ///
-/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/tree.rs
+/// [`tree.rs`]: https://github.com/leanEthereum/leanVM/blob/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss/src/tree.rs
 pub struct Levels {
     pub nodes: Vec<Vec<Digest>>,
     pub spans: Spans,
@@ -235,7 +253,7 @@ pub const GRIND_VERSION: u32 = 0;
 /// randomizer and the position of each chain. It is a function of `secret`, `P`, the root, `e` and `message` alone, so
 /// each signer finds the same randomizer. The digest it grinds is leanVM's, `H(R | P | root | FRAME | M | BE32(e))`.
 ///
-/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/wots.rs
+/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss/src/wots.rs
 pub fn grind(
     pp: &Digest,
     root: &Digest,
@@ -264,7 +282,7 @@ const _: () = assert!(PREFIX_LEN + N + MESSAGE_LEN == 102);
 /// This function follows `wots_sign` of [`wots.rs`]. It gives the randomizer and the chain values, the bytes of a
 /// signature between the leaf index and the path.
 ///
-/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss/src/wots.rs
+/// [`wots.rs`]: https://github.com/leanEthereum/leanVM/blob/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss/src/wots.rs
 pub async fn wots_sign(
     pp: &Digest,
     root: &Digest,
@@ -289,12 +307,6 @@ pub mod tests {
 
     use crate::ranges::{self, Ranges};
     use crate::wots::*;
-
-    /// The full signature bytes in the layout of leanVM: the leaf index, then the randomizer and the chain values, then
-    /// the path.
-    pub fn signature(e: u32, wots: &[u8], path: &[u8]) -> Vec<u8> {
-        [&e.to_le_bytes()[..], wots, path].concat()
-    }
 
     /// The address types of this crate are none of the types of leanXMSS and leanSPHINCS at the pinned revision, and
     /// distinct.
@@ -440,8 +452,50 @@ pub mod tests {
         assert_eq!(roots.len(), 3);
     }
 
+    /// The valid vectors of ethereum/lean-xmss at `3b90ffe` that its EVM verifier's tests accept, at leaf indices `0`,
+    /// `0x2a5`, `0xffffffff`, `0xfffffd59` and `0x04030201`.
+    const LEAN_XMSS_VECTORS: &str = include_str!("../vectors/lean-xmss/3b90ffe.json");
+
+    /// [`verify`] accepts the spec's own vectors, reads their leaf index big-endian, and refuses them under a flipped
+    /// bit, the halves of the public key swapped and the leaf index's bytes reversed.
+    #[test]
+    fn verify_accepts_the_vectors_of_lean_xmss_and_refuses_their_variants() {
+        let vectors: serde_json::Value = serde_json::from_str(LEAN_XMSS_VECTORS).unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 6);
+        let flip = |bytes: &[u8], at: usize| {
+            let mut out = bytes.to_vec();
+            out[at] ^= 1;
+            out
+        };
+        for case in cases {
+            let field = |name: &str| hex::decode(case[name].as_str().unwrap()).unwrap();
+            let (pk, message, signature) = (field("pubkey"), field("message"), field("signature"));
+            let name = case["name"].as_str().unwrap();
+            assert!(verify(&pk, &message, &signature), "{name}");
+            let leaf =
+                ::lean_xmss::LeanXmssSignature::from_bytes(signature.as_slice().try_into().unwrap()).leaf_index();
+            assert_eq!(signature_leaf(&signature), Some(leaf), "{name}");
+            let pk: PublicKey = pk.try_into().unwrap();
+            assert_eq!(public_key(&pk_root(&pk), &pk_parameter(&pk)), pk, "{name}");
+            let swapped = public_key(&pk_parameter(&pk), &pk_root(&pk));
+            assert!(!verify(&swapped, &message, &signature), "{name}");
+            let mut reversed = signature.clone();
+            reversed[..4].reverse();
+            if reversed != signature {
+                assert!(!verify(&pk, &message, &reversed), "{name}");
+            }
+            for at in [0, 3, 4, 4 + RANDOMIZER_LEN, SIG_SIZE - 1] {
+                assert!(!verify(&pk, &message, &flip(&signature, at)), "{name} at {at}");
+            }
+            assert!(!verify(&flip(&pk, 0), &message, &signature), "{name}");
+            assert!(!verify(&flip(&pk, N), &message, &signature), "{name}");
+            assert!(!verify(&pk, &flip(&message, 0), &signature), "{name}");
+        }
+    }
+
     /// A one-time signature of a key in the clear, with the path of a tree of 4 keys, passes the leanVM verifier under
-    /// `root || P` at 2,264 bytes, and fails for another message, and the digits that `grind` gives are the codeword of
+    /// `P || root` at 2,264 bytes, and fails for another message, and the digits that `grind` gives are the codeword of
     /// leanVM's digest.
     #[tokio::test]
     async fn a_signature_of_a_tree_of_the_first_keys_passes_the_upstream_verifier() {
@@ -451,7 +505,7 @@ pub mod tests {
         let leaves: Vec<Digest> = (0..4).map(|e| wots_pk(&pp, e, &ends(e))).collect();
         let levels = levels(&pp, leaves);
         let root = levels[LOG_LIFETIME][0];
-        let pk = [root, pp].concat();
+        let pk = public_key(&root, &pp);
         for (e, message) in [(0, [3; MESSAGE_LEN]), (3, [4; MESSAGE_LEN])] {
             let (randomizer, digits) = grind(&pp, &root, &[7; N], e, &message).unwrap();
             let x = codeword(&message_digest(&randomizer, &pp, &root, e, &message)).unwrap();

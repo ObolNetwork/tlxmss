@@ -2,22 +2,29 @@
 """Pre-registration demo: a dealerless 2-of-3 DKG, then the cluster signs a DV's one-off messages.
 
 Leaf layout (the one-offs of gasper-v0, src/layout.rs):
-  leaf 0          EIP-8483 proof of possession (consensus-specs PR #5941), fixed; also emits the calldata
-  leaf 1          the validator preregistration (EIP-8205), fixed, signed once
+  leaf 0          EIP-8483 proof of possession, fixed; emits the registration calldata of the merged
+                  ethereum/sys-asm#62 (f5e68060) and the call of the standalone leanXMSS verifier
+  leaf 1          the deposit binding of EIP-8394 as ethereum/EIPs#12968 revises it (d5a394b6, an open draft),
+                  fixed, signed once; emits the deposit, preregister and finalize calldata
   leaf 2          the pre-signed voluntary exit, fixed, one canonical message
-  leaves 3..      spare one-offs, for an explicit re-bind of the preregistration only
+  leaves 3..      spare one-offs, for an explicit re-bind of the deposit binding only
+
+The key is leanXMSS at leanVM bindings-v0.26.0, the format of ethereum/lean-xmss 627950c / 3b90ffe: the public key is
+P || root, the signature's leaf index is big-endian, and the signed context is "leanXMSS:160-v1" and 3 zero bytes.
 
 leanXMSS signs 40 bytes: each 32-byte signing root is padded with 8 zero bytes, as compute_signing_root of the pq
 branch does (pq-orbit eda0e51e).
 
-Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::verify`) and, if importable, with
-py-lean-pq's `xmss_verify`.
+Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::verify`), with py-lean-pq's
+`xmss_verify` if it is importable, and with `verify` of ethereum/lean-xmss's evm/xmss.py if --lean-xmss names a
+checkout.
 
-The signing roots follow the `pq` branch where it defines them. Two are PROVISIONAL because the spec does not define
-them yet: the proof-of-possession message (a TODO in pq/fork.md) and the exit message (the exit system contract's EIP
-is still "EIPXXXX"). Both are built the same way as the others, under DEMO domains.
+The exit message is PROVISIONAL: the exit system contract's EIP is still "EIPXXXX", so it is built under the phase0
+exit domain at the genesis fork version. The deposit binding is provisional with EIPs#12968, and its contract address
+is a DEMO placeholder: a binding signed against a placeholder is worthless on the real contract, so never bind a key
+you keep (these keys are throwaway).
 
-Usage: demo/prereg.py [--leaves 16] [--dir DIR]
+Usage: demo/prereg.py [--leaves 16] [--dir DIR] [--lean-xmss PATH]
 """
 
 import argparse
@@ -31,8 +38,7 @@ import sys
 import tempfile
 import time
 
-# Domains. DOMAIN_PREREGISTRATION is from specs/_features/eip8205/beacon-chain.md; DOMAIN_VOLUNTARY_EXIT from phase0.
-DOMAIN_PREREGISTRATION = bytes.fromhex("11000000")
+# DOMAIN_VOLUNTARY_EXIT is phase0's.
 DOMAIN_VOLUNTARY_EXIT = bytes.fromhex("04000000")
 GENESIS_FORK_VERSION = bytes.fromhex("00000000")
 GENESIS_VALIDATORS_ROOT = bytes(32)  # a devnet would use its own
@@ -68,13 +74,6 @@ def compute_signing_root(object_root: bytes, domain: bytes) -> bytes:
     return merkleize([object_root, domain])
 
 
-def preregistration_root(pubkey: bytes, withdrawal_credentials: bytes, vrf_root: bytes) -> bytes:
-    """ValidatorPreregistrationRequest {pubkey, withdrawal_credentials, vrf_root}, signed as in EIP-8205's
-    is_valid_preregistration_signature (genesis domain), with the pq branch's vrf_root added."""
-    obj = merkleize([bytes_root(pubkey), withdrawal_credentials, bytes_root(vrf_root)])
-    return compute_signing_root(obj, compute_domain(DOMAIN_PREREGISTRATION, GENESIS_FORK_VERSION, GENESIS_VALIDATORS_ROOT))
-
-
 def exit_root(pubkey: bytes) -> bytes:
     """PROVISIONAL. VoluntaryExitRequest {pubkey} under a genesis-version domain, so a pre-signed exit never expires
     (as EIP-7044 did for BLS exits)."""
@@ -91,11 +90,53 @@ def keccak256(b: bytes) -> bytes:
 
 
 def pop_root(xmss_pubkey: bytes, bls_pubkey: bytes, chain_id: int) -> bytes:
-    """EIP-8483's proof of possession (sys-asm#62, 31048c87, src/common/pq_pop.eas): the message is
-    m0 = keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey) and m1 = 8 zero bytes, with
-    POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). The VRF root is not signed."""
+    """EIP-8483's proof of possession (sys-asm#62, merged at f5e68060, src/common/pq_pop.eas): the message is
+    m0 = keccak256(POP_DOMAIN ++ chain_id as 32 B big-endian ++ BLS pubkey ++ XMSS pubkey (P ++ root)) and m1 = 8 zero
+    bytes, with POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1"). The VRF root is not signed."""
     domain = keccak256(b"leanXMSS registration proof of possession v1")
     return keccak256(domain + chain_id.to_bytes(32, "big") + bls_pubkey + xmss_pubkey)
+
+
+def registration_calldata(bls_pubkey: bytes, xmss_pubkey: bytes, vrf_root: bytes, sweep_threshold: int,
+                          sig: bytes) -> bytes:
+    """EIP-8483's 2,394-byte registration (sys-asm#62 f5e68060, pq_validator_registrations): BLS pubkey (48) ++ pq_data
+    (XMSS pubkey (40) ++ VRF root (40)) ++ sweep threshold (2, little-endian, whole ETH) ++ the signature (2,264). The
+    contract sends it with the 0.0005 ETH fee from the withdrawal address."""
+    out = bls_pubkey + xmss_pubkey + vrf_root + sweep_threshold.to_bytes(2, "little") + sig
+    assert len(out) == 2394
+    return out
+
+
+def verifier_calldata(xmss_pubkey: bytes, msg: bytes, sig: bytes) -> bytes:
+    """The canonical 2,596-byte call verify(bytes pk, bytes message, bytes sig) (selector 0xde8f50a1) of the standalone
+    leanXMSS verifier of ethereum/lean-xmss, which sys-asm#62 STATICCALLs."""
+    def tail(b: bytes) -> bytes:
+        return len(b).to_bytes(32, "big") + b + bytes(-len(b) % 32)
+    pk, m, s = tail(xmss_pubkey), tail(msg), tail(sig)
+    offsets = [96, 96 + len(pk), 96 + len(pk) + len(m)]
+    out = bytes.fromhex("de8f50a1") + b"".join(o.to_bytes(32, "big") for o in offsets) + pk + m + s
+    assert len(out) == 2596
+    return out
+
+
+# EIP-8394 as ethereum/EIPs#12968 (d5a394b6) revises it: one-byte selectors, no fee.
+DEPOSIT_DOMAIN_TAG = b"PQ validator deposit v1"
+SELECTOR_DEPOSIT, SELECTOR_PREREGISTER, SELECTOR_FINALIZE = b"\x00", b"\x06", b"\x07"
+DEMO_DEPOSIT_CONTRACT = bytes.fromhex("8394" * 10)  # a DEMO placeholder: the EIP lists the address as TBD
+
+
+def deposit_signed_fields(xmss_pubkey: bytes, vrf_root: bytes, withdrawal_credentials: bytes,
+                          sweep_threshold_gwei: int) -> bytes:
+    """pubkey (40) ++ vrf_material (40) ++ withdrawal_credentials (32) ++ sweep_threshold (8, little-endian gwei)."""
+    out = xmss_pubkey + vrf_root + withdrawal_credentials + sweep_threshold_gwei.to_bytes(8, "little")
+    assert len(out) == 120
+    return out
+
+
+def deposit_root(signed_fields: bytes, chain_id: int, contract: bytes) -> bytes:
+    """The deposit binding's digest, keccak256(POP_DOMAIN ++ chain_id (32, big-endian) ++ contract (20) ++
+    signed_fields), POP_DOMAIN = keccak256("PQ validator deposit v1"). The amount is not signed."""
+    return keccak256(keccak256(DEPOSIT_DOMAIN_TAG) + chain_id.to_bytes(32, "big") + contract + signed_fields)
 
 
 def tlxmss_binary() -> str:
@@ -120,6 +161,9 @@ def main() -> None:
     ap.add_argument("--bls-pubkey", default="0x" + "aa" * 48, help="the DV's BLS validator pubkey, for EIP-8483")
     ap.add_argument("--chain-id", type=int, default=0x7A69, help="the chain the registration is for")
     ap.add_argument("--vrf-slots", type=int, default=1 << 16, help="the VRF tree covers slots 0..N")
+    ap.add_argument("--sweep-threshold", type=int, default=0, help="whole ETH, 0 for none, else 32 to 2048")
+    ap.add_argument("--amount-gwei", type=int, default=32 * 10**9, help="the deposit amount, unsigned")
+    ap.add_argument("--lean-xmss", default=None, help="an ethereum/lean-xmss checkout: also verify with its evm/xmss.py")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
@@ -129,6 +173,15 @@ def main() -> None:
         sys.exit("--bls-pubkey must be 48 bytes of hex")
     if not 0 < a.port < 65536 - 100:
         sys.exit("--port out of range")
+    if a.sweep_threshold and not 32 <= a.sweep_threshold <= 2048:
+        sys.exit("--sweep-threshold is 0 or 32 to 2048")
+
+    reference = None
+    if a.lean_xmss:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lean_xmss_reference", os.path.join(a.lean_xmss, "evm", "xmss.py"))
+        reference = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reference)
 
     try:
         import py_lean_pq
@@ -176,9 +229,11 @@ def main() -> None:
         withdrawal_credentials = bytes.fromhex("02" + "00" * 11) + bytes.fromhex("ab" * 20)  # demo 0x02 address
         bls_pubkey = bytes.fromhex(a.bls_pubkey.removeprefix("0x"))
         assert len(bls_pubkey) == 48, "--bls-pubkey is 48 bytes"
+        signed_fields = deposit_signed_fields(pk, vrf_root, withdrawal_credentials, a.sweep_threshold * 10**9)
         plan = [(0, "EIP-8483 proof of possession", pop_root(pk, bls_pubkey, a.chain_id)),
-                (1, "preregistration", preregistration_root(pk, withdrawal_credentials, vrf_root))]
+                (1, "EIP-8394 deposit binding", deposit_root(signed_fields, a.chain_id, DEMO_DEPOSIT_CONTRACT))]
         plan += [(2, "exit (provisional)", exit_root(pk))]
+        files = []
 
         ok = vrf_ok
         for leaf, what, root in plan:
@@ -194,21 +249,32 @@ def main() -> None:
                     py = True
                 except Exception:
                     py = False
-            ok &= cli and py is not False and len(sig) == 2264
+            ref = None
+            if reference:
+                ref = bool(reference.verify(pk, msg, sig))
+            # The leaf index is the signature's first 4 bytes, big-endian.
+            ok &= cli and py is not False and ref is not False and len(sig) == 2264
+            ok &= int.from_bytes(sig[:4], "big") == leaf
             if leaf == 0:
-                # EIP-8483 registration calldata for the validator contract: BLS pubkey ++ pq_data ++ proof (48 + 40 + 40 +
-                # 2,264 = 2,392 B). The signature goes in as leanVM produces it, with its little-endian leaf index
-                # inside: ethereum/lean-xmss#50 and sys-asm#62 at bc5fa024 read it that way.
-                calldata = bls_pubkey + pk + vrf_root + sig
-                open(f"{d}/eip8483-registration.calldata", "w").write(calldata.hex())
-            print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}")
+                calldata = registration_calldata(bls_pubkey, pk, vrf_root, a.sweep_threshold, sig)
+                files.append(("eip8483-registration.calldata", calldata))
+                files.append(("lean-xmss-verify.calldata", verifier_calldata(pk, msg, sig)))
+            if leaf == 1:
+                record = signed_fields + a.amount_gwei.to_bytes(8, "little")
+                files.append(("eip8394-deposit.calldata", SELECTOR_DEPOSIT + record + sig))
+                files.append(("eip8394-preregister.calldata", SELECTOR_PREREGISTER + signed_fields + sig))
+                files.append(("eip8394-finalize.calldata", SELECTOR_FINALIZE + record))
+            print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}  "
+                  f"lean-xmss xmss.py={ref}")
 
         # A used leaf must refuse another message.
         clash = subprocess.run([a.bin, "sign", "--admin", admin, "--leaf", "1", "--msg", "ff" * 40], capture_output=True, text=True)
         refused = clash.returncode != 0 or "another message" in (clash.stdout + clash.stderr)
         print(f"second message at leaf 1 refused: {refused}")
         ok &= refused
-        print(f"EIP-8483 registration calldata ({len(calldata)} B, chain {a.chain_id}): {d}/eip8483-registration.calldata")
+        for name, data in files:
+            open(f"{d}/{name}", "w").write(data.hex())
+            print(f"{name:<32} {len(data):>5} B (chain {a.chain_id}): {d}/{name}")
         print("PASS" if ok else "FAIL")
         sys.exit(0 if ok else 1)
     finally:

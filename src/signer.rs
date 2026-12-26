@@ -263,7 +263,7 @@ impl KeyShare {
         })
     }
 
-    /// The group public key `root || P`, which `lean_xmss::verify` takes.
+    /// The group public key `P || root`, which `lean_xmss::verify` takes.
     pub fn public_key(&self) -> PublicKey {
         self.public_key
     }
@@ -661,7 +661,7 @@ mod tests {
                 .map(|quorum| {
                     let signer = &signers[quorum[0]];
                     let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
-                    assert_eq!(signature[..4], leaf.to_le_bytes());
+                    assert_eq!(crate::wots::signature_leaf(&signature), Some(leaf));
                     assert!(verifies(&public_key, &root, &signature));
                     assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
                     signature
@@ -698,7 +698,7 @@ mod tests {
                 .submit_with_quorum(leaf, root, quorum)
                 .wait()
                 .unwrap();
-            assert_eq!(signature[..4], leaf.to_le_bytes());
+            assert_eq!(crate::wots::signature_leaf(&signature), Some(leaf));
             assert!(verifies(&public_key, &root, &signature));
             assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
         }
@@ -773,7 +773,7 @@ mod tests {
                 .map(|quorum| {
                     let signer = &signers[quorum[0]];
                     let signature = signer.submit_with_quorum(leaf, root, quorum).wait().unwrap();
-                    assert_eq!(signature[..4], leaf.to_le_bytes());
+                    assert_eq!(crate::wots::signature_leaf(&signature), Some(leaf));
                     assert!(verifies(&public_key, &root, &signature));
                     assert!(!verifies(&public_key, &[0; wots::MESSAGE_LEN], &signature));
                     signature
@@ -1096,8 +1096,9 @@ mod tests {
         assert_eq!(load(&|k| k.index = 2), shape);
         assert_eq!(load(&|k| k.threshold = 3), shape);
         assert_eq!(reshare(&|share| share.index = 2), shape);
-        let parameter = Some("the public parameter of the share is not the second half of pubkey".to_string());
-        assert_eq!(load(&|k| k.pubkey.replace_range(40..42, "00")), parameter);
+        let parameter = Some("the public parameter of the share is not the first half of pubkey".to_string());
+        // The hex of P is the first half of pubkey, of the root the second.
+        assert_eq!(load(&|k| k.pubkey.replace_range(..2, "00")), parameter);
         assert_eq!(reshare(&|share| share.public_parameter[0] ^= 1), parameter);
         assert_eq!(
             reshare(&|share| share.term_seeds.pop().map(drop).unwrap()),
@@ -1159,8 +1160,8 @@ mod tests {
             Some("the cache has the leaves [0, 7], the keystore [0, 15]".into())
         );
         assert_eq!(
-            load(&|k| k.pubkey.replace_range(..2, "00")),
-            Some("the root of the cache is not the first half of pubkey".into())
+            load(&|k| k.pubkey.replace_range(40..42, "00")),
+            Some("the root of the cache is not the second half of pubkey".into())
         );
 
         // 5. The VRF root; a keystore that fails step 4 too reports step 4.

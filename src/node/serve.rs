@@ -632,7 +632,7 @@ pub async fn sign(
     )
     .await?;
     // The layout of a leanXMSS signature: the leaf index, the randomizer, the chain values and the path.
-    let signature = [&leaf.to_le_bytes()[..], &wots, &path].concat();
+    let signature = wots::signature(leaf, &wots, &path);
     match wots::verify(&key.public_key(), message, &signature) {
         true => Ok(signature),
         false => Err("the signature does not verify".into()),
@@ -1009,7 +1009,7 @@ mod tests {
             check_vrf(&server.records, &reply[wots::PUB_KEY_SIZE..]);
             let (_, operator) = Operator::load(&server.records);
             assert_eq!(
-                (pk.len(), &pk[wots::N..]),
+                (pk.len(), &pk[..wots::N]),
                 (lean_xmss::PUB_KEY_SIZE, &operator.public_parameter[..])
             );
             let public_key = lean_xmss::LeanXmssPublicKey::from_bytes(pk.as_slice().try_into().unwrap());

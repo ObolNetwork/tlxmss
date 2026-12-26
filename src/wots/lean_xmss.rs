@@ -4,7 +4,7 @@
 //! These copies are a deviation from the rule to never duplicate leanVM code. They hold only the items that no public
 //! leanVM item replaces.
 //!
-//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/bf2fbc09607809b6f000755e0a2d435c1005b074/crates/lean_xmss
+//! [`lean_xmss`]: https://github.com/leanEthereum/leanVM/tree/5693a0f899bf77f02e59c567e88c8ac22302555a/crates/lean_xmss
 
 use keccak256::OUT_LEN;
 use lean_xmss::Randomizer;
