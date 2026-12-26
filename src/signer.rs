@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use sha2::{Digest as _, Sha256};
 
 use crate::cache::{self, Cache, Proved};
-use crate::keystore::{CacheId, Kdf, Keystore, Leaves, Public, Share, Vrf};
+use crate::keystore::{CacheId, Kdf, Keystore, Leaves, Origin, Public, Share, Vrf};
 use crate::node::net::Network;
 use crate::node::serve::{self, Server, Session};
 use crate::node::store::{self, Tree};
@@ -180,21 +180,35 @@ impl KeyShare {
     ///    that its chain ends rebuild ([`Cache::open`], which reads it once);
     /// 5. the VRF root, recomputed from the VRF seed over `vrf.slots` ([`Public::check_vrf`]).
     ///
-    /// It refuses a shape that the DKG of tlxmss does not support.
+    /// It refuses a shape that the DKG of tlxmss does not support, and the keystore of a dealer: it expects a key
+    /// ceremony's ([`KeyShare::from_keystore_expecting`] names the origin).
     pub fn from_keystore(keystore: &Keystore, password: &str, cache: &Path) -> Result<KeyShare, String> {
-        KeyShare::from_keystore_rooted(keystore, password, cache, None)
+        KeyShare::from_keystore_rooted(keystore, password, cache, None, Origin::Ceremony)
+    }
+
+    /// [`KeyShare::from_keystore`] of a key of the origin `expected`: [`Origin::Dealer`] to import a dealer's key. Any
+    /// other origin is refused before the KDF runs.
+    pub fn from_keystore_expecting(
+        keystore: &Keystore,
+        password: &str,
+        cache: &Path,
+        expected: Origin,
+    ) -> Result<KeyShare, String> {
+        KeyShare::from_keystore_rooted(keystore, password, cache, None, expected)
     }
 
     /// [`KeyShare::from_keystore`], with the cache's `hash_tree_root` pinned from the signed lock, if any: the cache
-    /// must give it, whatever the keystore says.
+    /// must give it, whatever the keystore says. The keystore must be of the origin `expected`.
     pub(crate) fn from_keystore_rooted(
         keystore: &Keystore,
         password: &str,
         cache: &Path,
         root: Option<[u8; 32]>,
+        expected: Origin,
     ) -> Result<KeyShare, String> {
         keystore.check_version_scheme()?;
         let public = keystore.public()?;
+        public.check_origin(expected)?;
         let share = keystore.decrypt(password)?;
         public.check_share(&share)?;
         let leaves = public.leaves.ranges()?;
@@ -231,9 +245,11 @@ impl KeyShare {
         keystore: &Keystore,
         password: &str,
         root: [u8; 32],
+        expected: Origin,
     ) -> Result<KeyShare, String> {
         keystore.check_version_scheme()?;
         let public = keystore.public()?;
+        public.check_origin(expected)?;
         match public.cache.hash_tree_root {
             None => {
                 return Err(
@@ -349,26 +365,55 @@ pub(crate) fn export_parts(dir: &Path, layout: Option<&str>, cache: &Path) -> Re
     let PublicTree::File(tree) = &key.tree else {
         unreachable!("a key from a directory has its tree file")
     };
-    let cache = cache::export(tree, &key.public_key, cache)?;
+    let vrf = store::read_vrf_root(dir)
+        .filter(|&(slots, _)| slots > 0)
+        .map(|(slots, root)| Vrf {
+            root,
+            slots: (0, slots - 1),
+        });
+    let parts = ShareParts {
+        group: &key.group,
+        operator: &key.operator,
+        public_key: key.public_key,
+        tree,
+        // A ceremony without a VRF tree still derives a VRF seed; the share holds it only when the key has the tree.
+        vrf: vrf.zip(key.vrf_seed.as_deref()),
+        layout,
+        origin: Origin::Ceremony,
+    };
+    export_share(&parts, cache)
+}
+
+/// What an export writes of a key share, wherever the share comes from: the files of a ceremony or a dealer's memory.
+pub(crate) struct ShareParts<'a> {
+    pub group: &'a Group,
+    pub operator: &'a Operator,
+    pub public_key: PublicKey,
+    /// The public tree of the key, as the ceremony stages it.
+    pub tree: &'a Tree,
+    /// The VRF tree and its seed, if the key has one.
+    pub vrf: Option<(Vrf, &'a [u8; 32])>,
+    pub layout: Option<&'a str>,
+    pub origin: Origin,
+}
+
+/// The clear fields and the share of `parts`, after it writes the cache to the new file `cache`. The DKG's export and
+/// the dealer both write through it, so their keystores and caches differ only in the values of the key.
+pub(crate) fn export_share(parts: &ShareParts, cache: &Path) -> Result<(Public, Share), String> {
+    let cache = cache::export(parts.tree, &parts.public_key, cache)?;
     let public = Public {
-        pubkey: key.public_key,
-        threshold: key.group.t as u32,
-        operators: key.group.n as u32,
-        index: key.operator.id as u32,
-        leaves: Leaves::of(key.ranges()),
-        layout: layout.map(str::to_string),
-        vrf: store::read_vrf_root(dir)
-            .filter(|&(slots, _)| slots > 0)
-            .map(|(slots, root)| Vrf {
-                root,
-                slots: (0, slots - 1),
-            }),
+        pubkey: parts.public_key,
+        threshold: parts.group.t as u32,
+        operators: parts.group.n as u32,
+        index: parts.operator.id as u32,
+        leaves: Leaves::of(&parts.tree.ranges),
+        layout: parts.layout.map(str::to_string),
+        vrf: parts.vrf.map(|(vrf, _)| vrf),
         cache,
         context: None,
+        origin: parts.origin,
     };
-    // A ceremony without a VRF tree still derives a VRF seed; the share holds it only when the key has the tree.
-    let vrf_seed = key.vrf_seed.as_deref().filter(|_| public.vrf.is_some());
-    let share = Share::of(&key.group, &key.operator, vrf_seed);
+    let share = Share::of(parts.group, parts.operator, parts.vrf.map(|(_, seed)| seed));
     // The writer holds itself to the loader's checks of the share against the clear fields.
     public.check_share(&share)?;
     Ok((public, share))

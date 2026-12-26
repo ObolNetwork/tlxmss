@@ -10,7 +10,7 @@ use tikv_jemallocator::Jemalloc;
 use tlxmss::dkg::mpc::LANES;
 use tlxmss::dkg::mpc::reshare::Reshare;
 use tlxmss::dkg::{BATCH_SIZE, Settings};
-use tlxmss::keystore::{Kdf, Keystore};
+use tlxmss::keystore::{Kdf, Keystore, Origin};
 use tlxmss::node::serve::{KeySource, Session};
 use tlxmss::node::{net, serve};
 use tlxmss::ranges::Ranges;
@@ -65,6 +65,13 @@ enum Command {
         data_dir: Option<PathBuf>,
         #[arg(long, help = "A file that holds the password of the keystore")]
         password_file: Option<PathBuf>,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = OriginName::Dkg,
+            help = "Who made the key of --keystore: a keystore of another origin is refused (dealer for `tlxmss deal`)"
+        )]
+        origin: OriginName,
         #[arg(
             long,
             help = "The threshold t of a new key: (n + 1) / 2 if not given for an odd count n of operators, required for an even n"
@@ -126,6 +133,10 @@ enum Command {
         )]
         layout: Option<String>,
     },
+    #[command(
+        about = "Deals a key alone, as a trusted dealer that sees every secret: writes each operator's keystore (origin dealer), cache, provisioned leaf records, one-off round-1 values and manifest"
+    )]
+    Deal(DealArgs),
     #[command(about = "Generates the key and its tree of the given leaves, and prints the public key")]
     Dkg {
         #[arg(long, help = "The admin host:port of an operator")]
@@ -188,6 +199,194 @@ enum Command {
     },
 }
 
+/// The arguments of `tlxmss deal`. The layout's parameters are those of charon's `alpha pq dkg`.
+#[derive(clap::Args)]
+struct DealArgs {
+    #[arg(long, help = "The threshold t: 2-of-3, 3-of-4, 3-of-5, as the DKG supports")]
+    threshold: usize,
+    #[arg(long, help = "The count n of operators")]
+    operators: usize,
+    #[arg(long, value_enum, help = "The leaf layout of the key")]
+    layout: LayoutName,
+    #[arg(long, value_enum, default_value_t = RoleName::Core, help = "The attesting role at generation, for orbit-v0")]
+    role: RoleName,
+    #[arg(long, help = "The anchor epoch of the layout, the network's PQ fork epoch")]
+    anchor_epoch: u64,
+    #[arg(
+        long,
+        help = "The first epoch of the key's attestation window, the anchor epoch if not given"
+    )]
+    start_epoch: Option<u64>,
+    #[arg(long, default_value_t = tlxmss::layout::DEVNET_LIFETIME_EPOCHS, help = "The epochs of the attestation window (246544 for about 3 years)")]
+    lifetime_epochs: u64,
+    #[arg(
+        long,
+        help = "The leaves of every class of the key, a power of two up to 65536, else the lifetime's default"
+    )]
+    class_leaves: Option<u32>,
+    #[arg(long, help = "The leaves of the PTC class, 1 to 65536, after --class-leaves")]
+    ptc_leaves: Option<u32>,
+    #[arg(long, default_value_t = 0, help = "The slots of the key's VRF tree, 0 for none")]
+    vrf_slots: u32,
+    #[arg(long, default_value_t = 0, help = "The first slot of the VRF tree")]
+    vrf_first_slot: u32,
+    #[arg(
+        long = "output-dir",
+        required = true,
+        help = "The output directory of an operator, new or empty, once for each operator in index order"
+    )]
+    output_dirs: Vec<PathBuf>,
+    #[arg(
+        long = "password-file",
+        required = true,
+        help = "A file that holds the keystore password: once for all operators, or once for each operator"
+    )]
+    password_files: Vec<PathBuf>,
+    #[arg(long, value_enum, default_value_t = KdfName::Scrypt, help = "The key derivation of the keystores")]
+    kdf: KdfName,
+    #[arg(long, help = "Prints the outcome as JSON on standard output")]
+    json: bool,
+    #[cfg(feature = "dealer-test-seed")]
+    #[arg(long, value_parser = parse_root, help = "TEST ONLY: the 32-byte seed in hex, for deterministic keys")]
+    test_seed: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LayoutName {
+    #[value(name = "gasper-v0")]
+    GasperV0,
+    #[value(name = "orbit-v0")]
+    OrbitV0,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RoleName {
+    Core,
+    Orbit,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OriginName {
+    Dkg,
+    Dealer,
+}
+
+impl OriginName {
+    fn origin(self) -> Origin {
+        match self {
+            OriginName::Dkg => Origin::Ceremony,
+            OriginName::Dealer => Origin::Dealer,
+        }
+    }
+}
+
+/// Runs `tlxmss deal`.
+fn deal(args: DealArgs) {
+    use tlxmss::dealer::{self, DealSpec, LayoutParams};
+    use tlxmss::layout::{Layout, RareClass, Role};
+    let n = args.operators;
+    if args.output_dirs.len() != n {
+        fail::<()>(format!("give --output-dir once for each of the {n} operators"));
+    }
+    let passwords: Vec<Zeroizing<String>> = match args.password_files.len() {
+        1 => vec![password(Some(&args.password_files[0])); n],
+        count if count == n => args.password_files.iter().map(|file| password(Some(file))).collect(),
+        _ => fail(format!(
+            "give --password-file once, or once for each of the {n} operators"
+        )),
+    };
+    let start = args.start_epoch.unwrap_or(args.anchor_epoch);
+    let (mut layout, role) = match args.layout {
+        LayoutName::GasperV0 => (Layout::gasper_v0(args.anchor_epoch, args.lifetime_epochs), None),
+        LayoutName::OrbitV0 => {
+            let (role, name) = match args.role {
+                RoleName::Core => (Role::Core, "core"),
+                RoleName::Orbit => (Role::Orbit, "orbit"),
+            };
+            (
+                Layout::orbit_v0(args.anchor_epoch, role, args.lifetime_epochs),
+                Some(name.to_string()),
+            )
+        }
+    };
+    if let Some(leaves) = args.class_leaves {
+        let classes: Vec<RareClass> = tlxmss::layout::ALL_CLASSES
+            .into_iter()
+            .filter(|&class| layout.has_class(class))
+            .collect();
+        layout = layout.with_classes(leaves, &classes).unwrap_or_else(fail);
+    }
+    if let Some(leaves) = args.ptc_leaves {
+        layout = layout.with_class_leaves(RareClass::Ptc, leaves).unwrap_or_else(fail);
+    }
+    let ranges = layout.key_ranges(start, args.lifetime_epochs).unwrap_or_else(fail);
+    let spec = DealSpec {
+        threshold: args.threshold,
+        operators: n,
+        ranges,
+        layout: Some(layout.id().to_string()),
+        layout_params: Some(LayoutParams {
+            anchor_epoch: args.anchor_epoch,
+            role,
+            start_epoch: start,
+            lifetime_epochs: args.lifetime_epochs,
+        }),
+        vrf_slots: (args.vrf_slots > 0).then(|| {
+            let last = args.vrf_first_slot.checked_add(args.vrf_slots - 1);
+            (
+                args.vrf_first_slot,
+                last.unwrap_or_else(|| fail("the VRF slots pass 2^32")),
+            )
+        }),
+        kdf: match args.kdf {
+            KdfName::Scrypt => Kdf::default(),
+            KdfName::Pbkdf2 => Kdf::Pbkdf2 { c: 262_144 },
+        },
+    };
+    let passwords: Vec<&str> = passwords.iter().map(|password| password.as_str()).collect();
+    parallel::init();
+    #[cfg(feature = "dealer-test-seed")]
+    let dealt = match args.test_seed {
+        Some(seed) => dealer::deal_key_seeded(&spec, &args.output_dirs, &passwords, seed),
+        None => dealer::deal_key(&spec, &args.output_dirs, &passwords),
+    };
+    #[cfg(not(feature = "dealer-test-seed"))]
+    let dealt = dealer::deal_key(&spec, &args.output_dirs, &passwords);
+    let dealt = dealt.unwrap_or_else(fail);
+    let vrf = dealt.vrf.map(
+        |vrf| serde_json::json!({"root": hex::encode(vrf.root), "slots": {"first": vrf.slots.0, "last": vrf.slots.1}}),
+    );
+    let outcome = serde_json::json!({
+        "origin": Origin::Dealer.name(),
+        "deal_id": hex::encode(dealt.deal_id),
+        "pubkey": hex::encode(dealt.public_key),
+        "threshold": args.threshold,
+        "operators": n,
+        "layout": layout.id(),
+        "leaves": dealt.ranges.leaves().count(),
+        "ranges": dealt.ranges.as_slice().iter().map(|&(first, last)| serde_json::json!({"first": first, "last": last})).collect::<Vec<_>>(),
+        "vrf": vrf,
+        "cache": {
+            "sha256": hex::encode(dealt.cache.sha256),
+            "size": dealt.cache.size,
+            "hash_tree_root": dealt.cache.hash_tree_root.map(hex::encode),
+        },
+        "one_off_rho_leaves": dealt.one_off_rho.len(),
+        "output_dirs": args.output_dirs,
+    });
+    match args.json {
+        true => println!("{}", serde_json::to_string_pretty(&outcome).unwrap()),
+        false => {
+            eprintln!(
+                "dealt a {}-of-{n} key of {} leaves (origin dealer: import it with the expected origin dealer)",
+                args.threshold,
+                dealt.ranges.leaves().count()
+            );
+            println!("{}", hex::encode(dealt.public_key));
+        }
+    }
+}
+
 /// The key share and the records that an EIP-8559 export or import reads.
 #[derive(clap::Args)]
 struct RecordsArgs {
@@ -205,6 +404,13 @@ struct RecordsArgs {
     data_dir: PathBuf,
     #[arg(long, help = "A file that holds the password of the keystore")]
     password_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = OriginName::Dkg,
+        help = "Who made the key: a keystore of another origin is refused (dealer for `tlxmss deal`)"
+    )]
+    origin: OriginName,
     #[arg(
         long,
         value_parser = parse_root,
@@ -285,6 +491,7 @@ async fn main() {
             time_limit,
             sign_timeout,
             ack_quorum,
+            origin,
         } => {
             parallel::init();
             let settings = Settings {
@@ -299,7 +506,8 @@ async fn main() {
                 (None, Some(keystore), Some(cache), Some(records)) => {
                     let password = password(password_file.as_deref());
                     let keystore = Keystore::read(&keystore).unwrap_or_else(fail);
-                    let key = KeyShare::from_keystore(&keystore, &password, &cache).unwrap_or_else(fail);
+                    let key = KeyShare::from_keystore_expecting(&keystore, &password, &cache, origin.origin())
+                        .unwrap_or_else(fail);
                     KeySource::Keystore {
                         key: Box::new(key),
                         records,
@@ -339,6 +547,7 @@ async fn main() {
             );
             println!("{}", keystore.pubkey);
         }
+        Command::Deal(args) => deal(args),
         Command::Dkg {
             admin,
             leaves,
@@ -454,7 +663,15 @@ fn password(file: Option<&Path>) -> Zeroizing<String> {
 /// The signer of the keystore of `records`, its records opened in `mode`.
 fn open_records(records: &RecordsArgs, mode: Mode) -> Signer {
     let password = password(records.password_file.as_deref());
-    Signer::open(&records.keystore, &password, &records.cache, &records.data_dir, mode).unwrap_or_else(fail)
+    Signer::open_expecting(
+        &records.keystore,
+        &password,
+        &records.cache,
+        &records.data_dir,
+        records.origin.origin(),
+        mode,
+    )
+    .unwrap_or_else(fail)
 }
 
 /// Writes `bytes` to a new file at `path` with mode 0600, through a synced temporary file renamed over it.

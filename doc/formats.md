@@ -44,6 +44,7 @@ version 5 ([`src/keystore.rs`](../src/keystore.rs)). Test vectors are in [`vecto
 | `layout` | optional: the name and version of the leaf layout, e.g. `"gasper-v0"`, when the export knows it |
 | `vrf` | optional: `{"root": hex of the 40-byte root, "slots": {"first": f, "last": l}}` of the VRF tree |
 | `cache` | `{"sha256": hex, "size": bytes, "hash_tree_root": hex}` of the public cache; `hash_tree_root` (the ERC's proposed field, 32 bytes) is optional on parse, written by every export, checked by a load when present, and required by a signer-only open |
+| `origin` | optional: absent for a key ceremony, `"dealer"` for a key of `tlxmss deal` ([`src/dealer.rs`](../src/dealer.rs)); any other value is refused. Every load states the origin it expects (the unpinned opens a key ceremony's, a pin its `origin`), so a dealer's keystore never loads where a ceremony's is expected. It is not authenticated by the keystore: the DV client binds it in its signed lock |
 | `context` | optional: 32 bytes in hex; tlxmss writes none, and its signing binds no context (the PRAWNS masks are keyed by the pair keys) |
 
 The decrypted secret is the SSZ serialization of the ERC's `ThresholdShare`, with `MAX_TERMS = 2^16` and

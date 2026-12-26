@@ -709,21 +709,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
                 };
                 dkg::check_staging(Path::new(dir), folder).map_err(|reason| invalid(&reason))?;
             }
-            let kdf = match (kdf, kdf_param) {
-                (KDF_SCRYPT, 0) => Kdf::default(),
-                (KDF_SCRYPT, log_n) if log_n < 64 => Kdf::Scrypt {
-                    log_n: log_n as u8,
-                    r: 8,
-                    p: 1,
-                },
-                (KDF_PBKDF2, 0) => Kdf::Pbkdf2 { c: 262_144 },
-                (KDF_PBKDF2, c) => Kdf::Pbkdf2 { c },
-                _ => {
-                    return Err(invalid(&format!(
-                        "the key derivation {kdf} with {kdf_param} is unknown"
-                    )));
-                }
-            };
+            let kdf = kdf_of(kdf, kdf_param)?;
             if !store::key_exists(Path::new(dir)) {
                 return Err(Error(INVALID, format!("{dir} holds no key")));
             }
@@ -746,6 +732,23 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
             }
             Ok(())
         })
+    }
+}
+
+/// The key derivation of a C `kdf` and `kdf_param`, 0 taking the default parameter.
+pub(super) fn kdf_of(kdf: u32, kdf_param: u32) -> Result<Kdf, Error> {
+    match (kdf, kdf_param) {
+        (KDF_SCRYPT, 0) => Ok(Kdf::default()),
+        (KDF_SCRYPT, log_n) if log_n < 64 => Ok(Kdf::Scrypt {
+            log_n: log_n as u8,
+            r: 8,
+            p: 1,
+        }),
+        (KDF_PBKDF2, 0) => Ok(Kdf::Pbkdf2 { c: 262_144 }),
+        (KDF_PBKDF2, c) => Ok(Kdf::Pbkdf2 { c }),
+        _ => Err(invalid(&format!(
+            "the key derivation {kdf} with {kdf_param} is unknown"
+        ))),
     }
 }
 

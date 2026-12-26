@@ -100,6 +100,69 @@ pub struct Keystore {
     /// 32 opaque bytes in hex that the signing protocol may bind to, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Who made the key: absent for a key ceremony (the DKG), `"dealer"` for a trusted dealer ([`Origin`]). A load
+    /// states the origin it expects and refuses any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// Who made a key. The keystore's `origin` field names it: absent for [`Origin::Ceremony`], `"dealer"` for
+/// [`Origin::Dealer`]. A dealer saw every secret of the key and can sign alone for as long as it keeps them; nothing
+/// after the fact shows that it erased them. So the key of a dealer is never loaded where a ceremony's is expected,
+/// nor the other way round: every load states the origin it expects ([`Public::check_origin`]), and the opens that do
+/// not name one expect a ceremony. The field is not authenticated by the keystore: a DV client binds the origin in its
+/// operator-signed cluster lock and passes it in its pin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// The dealerless key ceremony of [`crate::dkg`].
+    #[default]
+    Ceremony,
+    /// The trusted dealer of [`crate::dealer`].
+    Dealer,
+}
+
+/// The `origin` of a keystore made by a dealer.
+pub const DEALER_ORIGIN: &str = "dealer";
+
+impl Origin {
+    /// The origin of a keystore's `origin` field.
+    pub fn parse(field: Option<&str>) -> Result<Origin, String> {
+        match field {
+            None => Ok(Origin::Ceremony),
+            Some(DEALER_ORIGIN) => Ok(Origin::Dealer),
+            Some(other) => Err(format!("the keystore origin {other:?} is not {DEALER_ORIGIN:?}")),
+        }
+    }
+
+    /// The keystore's `origin` field of this origin.
+    pub fn field(self) -> Option<&'static str> {
+        match self {
+            Origin::Ceremony => None,
+            Origin::Dealer => Some(DEALER_ORIGIN),
+        }
+    }
+
+    /// The name of the origin in messages and manifests: `dkg` or `dealer`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Ceremony => "dkg",
+            Origin::Dealer => DEALER_ORIGIN,
+        }
+    }
+
+    /// Fails unless the key's origin is `expected`.
+    pub fn check(self, expected: Origin) -> Result<(), String> {
+        match (self, expected) {
+            (held, expected) if held == expected => Ok(()),
+            (Origin::Dealer, _) => Err(format!(
+                "the keystore was made by a dealer (origin {DEALER_ORIGIN:?}), which can sign alone with the key: load \
+                 it only with the expected origin {DEALER_ORIGIN}"
+            )),
+            (_, _) => Err(format!(
+                "the keystore was made by a key ceremony, not by the expected dealer (origin {DEALER_ORIGIN:?})"
+            )),
+        }
+    }
 }
 
 /// The `vrf` of a keystore: the root of the VRF tree in hex (`lean_vrf::VRF_VALUE_LEN` = 40 bytes) and its slots.
@@ -355,9 +418,15 @@ pub struct Public {
     pub vrf: Option<Vrf>,
     pub cache: CacheId,
     pub context: Option<[u8; 32]>,
+    pub origin: Origin,
 }
 
 impl Public {
+    /// Fails unless the keystore's origin is `expected` ([`Origin::check`]).
+    pub fn check_origin(&self, expected: Origin) -> Result<(), String> {
+        self.origin.check(expected)
+    }
+
     /// Loading, step 2: the decrypted share against the clear fields, in the ERC's order. tlxmss first checks the
     /// shape of the clear fields, `1 <= t <= n <= MAX_OPERATORS`, `index < n` and `C(n - 1, t - 1) <= MAX_TERMS`.
     pub fn check_share(&self, share: &Share) -> Result<(), String> {
@@ -428,6 +497,8 @@ struct ClearFields {
     operators: u32,
     leaves: Leaves,
     cache: CacheField,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 /// The public fields of a keystore that a combiner takes, [`Keystore::combine_fields`]. Its leaves are checked
@@ -439,6 +510,7 @@ pub struct CombineFields {
     pub operators: u32,
     pub leaves: Ranges,
     pub cache: CacheId,
+    pub origin: Origin,
 }
 
 /// The salt and IV of the `crypto` section and the `uuid` of a new keystore, random but for test vectors.
@@ -664,6 +736,7 @@ impl Keystore {
                 hash_tree_root: public.cache.hash_tree_root.map(hex::encode),
             },
             context: public.context.map(hex::encode),
+            origin: public.origin.field().map(str::to_string),
         }
     }
 
@@ -715,6 +788,7 @@ impl Keystore {
             vrf,
             cache: self.cache.id()?,
             context: self.context.as_deref().map(|c| hex_bytes(c, "context")).transpose()?,
+            origin: Origin::parse(self.origin.as_deref())?,
         })
     }
 
@@ -732,6 +806,7 @@ impl Keystore {
             operators: fields.operators,
             leaves: fields.leaves.ranges()?,
             cache: fields.cache.id()?,
+            origin: Origin::parse(fields.origin.as_deref())?,
         })
     }
 
@@ -820,6 +895,7 @@ mod tests {
                 hash_tree_root: None,
             },
             context: None,
+            origin: Origin::Ceremony,
         }
     }
 

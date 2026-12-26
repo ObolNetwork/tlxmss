@@ -3,8 +3,7 @@
 //! modules here are the library a DV client would drive.
 
 pub mod cache;
-#[cfg(test)]
-mod dealer;
+pub mod dealer;
 pub mod dkg;
 #[cfg(test)]
 mod erc_vectors;

@@ -49,7 +49,7 @@ use crate::cache::{Cache, ProofError};
 pub use crate::guard::Mode;
 use crate::guard::{Identity, LeafGuard};
 use crate::interchange::{self, Imported};
-use crate::keystore::{CacheId, Keystore};
+use crate::keystore::{CacheId, Keystore, Origin};
 use crate::layout::{self, FIRST_SPARE_LEAF, OneOff, POP_LEAF, PREREGISTRATION_LEAF, REBIND_LAST_LEAF};
 use crate::prawns::{self, MASK, MASK_ROUND1};
 use crate::ranges::Ranges;
@@ -249,10 +249,13 @@ pub struct Pin {
     pub threshold: usize,
     pub operators: usize,
     pub ranges: Ranges,
+    /// Who made the key, as the lock records it: a keystore of another origin is refused ([`Origin::check`]).
+    pub origin: Origin,
 }
 
 impl Pin {
     /// Fails unless the clear fields of a keystore are the pinned ones.
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
         public_key: &PublicKey,
@@ -261,7 +264,9 @@ impl Pin {
         threshold: u32,
         operators: u32,
         ranges: &Ranges,
+        origin: Origin,
     ) -> Result<(), String> {
+        origin.check(self.origin)?;
         let differs = |field: &str| Err(format!("the keystore {field} differs from the pinned one"));
         if *public_key != self.public_key {
             return differs("pubkey");
@@ -319,7 +324,19 @@ impl Combiner {
 
     /// [`Combiner::open_pinned`] with the JSON text in place of its path, and the pin optional.
     pub fn from_json_pinned(json: &str, cache: &Path, pin: Option<&Pin>) -> Result<Combiner, String> {
+        Combiner::from_json_checked(json, cache, pin, pin.map_or(Origin::Ceremony, |pin| pin.origin))
+    }
+
+    /// [`Combiner::open`] of a key of the origin `expected`, [`Origin::Dealer`] for a dealer's key: the unpinned
+    /// opens expect a key ceremony's and refuse a dealer's.
+    pub fn open_expecting(public: &Path, cache: &Path, expected: Origin) -> Result<Combiner, String> {
+        let json = std::fs::read_to_string(public).map_err(|error| format!("{}: {error}", public.display()))?;
+        Combiner::from_json_checked(&json, cache, None, expected)
+    }
+
+    fn from_json_checked(json: &str, cache: &Path, pin: Option<&Pin>, expected: Origin) -> Result<Combiner, String> {
         let fields = Keystore::combine_fields(json)?;
+        fields.origin.check(expected)?;
         if let Some(pin) = pin {
             pin.check(
                 &fields.pubkey,
@@ -328,6 +345,7 @@ impl Combiner {
                 fields.threshold,
                 fields.operators,
                 &fields.leaves,
+                fields.origin,
             )?;
         }
         let (n, t) = (fields.operators as usize, fields.threshold as usize);
@@ -429,6 +447,7 @@ fn check_pin(keystore: &Keystore, pin: &Pin) -> Result<(), String> {
         public.threshold,
         public.operators,
         &public.leaves.ranges()?,
+        public.origin,
     )
 }
 
@@ -505,9 +524,28 @@ impl Signer {
         })
     }
 
-    /// The steps of the key share of a keystore with its cache, as `export` writes them.
+    /// The steps of the key share of a keystore with its cache, as `export` writes them. It expects a key ceremony's
+    /// keystore and refuses a dealer's ([`Signer::open_expecting`]).
     pub fn open(keystore: &Path, password: &str, cache: &Path, records: &Path, mode: Mode) -> Result<Signer, String> {
         Signer::open_pinned(keystore, password, cache, records, None, mode)
+    }
+
+    /// [`Signer::open`] of a key of the origin `expected`: [`Origin::Dealer`] imports the keystore of
+    /// [`crate::dealer`], whose records the dealer provisioned, so its first open is a [`Mode::Resume`].
+    pub fn open_expecting(
+        keystore: &Path,
+        password: &str,
+        cache: &Path,
+        records: &Path,
+        expected: Origin,
+        mode: Mode,
+    ) -> Result<Signer, String> {
+        let keystore = Keystore::read(keystore)?;
+        Signer::new(
+            KeyShare::from_keystore_rooted(&keystore, password, cache, None, expected)?,
+            records,
+            mode,
+        )
     }
 
     /// [`Signer::open`] that first checks the clear fields of the keystore against `pin`, if any: the fields of the key
@@ -525,8 +563,9 @@ impl Signer {
             check_pin(&keystore, pin)?;
         }
         let root = pin.map(|pin| pin.cache_root);
+        let expected = pin.map_or(Origin::Ceremony, |pin| pin.origin);
         Signer::new(
-            KeyShare::from_keystore_rooted(&keystore, password, cache, root)?,
+            KeyShare::from_keystore_rooted(&keystore, password, cache, root, expected)?,
             records,
             mode,
         )
@@ -548,7 +587,7 @@ impl Signer {
         let keystore = Keystore::read(keystore)?;
         check_pin(&keystore, pin)?;
         Signer::new(
-            KeyShare::from_keystore_proved(&keystore, password, pin.cache_root)?,
+            KeyShare::from_keystore_proved(&keystore, password, pin.cache_root, pin.origin)?,
             records,
             mode,
         )
@@ -1323,6 +1362,7 @@ pub(crate) mod tests {
             threshold: public.threshold as usize,
             operators: public.operators as usize,
             ranges: public.leaves.ranges().unwrap(),
+            origin: public.origin,
         }
     }
 
