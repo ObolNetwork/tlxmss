@@ -1,0 +1,53 @@
+{
+  "metadata": {
+    "interchange_format_version": "6",
+    "genesis_validators_root": "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"
+  },
+  "data": [
+    {
+      "pubkey": "0x9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+      "used_leaf_ranges": [
+        {
+          "first": "0",
+          "last": "0"
+        },
+        {
+          "first": "32768",
+          "last": "35776"
+        },
+        {
+          "first": "1610645504",
+          "last": "1611415504"
+        }
+      ],
+      "signed_blocks": [
+        {
+          "slot": "96250",
+          "signing_root": "0x4ff6f743a43f3b4f95350831aeaf0a122a1a392922c45d804280284a69eb850b"
+        }
+      ],
+      "signed_attestations": [
+        {
+          "source_epoch": "3005",
+          "target_epoch": "3006",
+          "signing_root": "0x587d6a4f59a58fe24f406e0502413e77fe1babddee641fda30034ed37ecc884d"
+        },
+        {
+          "source_epoch": "3007",
+          "target_epoch": "3008"
+        }
+      ]
+    },
+    {
+      "pubkey": "0x1d5a6e0b3c47f2e89a01b6d4c3e2f7a8b9c0d1e2f3a4b5c6d7e8f90a1b2c3d4e",
+      "used_leaf_ranges": [
+        {
+          "first": "0",
+          "last": "0"
+        }
+      ],
+      "signed_blocks": [],
+      "signed_attestations": []
+    }
+  ]
+}

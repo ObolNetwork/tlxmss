@@ -48,6 +48,7 @@ use std::sync::Mutex;
 use crate::cache::{Cache, ProofError};
 pub use crate::guard::Mode;
 use crate::guard::{Identity, LeafGuard};
+use crate::interchange::{self, Imported};
 use crate::keystore::{CacheId, Keystore};
 use crate::layout::{self, FIRST_SPARE_LEAF, OneOff, POP_LEAF, PREREGISTRATION_LEAF, REBIND_LAST_LEAF};
 use crate::prawns::{self, MASK, MASK_ROUND1};
@@ -599,6 +600,29 @@ impl Signer {
     /// The directory of the leaf records.
     pub fn records(&self) -> &Path {
         &self.records
+    }
+
+    /// The EIP-8559 file of the key's used leaves on the chain of `genesis_validators_root`
+    /// ([`crate::interchange`]): every partition of the records, a pending or exhausted one whole. Export only while
+    /// this signer signs nothing: a leaf signed after the export is missing from the file.
+    pub fn export_8559(&self, genesis_validators_root: &[u8; 32]) -> String {
+        interchange::write(
+            &self.key.public_key(),
+            genesis_validators_root,
+            &self.guard.used_ranges(),
+        )
+    }
+
+    /// Imports the EIP-8559 file `json` into the records, a union: every partition that is not exhausted is pending,
+    /// durably (recovery level 1), a duty partition with its floor past the highest imported leaf in it, the one-off
+    /// region with exactly the imported leaves marked used, until the caller installs its fence
+    /// ([`LeafGuard::raise_floor`]). No leaf is reopened. It refuses ([`StepError::Refused`]) a file of another format
+    /// version or chain, or without an item of this key, and changes nothing then. The result counts the blocks and
+    /// attestations of the file, which the records cannot hold: the validator client imports them.
+    pub fn import_8559(&self, genesis_validators_root: &[u8; 32], json: &str) -> Result<Imported, StepError> {
+        let imported = interchange::read(json, &self.key.public_key(), genesis_validators_root)?;
+        self.guard.import_used(&imported.ranges);
+        Ok(imported)
     }
 
     /// The leaf guard of the records.
@@ -1850,6 +1874,51 @@ pub(crate) mod tests {
         for ((request, _, root), signature) in requests.into_iter().zip(signatures) {
             assert_eq!(one_off_sign(&again, request, &root, &[1, 2]), Ok((signature, None)));
         }
+    }
+
+    /// An EIP-8559 import of leaves 0 and 2 (proof of possession and exit, signed elsewhere) closes exactly those: the
+    /// preregistration at leaf 1 still signs a first binding, while leaves 0 and 2 refuse any message in both rounds.
+    #[test]
+    fn an_import_of_the_proof_and_the_exit_leaves_the_preregistration_open() {
+        let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
+        let quorum = [0, 1];
+        let signers = one_off_signers(&dirs, "one-offs", Mode::Recover);
+        let public_key = signers[0].key().public_key();
+        let gvr = [0x4b; 32];
+        let file = interchange::write(&public_key, &gvr, &[(0, 0), (2, 2)]);
+        for signer in &signers {
+            signer.import_8559(&gvr, &file).unwrap();
+            signer.guard().raise_floor(0, 0).unwrap();
+        }
+        let binding = [0x11; MESSAGE_LEN];
+        let (signature, warning) = one_off_sign(&signers, OneOffRequest::Preregistration, &binding, &quorum).unwrap();
+        assert!(wots::verify(&public_key, &binding, &signature));
+        assert_eq!((signature_leaf(&signature), warning), (PREREGISTRATION_LEAF, None));
+        for leaf in [POP_LEAF, layout::EXIT_LEAF] {
+            let refused = signers[0].round1_share(leaf, &quorum, &[1; ROUND1_CONTEXT_LEN]);
+            assert!(matches!(refused, Err(StepError::Refused(reason)) if reason.contains("imported")));
+            for root in [[0; MESSAGE_LEN], [0x12; MESSAGE_LEN], crate::guard::IMPORTED_ROOT] {
+                assert!(signers[0].guard().acquire(leaf, &root).is_err());
+            }
+        }
+        // Restarted, the record still shows leaf 1's binding and the imported leaves.
+        drop(signers);
+        let again = one_off_signers(&dirs, "one-offs", Mode::Resume);
+        assert_eq!(
+            one_off_sign(&again, OneOffRequest::Preregistration, &binding, &[1, 2]),
+            Ok((signature, None))
+        );
+        assert!(
+            again[0]
+                .round1_share(layout::EXIT_LEAF, &quorum, &[1; ROUND1_CONTEXT_LEN])
+                .is_err()
+        );
+        assert_eq!(
+            interchange::read(&again[0].export_8559(&gvr), &public_key, &gvr)
+                .unwrap()
+                .ranges,
+            vec![(0, 2)]
+        );
     }
 
     /// A different binding at leaf 1 is refused, by the one-off path and by the generic round 2, after a restart too;
