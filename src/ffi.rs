@@ -645,6 +645,78 @@ pub unsafe extern "C" fn tlxmss_signer_import_8559(
     }
 }
 
+/// The leaves of the one-off region of the key's layout that the key covers ([`Signer::one_off_leaves`]), ascending:
+/// `*len` gets their count and `leaves` of `cap` entries gets them; [`BUFFER`] if `cap` is too small, with `*len` set.
+/// None for a key whose keystore names no layout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_one_off_leaves(
+    signer: *const TlxmssSigner,
+    leaves: *mut u32,
+    cap: usize,
+    len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                if len.is_null() {
+                    return Err(invalid("len is null"));
+                }
+                let held = signer.one_off_leaves();
+                *len = held.len();
+                if cap < held.len() {
+                    return Err(Error(
+                        BUFFER,
+                        format!("the key has {} one-off leaves, the buffer {cap}", held.len()),
+                    ));
+                }
+                if held.is_empty() {
+                    return Ok(());
+                }
+                if leaves.is_null() {
+                    return Err(invalid("leaves is null"));
+                }
+                slice::from_raw_parts_mut(leaves, held.len()).copy_from_slice(&held);
+                Ok(())
+            })
+        })
+    }
+}
+
+/// Writes the round-1 values of the one-off leaves to the new file `path` in the format of a deal
+/// ([`Signer::write_one_off_rho`]): `count` leaves in `leaves`, exactly those of [`tlxmss_signer_one_off_leaves`] in
+/// order, with 20 bytes each in `rhos`. Each value is checked against its commitment before anything is written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tlxmss_signer_write_one_off_rho(
+    signer: *const TlxmssSigner,
+    leaves: *const u32,
+    rhos: *const u8,
+    count: usize,
+    path: *const c_char,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        call(err, err_len, || {
+            with_signer(signer, |signer| {
+                let path = text(path, "path")?;
+                if count == 0 || leaves.is_null() {
+                    return Err(invalid("no leaves"));
+                }
+                let leaves = slice::from_raw_parts(leaves, count);
+                let rhos = bytes(rhos, count * N, "rhos")?;
+                let pairs: Vec<(u32, Digest)> = leaves
+                    .iter()
+                    .zip(rhos.as_chunks::<N>().0)
+                    .map(|(&leaf, rho)| (leaf, *rho))
+                    .collect();
+                Ok(signer.write_one_off_rho(&pairs, Path::new(path))?)
+            })
+        })
+    }
+}
+
 /// The 20-byte round-1 part of this operator at `leaf` for `quorum`, under the 32-byte `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_round1_share(

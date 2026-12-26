@@ -202,6 +202,16 @@ from the same records every time: the policy is only as good as the record it re
 every partition of the key, so each copy keeps its own directory and uses only its share of it. The records cannot see
 the chain: a tool also refuses a preregistration when the chain shows one, a pending deposit or a validator for the key.
 
+### Precomputed round 1 of the one-offs (`one_off_rho.json`)
+
+`{"0x<pubkey>": {"<leaf>": "0x<rho>"}}`, pretty-printed with a final newline: `ρ_e` of every leaf of the one-off region
+that the key covers (`dealer::one_off_leaves`), each checked against its commitment `c_e` before the file is written.
+A deal writes it in each operator's directory (`dealer::deal_key`). A key ceremony's host writes the same bytes after
+the export: it provisions the records in `one_off_records/`, runs a round 1 of a quorum for each one-off leaf over its
+own transport, and calls `Signer::write_one_off_rho` (C: `tlxmss_signer_one_off_leaves`,
+`tlxmss_signer_write_one_off_rho`). A first one-off then needs round 2 only. `ρ_e` is no key material, but with it a
+quorum's round 2 for any message gives a signature, so only the one-off region gets it, never a duty leaf.
+
 ### Interchange (EIP-8559)
 
 Records leave and enter tlxmss as [EIP-8559](https://github.com/ethereum/EIPs/pull/12926) files (PR #12926 at

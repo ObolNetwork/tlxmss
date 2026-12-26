@@ -240,6 +240,26 @@ int tlxmss_signer_export_8559(const TlxmssSigner *signer, const uint8_t genesis_
 int tlxmss_signer_import_8559(const TlxmssSigner *signer, const uint8_t genesis_validators_root[32], const uint8_t *json,
                               size_t json_len, size_t *blocks, size_t *attestations, char *err, size_t err_len);
 
+/* The one-off leaves after a key ceremony, so it leaves the files of a trusted dealer (see tlxmss_deal): the host
+ * provisions each share's records (TLXMSS_OPEN_PROVISION in "one_off_records/"), runs a round 1 of a quorum for each
+ * one-off leaf over its transport (tlxmss_round1_share, tlxmss_combine_round1, under a context that names this step),
+ * and writes the values with tlxmss_signer_write_one_off_rho to "one_off_rho.json".
+ *
+ * tlxmss_signer_one_off_leaves gives the leaves of the one-off region of the key's layout that the key covers,
+ * ascending: `*len` gets their count, `leaves` of `cap` entries gets them, TLXMSS_BUFFER if `cap` is too small (with
+ * `*len` set). None for a key whose keystore names no layout. */
+int tlxmss_signer_one_off_leaves(const TlxmssSigner *signer, uint32_t *leaves, size_t cap, size_t *len, char *err,
+                                 size_t err_len);
+
+/* Writes rho of the one-off leaves to the new file `path` (UTF-8 C string) in the format of a deal,
+ * {"0x<pubkey>": {"<leaf>": "0x<rho>"}}: `count` leaves in `leaves`, exactly those of tlxmss_signer_one_off_leaves in
+ * order, and TLXMSS_VALUE_SIZE bytes each in `rhos`. Each value is checked against its commitment (a signer without
+ * the cache needs the leaf's proof first) before anything is written. TLXMSS_REFUSED for a key without one-off
+ * leaves, TLXMSS_INVALID for other leaves, TLXMSS_FAILED for a value that does not open its commitment or a failed
+ * write (an existing file too). */
+int tlxmss_signer_write_one_off_rho(const TlxmssSigner *signer, const uint32_t *leaves, const uint8_t *rhos,
+                                    size_t count, const char *path, char *err, size_t err_len);
+
 /* Waits for the calls in flight, then drops the key share and releases the records (see "Handle lifetimes"). */
 void tlxmss_signer_free(TlxmssSigner *signer);
 

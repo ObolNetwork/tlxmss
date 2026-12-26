@@ -662,6 +662,38 @@ impl Signer {
         Ok(imported)
     }
 
+    /// The leaves of the one-off region of the key's layout that the key covers, ascending; none for a key whose
+    /// keystore names no layout ([`crate::dealer::one_off_leaves`]).
+    pub fn one_off_leaves(&self) -> Vec<u32> {
+        crate::dealer::one_off_leaves(self.key.ranges(), self.key.layout())
+    }
+
+    /// Writes `ρ_e` of the one-off leaves to the new file `path` in the format of a deal
+    /// ([`crate::dealer::RHO_FILE`]), so a key ceremony leaves the same files as a dealer and a first one-off needs
+    /// round 2 only. The host gets the values from a round 1 of a quorum of the operators for each leaf right after the
+    /// ceremony ([`Signer::round1_share`], [`Signer::combine_round1`]); `rhos` must hold exactly
+    /// [`Signer::one_off_leaves`], in order. Each value is checked against its commitment (a signer without the cache
+    /// needs the leaf's proof first) before anything is written. [`StepError::Refused`] for a key without one-off
+    /// leaves, [`StepError::Invalid`] for other leaves, [`StepError::Failed`] for a value that does not open its
+    /// commitment or a write that fails.
+    pub fn write_one_off_rho(&self, rhos: &[(u32, Digest)], path: &Path) -> Result<(), StepError> {
+        let leaves = self.one_off_leaves();
+        if leaves.is_empty() {
+            return Err(StepError::Refused(
+                "the key names no layout, or covers no one-off leaf".into(),
+            ));
+        }
+        if !rhos.iter().map(|(leaf, _)| *leaf).eq(leaves.iter().copied()) {
+            return Err(StepError::Invalid(format!(
+                "the values must be of the one-off leaves {leaves:?}, in order"
+            )));
+        }
+        for (leaf, rho) in rhos {
+            self.public().check_rho(*leaf, rho)?;
+        }
+        crate::dealer::write_rho_file(path, &self.key.public_key(), rhos).map_err(StepError::Failed)
+    }
+
     /// The leaf guard of the records.
     pub fn guard(&self) -> &LeafGuard {
         &self.guard

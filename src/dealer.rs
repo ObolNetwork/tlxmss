@@ -190,14 +190,10 @@ fn deal_from_seed(
         ));
     }
     let ranges = &spec.ranges;
-    let one_off_end = match spec.layout.as_deref() {
-        Some(name) => {
-            let end = crate::layout::one_off_end_of(name).ok_or_else(|| format!("the layout {name:?} is not known"))?;
-            crate::layout::check_key_ranges(ranges)?;
-            Some(end)
-        }
-        None => None,
-    };
+    if let Some(name) = spec.layout.as_deref() {
+        crate::layout::one_off_end_of(name).ok_or_else(|| format!("the layout {name:?} is not known"))?;
+        crate::layout::check_key_ranges(ranges)?;
+    }
     if let Some((first, last)) = spec.vrf_slots
         && first > last
     {
@@ -252,18 +248,15 @@ fn deal_from_seed(
         None => None,
     };
     // ρ_e of the one-off leaves that the key covers, each checked against its commitment.
-    let one_off_rho: Vec<(u32, Digest)> = match one_off_end {
-        Some(end) => (0..end)
-            .filter(|&leaf| ranges.contains(leaf))
-            .map(|leaf| {
-                let rho = prf(&all_seeds, randomizer_address(leaf));
-                let offset = ranges.offset(leaf).expect("a leaf of the ranges");
-                assert_eq!(wots::commitment(&public_parameter, leaf, rho), commitments[offset]);
-                (leaf, rho)
-            })
-            .collect(),
-        None => vec![],
-    };
+    let one_off_rho: Vec<(u32, Digest)> = one_off_leaves(ranges, spec.layout.as_deref())
+        .into_iter()
+        .map(|leaf| {
+            let rho = prf(&all_seeds, randomizer_address(leaf));
+            let offset = ranges.offset(leaf).expect("a leaf of the ranges");
+            assert_eq!(wots::commitment(&public_parameter, leaf, rho), commitments[offset]);
+            (leaf, rho)
+        })
+        .collect();
 
     // The public tree, staged beside the first output for the cache writer, and removed.
     let staging = out_dirs[0].join(format!(".deal-tree-{}", hex::encode(deal_id)));
@@ -342,15 +335,7 @@ fn write_operators(
         )?;
         drop(signer);
         if !one_off_rho.is_empty() {
-            let leaves: serde_json::Map<String, Value> = one_off_rho
-                .iter()
-                .map(|(leaf, rho)| (leaf.to_string(), json!(format!("0x{}", hex::encode(rho)))))
-                .collect();
-            let file = json!({ format!("0x{}", hex::encode(public_key)): leaves });
-            write_new(
-                &dir.join(RHO_FILE),
-                (serde_json::to_string_pretty(&file).unwrap() + "\n").as_bytes(),
-            )?;
+            write_rho_file(&dir.join(RHO_FILE), &public_key, one_off_rho)?;
         }
         let keystore_sha256: [u8; 32] = Sha256::digest(fs::read(&keystore_path).map_err(|e| e.to_string())?).into();
         let manifest = manifest(spec, &public, deal_id, &keystore_sha256, one_off_rho);
@@ -360,6 +345,32 @@ fn write_operators(
         )?;
     }
     Ok(cache_id.expect("at least one operator"))
+}
+
+/// The leaves of the one-off region of `layout` that `ranges` cover, ascending: the leaves whose `ρ_e` a deal, or a
+/// key ceremony after its export ([`crate::steps::Signer::write_one_off_rho`]), writes to [`RHO_FILE`]. None for a
+/// key without a layout, or of an unknown one.
+pub fn one_off_leaves(ranges: &Ranges, layout: Option<&str>) -> Vec<u32> {
+    match layout.and_then(crate::layout::one_off_end_of) {
+        Some(end) => (0..end).filter(|&leaf| ranges.contains(leaf)).collect(),
+        None => vec![],
+    }
+}
+
+/// The bytes of [`RHO_FILE`]: `{"0x<pubkey>": {"<leaf>": "0x<ρ_e>"}}`, pretty, with a final newline. A dealer and a
+/// key ceremony write the same bytes for the same values.
+pub fn rho_file(public_key: &PublicKey, one_off_rho: &[(u32, Digest)]) -> String {
+    let leaves: serde_json::Map<String, Value> = one_off_rho
+        .iter()
+        .map(|(leaf, rho)| (leaf.to_string(), json!(format!("0x{}", hex::encode(rho)))))
+        .collect();
+    let file = json!({ format!("0x{}", hex::encode(public_key)): leaves });
+    serde_json::to_string_pretty(&file).unwrap() + "\n"
+}
+
+/// Writes [`rho_file`] to the new file `path`, synced, readable by its owner only.
+pub fn write_rho_file(path: &Path, public_key: &PublicKey, one_off_rho: &[(u32, Digest)]) -> Result<(), String> {
+    write_new(path, rho_file(public_key, one_off_rho).as_bytes())
 }
 
 /// The manifest of operator `public.index`: every field public.
@@ -534,6 +545,7 @@ mod tests {
     use crate::node::serve;
     use crate::node::store::tests::{TempDir, temp_dirs};
     use crate::prawns::tests::local_networks;
+    use crate::steps::StepError;
 
     /// `keygen` deals the first `leaves` keys to 3 operators. The quorum of operators 1 and 2 signs at `leaf` from the
     /// files, in two requests that give one signature. It returns the count of the keys of the tree.
@@ -930,6 +942,69 @@ mod tests {
         for dir in &dirs[1..] {
             assert_eq!(fs::read(out(dir).join(RHO_FILE)).unwrap(), file);
         }
+    }
+
+    /// The host of a key ceremony gets `ρ_e` of the one-off leaves from a round 1 of a quorum right after the export
+    /// and writes them through [`Signer::write_one_off_rho`]: the same bytes as the dealer's file. A wrong value, a
+    /// missing or extra leaf, or an existing file is refused, and a key without a layout has no one-off leaves.
+    #[test]
+    fn a_round_one_after_the_ceremony_writes_the_rho_file_of_a_deal() {
+        let (dirs, deal) = dealt(&spec(3, 4, None));
+        let signers: Vec<Signer> = dirs.iter().map(|dir| import(dir)).collect();
+        let leaves = signers[1].one_off_leaves();
+        assert_eq!(leaves, (0..crate::layout::ORBIT_ONE_OFF_END).collect::<Vec<_>>());
+        let quorum = [0, 1, 3];
+        let rhos: Vec<(u32, Digest)> = leaves
+            .iter()
+            .map(|&leaf| {
+                let round1: Vec<Digest> = quorum
+                    .iter()
+                    .map(|&j| signers[j].round1_share(leaf, &quorum, &[9; 32]).unwrap())
+                    .collect();
+                (leaf, signers[2].combine_round1(leaf, &quorum, &round1).unwrap())
+            })
+            .collect();
+        assert_eq!(rhos, deal.one_off_rho);
+        let target = temp_dirs(1);
+        let path = target[0].join(RHO_FILE);
+        signers[2].write_one_off_rho(&rhos, &path).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            fs::read(out(&dirs[2]).join(RHO_FILE)).unwrap()
+        );
+        assert!(matches!(
+            signers[2].write_one_off_rho(&rhos, &path),
+            Err(StepError::Failed(_))
+        ));
+
+        let other = target[0].join("other.json");
+        let mut wrong = rhos.clone();
+        wrong[1].1 = xor(wrong[1].1, [1; N]);
+        assert!(matches!(
+            signers[0].write_one_off_rho(&wrong, &other),
+            Err(StepError::Failed(_))
+        ));
+        assert!(matches!(
+            signers[0].write_one_off_rho(&rhos[1..], &other),
+            Err(StepError::Invalid(_))
+        ));
+        let mut extra = rhos.clone();
+        extra.push((1 << 24, rhos[0].1));
+        assert!(matches!(
+            signers[0].write_one_off_rho(&extra, &other),
+            Err(StepError::Invalid(_))
+        ));
+        assert!(!other.exists());
+
+        let mut bare = spec(2, 3, None);
+        bare.layout = None;
+        let (bare_dirs, _) = dealt(&bare);
+        let signer = import(&bare_dirs[0]);
+        assert!(signer.one_off_leaves().is_empty());
+        assert!(matches!(
+            signer.write_one_off_rho(&rhos, &other),
+            Err(StepError::Refused(_))
+        ));
     }
 
     /// A deal writes the keystore, the cache, the records, the `ρ_e` and the manifest in each directory and nothing

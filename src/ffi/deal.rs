@@ -280,6 +280,60 @@ mod tests {
         assert_eq!(open_pinned(&pin, &mut signer, &mut err), LOAD);
         pin.origin = ORIGIN_DEALER;
         assert_eq!(open_pinned(&pin, &mut signer, &mut err), OK);
+
+        // The C path of a key ceremony's host: the one-off leaves, then the file of their rho, as the dealer's.
+        let (mut leaves, mut len) = ([0u32; 16], 0usize);
+        let listed = unsafe {
+            crate::ffi::tlxmss_signer_one_off_leaves(
+                signer,
+                leaves.as_mut_ptr(),
+                4,
+                &mut len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!((listed, len), (crate::ffi::BUFFER, 16));
+        let listed = unsafe {
+            crate::ffi::tlxmss_signer_one_off_leaves(
+                signer,
+                leaves.as_mut_ptr(),
+                16,
+                &mut len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!((listed, leaves), (OK, std::array::from_fn(|i| i as u32)));
+        let dealt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("one_off_rho.json")).unwrap()).unwrap();
+        let held = &dealt[format!("0x{}", hex::encode(public.pubkey))];
+        let rhos: Vec<u8> = leaves
+            .iter()
+            .flat_map(|leaf| hex::decode(held[leaf.to_string()].as_str().unwrap().trim_start_matches("0x")).unwrap())
+            .collect();
+        let written = dirs[0].join("rho.json");
+        let path = c(written.clone());
+        let write = |rhos: &[u8], err: &mut [c_char; 512]| unsafe {
+            crate::ffi::tlxmss_signer_write_one_off_rho(
+                signer,
+                leaves.as_ptr(),
+                rhos.as_ptr(),
+                16,
+                path.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let mut wrong = rhos.clone();
+        wrong[0] ^= 1;
+        assert_eq!(write(&wrong, &mut err), crate::ffi::FAILED);
+        assert!(!written.exists());
+        assert_eq!(write(&rhos, &mut err), OK);
+        assert_eq!(
+            std::fs::read(&written).unwrap(),
+            std::fs::read(out.join("one_off_rho.json")).unwrap()
+        );
         unsafe { tlxmss_signer_free(signer) };
         pin.origin = 7;
         assert_eq!(open_pinned(&pin, &mut signer, &mut err), crate::ffi::INVALID);
