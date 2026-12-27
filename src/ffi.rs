@@ -1177,6 +1177,7 @@ mod tests {
             ("TLXMSS_PROOF_MAX", PROOF_MAX),
             ("TLXMSS_ORIGIN_DKG", ORIGIN_DKG as usize),
             ("TLXMSS_ORIGIN_DEALER", ORIGIN_DEALER as usize),
+            ("TLXMSS_DKG_DRY_RUN_MAX_OPERATORS", crate::dkg::dry_run::MAX_OPERATORS),
         ];
         for (name, value) in expected {
             assert_eq!(define(name), value, "{name}");
