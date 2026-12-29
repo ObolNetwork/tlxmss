@@ -254,6 +254,30 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// The pin of a keystore's own clear fields, for a validator client that trusts its keystore and holds no cluster
+    /// lock: the DV client checks the lock (its node signatures and the key's origin) and the validator client pins
+    /// what its own key ceremony wrote. A pin from the keystore shows nothing that the keystore does not; its use is
+    /// [`Signer::open_proved`], which takes the cache's `hash_tree_root` from the pin. So `cache.hash_tree_root` is
+    /// required, and the key's origin is the keystore's, accepted as written. A keystore from another key fails
+    /// closed later: its commitment proofs do not verify against its own root.
+    pub fn from_keystore(keystore: &Keystore) -> Result<Pin, String> {
+        keystore.check_version_scheme()?;
+        let public = keystore.public()?;
+        let cache_root = public
+            .cache
+            .hash_tree_root
+            .ok_or("the keystore has no cache.hash_tree_root, so it cannot pin itself for commitment proofs")?;
+        Ok(Pin {
+            public_key: public.pubkey,
+            cache_checksum: public.cache.sha256,
+            cache_root,
+            threshold: public.threshold as usize,
+            operators: public.operators as usize,
+            ranges: public.leaves.ranges()?,
+            origin: public.origin,
+        })
+    }
+
     /// Fails unless the clear fields of a keystore are the pinned ones.
     #[allow(clippy::too_many_arguments)]
     fn check(
@@ -1396,6 +1420,46 @@ pub(crate) mod tests {
             ranges: public.leaves.ranges().unwrap(),
             origin: public.origin,
         }
+    }
+
+    #[test]
+    fn a_keystore_pins_itself_for_a_signer_only_open_and_needs_its_cache_root() {
+        let dirs = dealt_shape(4, 3);
+        let files = exported(&dirs);
+        let (keystore, _) = &files[0];
+        let read = Keystore::read(keystore).unwrap();
+        // The pin of the keystore is the pin of the lock: the same fields, the keystore's origin among them.
+        let pin = Pin::from_keystore(&read).unwrap();
+        assert_eq!(pin, pin_of(keystore));
+        let records = keystore.parent().unwrap().join("self-pinned");
+        let signer = Signer::open_proved(keystore, &PASSWORD, &records, &pin, Mode::Provision).unwrap();
+        assert!(signer.proved());
+        assert_eq!(signer.cache_root(), Some(pin.cache_root));
+        // The origin is the keystore's, as written: a dealer's keystore pins a dealer's origin.
+        let mut dealer = read.clone();
+        dealer.origin = Some(crate::keystore::DEALER_ORIGIN.into());
+        assert_eq!(
+            Pin::from_keystore(&dealer).unwrap().origin,
+            crate::keystore::Origin::Dealer
+        );
+        // Without cache.hash_tree_root it cannot pin itself.
+        let mut rootless = read.clone();
+        rootless.cache.hash_tree_root = None;
+        let error = Pin::from_keystore(&rootless).unwrap_err();
+        assert!(error.contains("no cache.hash_tree_root"), "{error}");
+        // A damaged clear field, another scheme or bad leaves refuse too.
+        let mut damaged = read.clone();
+        damaged.pubkey = "00".into();
+        assert!(Pin::from_keystore(&damaged).is_err());
+        let mut other = read.clone();
+        other.scheme = "leanxmss".into();
+        assert!(Pin::from_keystore(&other).is_err());
+        let mut overlapping = read;
+        overlapping.leaves = crate::keystore::Leaves(vec![
+            crate::keystore::LeafRange { first: 0, last: 7 },
+            crate::keystore::LeafRange { first: 4, last: 9 },
+        ]);
+        assert!(Pin::from_keystore(&overlapping).is_err());
     }
 
     #[test]
