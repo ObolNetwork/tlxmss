@@ -1261,6 +1261,77 @@ pub(crate) mod tests {
         assert_eq!(io_counts::get(), after);
     }
 
+    /// Times the signing steps of one 3-of-4 key over 64 attestation leaves: each signer's round-1 share and round-2
+    /// shares (with its durable leaf record), the combiner's work from public data, and the verify. Not a pass/fail
+    /// check: `cargo test --release --lib signing_step_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing run, prints per-step percentiles"]
+    fn signing_step_timings() {
+        use std::time::Instant;
+        let first = 1u32 << 24;
+        let count = 64u32;
+        let ranges = Ranges::canonical(vec![(0, 15), (first, first + count - 1)]).unwrap();
+        let dirs = dealt_ranges(4, 3, &ranges);
+        let files = exported(&dirs);
+        let signers: Vec<Signer> = files
+            .iter()
+            .zip(&dirs)
+            .map(|((keystore, cache), dir)| {
+                Signer::open(keystore, &PASSWORD, cache, &dir.join("records"), Mode::Provision).unwrap()
+            })
+            .collect();
+        let public_key = signers[0].key().public_key();
+        let combiner = Combiner::from_json(&public_variants(&files[3].0)[0], &files[3].1).unwrap();
+        let quorum = vec![0usize, 1, 2];
+        let (mut r1, mut c1, mut r2, mut c2, mut ver) = (vec![], vec![], vec![], vec![], vec![]);
+        for leaf in first..first + count {
+            let root = [(leaf & 0xff) as u8 ^ 0x5a; MESSAGE_LEN];
+            let t0 = Instant::now();
+            let round1: Vec<Digest> = quorum
+                .iter()
+                .map(|&j| {
+                    signers[j]
+                        .round1_share(leaf, &quorum, &[5; ROUND1_CONTEXT_LEN])
+                        .unwrap()
+                })
+                .collect();
+            r1.push(t0.elapsed().as_secs_f64() * 1e3 / 3.0);
+            let t0 = Instant::now();
+            let rho = combiner.combine_round1(leaf, &quorum, &round1).unwrap();
+            combiner.check_rho(leaf, &rho).unwrap();
+            c1.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t0 = Instant::now();
+            let round2: Vec<Vec<u8>> = quorum
+                .iter()
+                .map(|&j| signers[j].round2_shares(leaf, &root, &quorum, &rho).unwrap())
+                .collect();
+            r2.push(t0.elapsed().as_secs_f64() * 1e3 / 3.0);
+            let round2: Vec<&[u8]> = round2.iter().map(Vec::as_slice).collect();
+            let t0 = Instant::now();
+            let signature = combiner.combine_round2(leaf, &root, &quorum, &rho, &round2).unwrap();
+            c2.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t0 = Instant::now();
+            assert!(wots::verify(&public_key, &root, &signature));
+            ver.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let stat = |name: &str, v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p = |q: f64| v[((v.len() as f64 - 1.0) * q).round() as usize];
+            println!(
+                "TIMING {name}: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms (n={})",
+                p(0.5),
+                p(0.95),
+                p(1.0),
+                v.len()
+            );
+        };
+        stat("round 1 share, per signer", &mut r1);
+        stat("combine round 1 + check rho (combiner)", &mut c1);
+        stat("round 2 shares incl. durable leaf record, per signer", &mut r2);
+        stat("combine round 2 (combiner, public data)", &mut c2);
+        stat("verify (leanVM verifier)", &mut ver);
+    }
+
     #[test]
     fn a_combiner_from_public_data_alone_gives_the_signature_of_the_signers() {
         let multi = Ranges::canonical(vec![(0, 3), ((1 << 24) + 100, (1 << 24) + 103)]).unwrap();
