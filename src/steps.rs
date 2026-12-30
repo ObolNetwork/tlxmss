@@ -1018,8 +1018,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_steps_give_the_signature_of_the_networked_signer_at_2_of_3_3_of_5_and_3_of_4() {
-        for (n, t) in [(3, 2), (5, 3), (4, 3)] {
+    fn the_steps_give_the_signature_of_the_networked_signer_at_2_of_3_3_of_5_3_of_4_4_of_6_and_4_of_7() {
+        for (n, t) in [(3, 2), (5, 3), (4, 3), (6, 4), (7, 4)] {
             let dirs = dealt_shape(n, t);
             let signers = steps(&dirs, "step-records");
             let networked: Vec<ThresholdSigner> = dirs
@@ -1042,6 +1042,25 @@ pub(crate) mod tests {
                     .unwrap();
                 assert_eq!(signature, expected, "{t}-of-{n}, leaf {leaf}");
             }
+        }
+    }
+
+    #[test]
+    fn every_quorum_of_a_dealt_key_at_4_of_6_and_4_of_7_gives_one_signature() {
+        for (n, t) in [(6, 4), (7, 4)] {
+            let dirs = dealt_shape(n, t);
+            let signers = steps(&dirs, "records");
+            let public_key = signers[0].key().public_key();
+            let (leaf, root) = (4, [0x5a; MESSAGE_LEN]);
+            let signatures: Vec<Signature> = quorums(n, t)
+                .iter()
+                .map(|quorum| step_sign(&signers, leaf, &root, quorum).unwrap())
+                .collect();
+            assert!(wots::verify(&public_key, &root, &signatures[0]), "{t}-of-{n}");
+            assert!(
+                signatures.iter().all(|signature| *signature == signatures[0]),
+                "{t}-of-{n}"
+            );
         }
     }
 
