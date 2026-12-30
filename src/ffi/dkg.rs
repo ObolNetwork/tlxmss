@@ -223,8 +223,8 @@ impl TlxmssDkg {
     }
 }
 
-/// Checks that the DKG supports a `t`-of-`n` key: 2-of-3, 3-of-4, 3-of-5 and other `t`-of-`(2t - 1)` shapes, not 5-of-7
-/// or 5-of-6.
+/// Checks that the DKG supports a `t`-of-`n` key: the shapes with `m + 1 <= t <= n - m` (2-of-3, 3-of-4, 4-of-6, 4-of-7,
+/// ...) and the accepted-gap shape 5-of-7; not 5-of-6.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char, err_len: usize) -> i32 {
     unsafe {

@@ -1143,16 +1143,21 @@ a fuzz job (load about 12), in collector mode with batches of 128 chains and 24 
   of the MPC term agrees, and no operator aborts. The honest operators still end with one consistent key. At a planted
   address the public rows and commitments are not those of the seeds: a signing there fails, unless $D$ undoes its
   change in its own parts.
-- **Why it changes no claim.** 5-of-7 tolerates two Byzantine operators. $D$ has three, and three is already past what
-  the shape claims:
+- **What the claim covers.** 5-of-7 targets two faulty operators under a fixed membership and static corruption
+  model. The honest-holder condition holds for two faults; the guarantee first ceases at three, the maximum this static
+  ceremony model considers. Larger coalitions, adaptive corruption and simultaneous extra outages are outside the claim.
+  Three operators are also past the shape's runtime bounds:
   - $S_D$ has 3 holders, so every quorum of 5 contains a member of $D$, which supplies $S_D$'s part. PRAWNS has no
     robustness, so $D$ can already make any signature fail, or succeed only with its help, without the gap.
   - Three operators exceed the two that 5-of-7 can lose and stay live, and three equivocators can already get two
     messages signed at one leaf.
 - **What it doesn't give.** Privacy holds ($D$ already knows $f_{S_D}$), honest copies stay consistent, and no
   operator outside $D$ can use the gap. A coalition of two can't use it at all.
-- **The alternative,** the PRF evaluated inside the MPC for these terms, would cost about 35 times the key-generation
-  traffic. That buys nothing against a coalition that already sits in every quorum.
+- **What remains different.** A completed ceremony outside the bound may leave some duties unable to sign reliably.
+  That isn't the same as a failed ceremony or a refusal at signing time: detection, recovery and audit differ, and a
+  missing signature is no proof that a planted leaf was never used. Keep durable state after an uncertain completion.
+- **The alternative,** the PRF evaluated inside the MPC for these terms, would give full integrity up to m at about 35
+  times the key-generation traffic. It isn't adopted.
 - **5-of-6 stays refused.** It tolerates one Byzantine operator, as 4-of-6 does with no gap, and its signing terms would
   need two receivers in the conversion.
 - The test `three_colluders_who_hold_every_copy_of_a_5_of_7_signing_term_plant_a_value_that_no_honest_operator_sees`

@@ -70,11 +70,13 @@ would tolerate none, so it is refused.
 
 A trusted dealer would lift the MPC bound but not the equivocation bound.
 
-**5-of-7's accepted gap.** At 5-of-7 the three holders of one signing term hold every copy of it, so if those three
-collude during key generation they can plant values that no honest operator checks. Leaves they plant fail to sign,
-or sign only with their help. Three colluders are already past what 5-of-7 claims: they sit in every signing quorum
-and can already stop any signature, and three equivocators can already get two messages signed at one leaf. So the
-gap changes neither bound, and the DKG accepts the shape ([`doc/dkg.md` §4.7](doc/dkg.md)).
+**5-of-7's accepted gap.** 5-of-7 targets two faulty operators under a fixed membership and static corruption model.
+During key generation the honest-holder condition holds for two faults but is not guaranteed at three: the three
+holders of one signing term hold every copy of it, so if they collude they can plant values that no honest operator
+checks, and leaves they plant may fail to sign or sign only with their help. A completed ceremony outside that bound may
+leave some duties unable to sign reliably. Three-fault ceremony integrity, adaptive security and simultaneous
+additional outages are outside the claim. The DKG accepts the shape as a named exception
+([`doc/dkg.md` §4.7](doc/dkg.md)).
 
 ## Usage
 
