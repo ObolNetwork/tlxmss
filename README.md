@@ -49,25 +49,16 @@ signature, which clients verify exactly as they verify a solo validator's.
 
 ## Cluster security
 
-Each cell is the number of compromised operators the cluster tolerates before a forgery.
+Which shapes are supported, and how many corrupt or offline operators each tolerates, is in one table in pqdv:
+[cluster shapes and security](https://github.com/ObolNetwork/pqdv/blob/main/docs/dv-architecture.md#cluster-shapes-and-security).
+In short, the limits are:
+- `t − 1`, the threshold;
+- `m = floor((n-1)/2)`, the hash-only MPC's honest majority;
+- the leaf: two messages at one leaf open a forgery. That bound depends on the agreement quorum `Q`, at `2Q − n − 1`,
+  and on the signing quorums, at `2t − n − 1`.
 
-| Cluster | BLS | leanXMSS, DKG, strict agreement | leanXMSS, DKG, QBFT agreement |
-|---|---|---|---|
-| 2-of-3 | 1 | 1 | 0 |
-| 3-of-4 | 2 | 1 | 1 |
-| 3-of-5 | 2 | 2 | 2 |
-| 5-of-7 (not yet supported) | 4 | 3 | 2 |
-
-Three limits are at work:
-- **The MPC.** A hash-only MPC keeps its secrets only while fewer than half the operators are corrupt, so a DKG key
-  tolerates at most `m = floor((n-1)/2)`.
-- **Equivocation.** A one-time key must sign one message per leaf. If the agreement layer can be split, two quorums can
-  sign two messages at one leaf, and two signatures at one leaf allow a forgery at roughly 2^54–2^62 hashes. So the
-  bound is also `2·Q − n − 1` for an agreement quorum `Q`.
-  - "Strict agreement" is this crate's built-in acknowledgement round. Its quorum is `floor((n+t-1)/2) + 1`: all `n`
-    for 2-of-3 and 3-of-4, and 4 of 5 for 3-of-5.
-  - QBFT agreement uses QBFT's quorum, which trades this bound for liveness.
-- **The threshold.** `t − 1`, as for BLS.
+This crate's built-in acknowledgement round is one such agreement layer. Its default quorum is `floor((n+t-1)/2) + 1`:
+all `n` for 2-of-3 and 3-of-4, and 4 of 5 for 3-of-5. charon uses QBFT's quorum instead.
 
 The round ends as soon as `Q` operators acknowledge the same leaf and message; the signers are then `t` of those
 acknowledgers. A silent or refusing operator costs liveness only, so 3-of-5 keeps signing with one operator down, while
