@@ -1063,7 +1063,7 @@ mod tests {
         let dirs = temp_dirs(7);
         let paths: Vec<PathBuf> = dirs.iter().map(|dir| out(dir)).collect();
         let mut refused = DealSpec {
-            threshold: 5,
+            threshold: 6,
             operators: 7,
             ..spec.clone()
         };

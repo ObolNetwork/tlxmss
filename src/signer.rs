@@ -884,6 +884,11 @@ mod tests {
         a_dkg_exports_and_every_quorum_signs(7, 4);
     }
 
+    #[test]
+    fn after_a_dkg_at_5_of_7_every_one_of_the_21_quorums_signs() {
+        a_dkg_exports_and_every_quorum_signs(7, 5);
+    }
+
     /// Dealt key shares of 8 keys at 2-of-3, from their directories.
     fn dealt(dirs: &[TempDir]) -> Vec<KeyShare> {
         dealer::keygen(dirs, 8, &mut StdRng::from_os_rng());

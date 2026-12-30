@@ -37,7 +37,7 @@ signature, which clients verify exactly as they verify a solo validator's.
 
 | | |
 |---|---|
-| **Cluster shapes** | 2-of-3, 3-of-4, 3-of-5, 4-of-6 and 4-of-7 (the MPC runs on its own sharing where $n \ne 2t - 1$; see [`doc/dkg.md` §4](doc/dkg.md)). Every quorum of each signs in the tests. 5-of-7 and 5-of-6 are refused for now. |
+| **Cluster shapes** | 2-of-3, 3-of-4, 3-of-5, 4-of-6 and 4-of-7, and 5-of-7 with an accepted integrity gap (the MPC runs on its own sharing where $n \ne 2t - 1$; see [`doc/dkg.md` §4](doc/dkg.md)). Every quorum of each signs in the tests. 5-of-6 is refused. |
 | **Keys** | Pruned single-tree keys over up to 16 ranges of leaves (a power-of-two prefix is one range). Deterministic DV leaf layouts, `gasper-v0` for `pq` and `orbit-v0` for `pq-orbit` ([`src/layout.rs`](src/layout.rs)), with a devnet lifetime of about 8 weeks. A VRF seed the operators draw together, so RANDAO needs no threshold round. |
 | **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "leanxmss-threshold-prawns-v0"`) holds the 227 B secret (2-of-3, with a VRF seed), the SSZ `ThresholdShare` of the [threshold keystore ERC](vectors/erc/README.md). A byte-identical SSZ cache of public rows, 4,820 B per leaf, can be recovered from any operator. The formats are v0: they change without migration until a key runs on a public devnet, and are versioned from then on. |
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
@@ -69,6 +69,12 @@ drops the bound against a coalition that corrupts after the DKG erased its MPC k
 would tolerate none, so it is refused.
 
 A trusted dealer would lift the MPC bound but not the equivocation bound.
+
+**5-of-7's accepted gap.** At 5-of-7 the three holders of one signing term hold every copy of it, so if those three
+collude during key generation they can plant values that no honest operator checks. Leaves they plant fail to sign,
+or sign only with their help. Three colluders are already past what 5-of-7 claims: they sit in every signing quorum
+and can already stop any signature, and three equivocators can already get two messages signed at one leaf. So the
+gap changes neither bound, and the DKG accepts the shape ([`doc/dkg.md` §4.7](doc/dkg.md)).
 
 ## Usage
 
