@@ -37,7 +37,7 @@ signature, which clients verify exactly as they verify a solo validator's.
 
 | | |
 |---|---|
-| **Cluster shapes** | 2-of-3, 3-of-5, and 3-of-4 (the MPC runs on its own sharing; see [`doc/dkg.md` §4](doc/dkg.md)). 5-of-7 and 5-of-6 are refused for now. |
+| **Cluster shapes** | 2-of-3, 3-of-4, 3-of-5, 4-of-6 and 4-of-7 (the MPC runs on its own sharing where $n \ne 2t - 1$; see [`doc/dkg.md` §4](doc/dkg.md)). Every quorum of each signs in the tests. 5-of-7 and 5-of-6 are refused for now. |
 | **Keys** | Pruned single-tree keys over up to 16 ranges of leaves (a power-of-two prefix is one range). Deterministic DV leaf layouts, `gasper-v0` for `pq` and `orbit-v0` for `pq-orbit` ([`src/layout.rs`](src/layout.rs)), with a devnet lifetime of about 8 weeks. A VRF seed the operators draw together, so RANDAO needs no threshold round. |
 | **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "leanxmss-threshold-prawns-v0"`) holds the 227 B secret (2-of-3, with a VRF seed), the SSZ `ThresholdShare` of the [threshold keystore ERC](vectors/erc/README.md). A byte-identical SSZ cache of public rows, 4,820 B per leaf, can be recovered from any operator. The formats are v0: they change without migration until a key runs on a public devnet, and are versioned from then on. |
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
@@ -253,6 +253,21 @@ A run of `dkg --leaves 1024` with all operators on one host (12 vCPUs, 31 GiB, s
 | 2-of-3 |   $7.8$ s | $198$ / $100$                           |         $904$ MB  |      $668$–$684$ MB   |
 | 3-of-5 |  $30.2$ s | $198$ / $100$                           |  $1.097$–$1.099$ GB |   $1.44$–$1.58$ GB  |
 | 3-of-4 |  $24.9$ s | $199$ / $101$                           |  $1.136$–$1.139$ GB |   $0.82$–$0.91$ GB  |
+
+**4-of-6 and 4-of-7 beside 3-of-4** (2026-12-30, bindings-v0.26.0, one `bench/run.py --t 3 4 4 --n 4 6 7 --leaves 512
+--concurrency 8` run with every operator on one host of 12 threads shared with other jobs, at `nice -n 10`):
+
+| Group | Sent per leaf per operator (mean / max) | Ratio to 3-of-4 | Wall time, 512 leaves | Rounds (chains / commitments) | Peak RSS per operator |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 3-of-4 | $1{,}423{,}845$ / $1{,}427{,}053$ B | $1$ | $27.3$ s | $199$ / $101$ | $0.44$–$0.49$ GB |
+| 4-of-6 | $1{,}559{,}746$ / $1{,}569{,}377$ B | $1.095$ | $58.9$ s | $199$ / $101$ | $1.07$–$1.31$ GB |
+| 4-of-7 | $1{,}547{,}366$ / $1{,}550{,}315$ B | $1.087$ | $121.3$ s | $198$ / $100$ | $1.81$–$2.26$ GB |
+
+Traffic per operator grows by under 10%. The wall times grow mostly because six or seven operators share the host's
+CPUs; with one machine per operator the time is set by upload, so it grows by about the same 10%. Every quorum of
+each shape signs, and the signatures pass `verify`, in the tests `after_a_dkg_at_4_of_6_every_one_of_the_15_quorums_signs`
+and `after_a_dkg_at_4_of_7_every_one_of_the_35_quorums_signs` (DKG) and
+`every_quorum_of_a_dealt_key_at_4_of_6_and_4_of_7_gives_one_signature` (dealer).
 
 The signatures of the 2-of-3 and 3-of-5 runs, at leaves $0$, $1$ and $1023$, pass `verify`, and another message fails it. The 3-of-4 row is a later run of `bench/run.py --t 3 --n 4` on the same host with a fuzz job beside it: $1{,}110{,}804$ B per leaf per operator on average ($1.26\times$ 2-of-3; the model of the design note gives $1{,}108{,}206$ B), and at $4{,}096$ leaves $89.4$ s and $0.90$–$1.04$ GB. Its signatures at 4 leaves pass `verify`.
 
