@@ -400,7 +400,7 @@ mod tests {
         guard.import_used(&imported.ranges);
         guard.raise_floor(0, 0).unwrap();
         all_closed(&guard, &[(0, 0)]);
-        // The other one-offs stay open: the preregistration at 1, the exit at 2.
+        // The other one-offs stay open: the deposit proof at 1, the exit at 2.
         guard.acquire(1, &[1; MESSAGE_LEN]).unwrap();
         guard.acquire(2, &[2; MESSAGE_LEN]).unwrap();
         // Our export of the same record reads back in the format the deposit tool writes.

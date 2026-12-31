@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod dealer;
+pub mod deposit;
 pub mod dkg;
 #[cfg(test)]
 mod erc_vectors;

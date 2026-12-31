@@ -318,13 +318,13 @@ impl KeyShare {
     }
 
     /// Refuses a spare one-off leaf (3 up to the end of the one-off region) of a key whose keystore names a layout:
-    /// only an explicit re-bind of the preregistration signs there ([`crate::steps::Signer::one_off_shares`]). The
+    /// only an explicit re-bind of the deposit proof signs there ([`crate::steps::Signer::one_off_shares`]). The
     /// steps, the C ABI and the networked signer all check it.
     pub fn check_spare(&self, leaf: u32) -> Result<(), String> {
         let end = self.layout().and_then(crate::layout::one_off_end_of);
         match end.is_some_and(|end| (crate::layout::FIRST_SPARE_LEAF..end).contains(&leaf)) {
             true => Err(format!(
-                "leaf {leaf} is a spare one-off leaf: only an explicit re-bind of the preregistration signs there"
+                "leaf {leaf} is a spare one-off leaf: only an explicit re-bind of the deposit proof signs there"
             )),
             false => Ok(()),
         }

@@ -30,11 +30,11 @@
 //!   decrypts a share, so a DV client that only combines holds no key material. A [`Signer`] combines with the same
 //!   code.
 //!
-//! - One-offs ([`crate::layout::OneOff`]) sign at fixed leaves: the proof of possession at 0, the preregistration at 1,
+//! - One-offs ([`crate::layout::OneOff`]) sign at fixed leaves: the proof of possession at 0, the deposit proof at 1,
 //!   the exit at 2. The guard already gives their policy: an identical re-sign is idempotent and another message at a
-//!   used leaf is refused, so the preregistration is signed once and the canonical messages never twice. For a key
+//!   used leaf is refused, so the deposit proof is signed once and the canonical messages never twice. For a key
 //!   whose keystore names a layout, [`Signer::round2_shares`] refuses the spare leaves from 3: a re-bind of the
-//!   preregistration there goes only through [`Signer::one_off_shares`] with [`OneOffRequest::Rebind`], the explicit
+//!   deposit proof there goes only through [`Signer::one_off_shares`] with [`OneOffRequest::Rebind`], the explicit
 //!   flag, and is recorded in the one-off partition's record like any leaf.
 //!
 //! Release a round-1 part only once the message at the key is fixed, as `doc/sign.md`, 4.1, asks: with a value of
@@ -50,7 +50,7 @@ pub use crate::guard::Mode;
 use crate::guard::{Identity, LeafGuard};
 use crate::interchange::{self, Imported};
 use crate::keystore::{CacheId, Keystore, Origin};
-use crate::layout::{self, FIRST_SPARE_LEAF, OneOff, POP_LEAF, PREREGISTRATION_LEAF, REBIND_LAST_LEAF};
+use crate::layout::{self, DEPOSIT_PROOF_LEAF, FIRST_SPARE_LEAF, OneOff, POP_LEAF, REBIND_LAST_LEAF};
 use crate::prawns::{self, MASK, MASK_ROUND1};
 use crate::ranges::Ranges;
 use crate::signer::{KeyShare, PublicTree, Signature};
@@ -480,14 +480,15 @@ fn check_pin(keystore: &Keystore, pin: &Pin) -> Result<(), String> {
 pub enum OneOffRequest {
     /// The EIP-8483 proof of possession at leaf 0, a canonical message.
     ProofOfPossession,
-    /// The EIP-8205 preregistration at leaf 1: signed once, again only for the identical binding.
-    Preregistration,
+    /// The EIP-8394 deposit proof of possession at leaf 1 ([`crate::deposit::message`]): signed once, again only for
+    /// the identical configuration.
+    DepositProof,
     /// The voluntary exit at leaf 2, a canonical message.
     Exit,
-    /// The explicit flag of a re-bind: a different preregistration binding at the spare leaf `3 + spare`, at most
-    /// [`REBIND_LAST_LEAF`]. The caller names the leaf, so all operators sign at the same one whatever their records
-    /// hold. It is refused for a key with no binding at leaf 1, and for a binding that a one-off leaf holds already;
-    /// it warns [`layout::REBIND_WARNING`].
+    /// The explicit flag of a re-bind: a deposit proof of a different configuration at the spare leaf `3 + spare`, at
+    /// most [`REBIND_LAST_LEAF`]. The caller names the leaf, so all operators sign at the same one whatever their
+    /// records hold. It is refused for a key with no deposit proof at leaf 1, and for a proof that a one-off leaf holds
+    /// already; it warns [`layout::REBIND_WARNING`].
     Rebind { spare: u32 },
 }
 
@@ -496,7 +497,7 @@ impl OneOffRequest {
     pub fn kind(self) -> OneOff {
         match self {
             OneOffRequest::ProofOfPossession => OneOff::ProofOfPossession,
-            OneOffRequest::Preregistration => OneOff::Preregistration,
+            OneOffRequest::DepositProof => OneOff::DepositProof,
             OneOffRequest::Exit => OneOff::Exit,
             OneOffRequest::Rebind { spare } => OneOff::Spare(spare),
         }
@@ -800,15 +801,15 @@ impl Signer {
     }
 
     /// The round-2 part of the one-off `request` for `root` in `quorum`, at its fixed leaf ([`OneOffRequest::leaf`],
-    /// where round 1 ran). The proof of possession, the preregistration and the exit are [`Signer::round2_shares`] at
+    /// where round 1 ran). The proof of possession, the deposit proof and the exit are [`Signer::round2_shares`] at
     /// leaves 0, 1 and 2: the guard refuses another root at a used leaf and repeats an identical one, so the
-    /// preregistration is signed once. A re-bind ([`OneOffRequest::Rebind`]) reads the one-off partition's record: it
-    /// is refused unless leaf 1 holds another binding, and refused for a binding that leaf 1 or another spare holds
+    /// deposit proof is signed once. A re-bind ([`OneOffRequest::Rebind`]) reads the one-off partition's record: it
+    /// is refused unless leaf 1 holds another deposit proof, and refused for a proof that leaf 1 or another spare holds
     /// already; it then signs at the spare leaf, which the record keeps, and returns [`layout::REBIND_WARNING`]. Sign
     /// one-offs from the same records every time: the policy is only as good as the record it reads.
     ///
-    /// A tool also checks the chain before it signs a preregistration: it refuses if the chain shows a preregistration,
-    /// a pending deposit or a validator for the key. The records cannot see those.
+    /// A tool also checks the chain before it signs a deposit proof: it refuses if the EIP-8394 registry shows the key
+    /// occupied or preregistered, or the chain a pending deposit or a validator for it. The records cannot see those.
     pub fn one_off_shares(
         &self,
         request: OneOffRequest,
@@ -820,13 +821,13 @@ impl Signer {
         let refuse = |reason: String| Err(StepError::Refused(reason));
         let warning = match request {
             OneOffRequest::ProofOfPossession | OneOffRequest::Exit => None,
-            OneOffRequest::Preregistration => {
+            OneOffRequest::DepositProof => {
                 let region = self.one_off_record()?;
-                match region.root(PREREGISTRATION_LEAF) {
+                match region.root(DEPOSIT_PROOF_LEAF) {
                     Some(bound) if bound != *root => {
                         return refuse(format!(
-                            "leaf {PREREGISTRATION_LEAF} holds another binding: a key is bound once; a different \
-                             binding needs a new key, or an explicit re-bind at a spare leaf"
+                            "leaf {DEPOSIT_PROOF_LEAF} holds another deposit proof: a key proves one configuration; \
+                             a different one needs a new key, or an explicit re-bind at a spare leaf"
                         ));
                     }
                     _ => None,
@@ -834,16 +835,16 @@ impl Signer {
             }
             OneOffRequest::Rebind { .. } => {
                 let region = self.one_off_record()?;
-                match region.root(PREREGISTRATION_LEAF) {
+                match region.root(DEPOSIT_PROOF_LEAF) {
                     None => {
                         return refuse(format!(
-                            "leaf {PREREGISTRATION_LEAF} holds no binding: sign the preregistration there; a re-bind \
-                             is only for a key that is bound"
+                            "leaf {DEPOSIT_PROOF_LEAF} holds no deposit proof: sign it there; a re-bind is only for \
+                             a key that holds one"
                         ));
                     }
                     Some(bound) if bound == *root => {
                         return refuse(format!(
-                            "leaf {PREREGISTRATION_LEAF} holds this binding: re-sign it there"
+                            "leaf {DEPOSIT_PROOF_LEAF} holds this deposit proof: re-sign it there"
                         ));
                     }
                     Some(_) => {}
@@ -851,7 +852,7 @@ impl Signer {
                 let held = (FIRST_SPARE_LEAF..=REBIND_LAST_LEAF)
                     .find(|&spare| spare != leaf && region.root(spare) == Some(*root));
                 if let Some(spare) = held {
-                    return refuse(format!("spare leaf {spare} holds this binding: re-sign it there"));
+                    return refuse(format!("spare leaf {spare} holds this deposit proof: re-sign it there"));
                 }
                 Some(layout::REBIND_WARNING)
             }
@@ -861,13 +862,13 @@ impl Signer {
     }
 
     /// The record of the one-off partition, while it still shows the fixed leaves and the re-bind spares: a window
-    /// that slid past leaf 1 cannot show a binding.
+    /// that slid past leaf 1 cannot show a deposit proof.
     fn one_off_record(&self) -> Result<crate::guard::Region, StepError> {
         let region = self.guard.state(POP_LEAF).map_err(StepError::Refused)?;
-        match region.first == POP_LEAF && region.base <= u64::from(PREREGISTRATION_LEAF) {
+        match region.first == POP_LEAF && region.base <= u64::from(DEPOSIT_PROOF_LEAF) {
             true => Ok(region),
             false => Err(StepError::Refused(format!(
-                "the one-off record no longer shows leaf {PREREGISTRATION_LEAF}: its window starts at {}",
+                "the one-off record no longer shows leaf {DEPOSIT_PROOF_LEAF}: its window starts at {}",
                 region.base
             ))),
         }
@@ -2061,7 +2062,7 @@ pub(crate) mod tests {
         Ok((signature, parts[0].warning))
     }
 
-    /// The proof of possession, the preregistration and the exit sign at leaves 0, 1 and 2, and an identical re-sign of
+    /// The proof of possession, the deposit proof and the exit sign at leaves 0, 1 and 2, and an identical re-sign of
     /// each, after a restart too, gives the same signature and no warning.
     #[test]
     fn one_offs_sign_at_fixed_leaves_and_an_identical_re_sign_is_idempotent() {
@@ -2071,7 +2072,7 @@ pub(crate) mod tests {
         let public_key = signers[0].key().public_key();
         let requests = [
             (OneOffRequest::ProofOfPossession, 0, [0x10; MESSAGE_LEN]),
-            (OneOffRequest::Preregistration, 1, [0x11; MESSAGE_LEN]),
+            (OneOffRequest::DepositProof, 1, [0x11; MESSAGE_LEN]),
             (OneOffRequest::Exit, 2, [0x12; MESSAGE_LEN]),
         ];
         let mut signatures = Vec::new();
@@ -2090,9 +2091,10 @@ pub(crate) mod tests {
     }
 
     /// An EIP-8559 import of leaves 0 and 2 (proof of possession and exit, signed elsewhere) closes exactly those: the
-    /// preregistration at leaf 1 still signs a first binding, while leaves 0 and 2 refuse any message in both rounds.
+    /// deposit proof at leaf 1 still signs a first configuration, while leaves 0 and 2 refuse any message in both
+    /// rounds.
     #[test]
-    fn an_import_of_the_proof_and_the_exit_leaves_the_preregistration_open() {
+    fn an_import_of_the_proof_and_the_exit_leaves_the_deposit_proof_open() {
         let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
         let quorum = [0, 1];
         let signers = one_off_signers(&dirs, "one-offs", Mode::Recover);
@@ -2104,9 +2106,9 @@ pub(crate) mod tests {
             signer.guard().raise_floor(0, 0).unwrap();
         }
         let binding = [0x11; MESSAGE_LEN];
-        let (signature, warning) = one_off_sign(&signers, OneOffRequest::Preregistration, &binding, &quorum).unwrap();
+        let (signature, warning) = one_off_sign(&signers, OneOffRequest::DepositProof, &binding, &quorum).unwrap();
         assert!(wots::verify(&public_key, &binding, &signature));
-        assert_eq!((signature_leaf(&signature), warning), (PREREGISTRATION_LEAF, None));
+        assert_eq!((signature_leaf(&signature), warning), (DEPOSIT_PROOF_LEAF, None));
         for leaf in [POP_LEAF, layout::EXIT_LEAF] {
             let refused = signers[0].round1_share(leaf, &quorum, &[1; ROUND1_CONTEXT_LEN]);
             assert!(matches!(refused, Err(StepError::Refused(reason)) if reason.contains("imported")));
@@ -2114,11 +2116,11 @@ pub(crate) mod tests {
                 assert!(signers[0].guard().acquire(leaf, &root).is_err());
             }
         }
-        // Restarted, the record still shows leaf 1's binding and the imported leaves.
+        // Restarted, the record still shows leaf 1's deposit proof and the imported leaves.
         drop(signers);
         let again = one_off_signers(&dirs, "one-offs", Mode::Resume);
         assert_eq!(
-            one_off_sign(&again, OneOffRequest::Preregistration, &binding, &[1, 2]),
+            one_off_sign(&again, OneOffRequest::DepositProof, &binding, &[1, 2]),
             Ok((signature, None))
         );
         assert!(
@@ -2134,24 +2136,24 @@ pub(crate) mod tests {
         );
     }
 
-    /// A different binding at leaf 1 is refused, by the one-off path and by the generic round 2, after a restart too;
-    /// so is a second exit message: the exit is canonical.
+    /// A deposit proof of another configuration at leaf 1 is refused, by the one-off path and by the generic round 2,
+    /// after a restart too; so is a second exit message: the exit is canonical.
     #[test]
-    fn a_different_binding_or_exit_is_refused_once_its_leaf_is_used() {
+    fn a_different_deposit_proof_or_exit_is_refused_once_its_leaf_is_used() {
         let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
         let quorum = [0, 1];
         let signers = one_off_signers(&dirs, "one-offs", Mode::Provision);
         let (a, b) = ([0xa; MESSAGE_LEN], [0xb; MESSAGE_LEN]);
         let (exit, other_exit) = ([0xe; MESSAGE_LEN], [0xf; MESSAGE_LEN]);
-        one_off_sign(&signers, OneOffRequest::Preregistration, &a, &quorum).unwrap();
+        one_off_sign(&signers, OneOffRequest::DepositProof, &a, &quorum).unwrap();
         let (signature, _) = one_off_sign(&signers, OneOffRequest::Exit, &exit, &quorum).unwrap();
         drop(signers);
         let again = one_off_signers(&dirs, "one-offs", Mode::Resume);
-        let refused = one_off_sign(&again, OneOffRequest::Preregistration, &b, &quorum);
-        assert!(matches!(refused, Err(StepError::Refused(reason)) if reason.contains("another binding")));
-        let rho = round1_rho(&again, PREREGISTRATION_LEAF, &quorum);
+        let refused = one_off_sign(&again, OneOffRequest::DepositProof, &b, &quorum);
+        assert!(matches!(refused, Err(StepError::Refused(reason)) if reason.contains("another deposit proof")));
+        let rho = round1_rho(&again, DEPOSIT_PROOF_LEAF, &quorum);
         let refused = Err(StepError::Refused("leaf 1 holds another root".into()));
-        assert_eq!(again[0].round2_shares(PREREGISTRATION_LEAF, &b, &quorum, &rho), refused);
+        assert_eq!(again[0].round2_shares(DEPOSIT_PROOF_LEAF, &b, &quorum, &rho), refused);
         let refused = Err(StepError::Refused("leaf 2 holds another root".into()));
         assert_eq!(one_off_sign(&again, OneOffRequest::Exit, &other_exit, &quorum), refused);
         assert_eq!(
@@ -2161,8 +2163,8 @@ pub(crate) mod tests {
     }
 
     /// A spare leaf signs only an explicit re-bind of a bound key: the generic round 2 refuses it for a layout key, a
-    /// re-bind needs a binding at leaf 1 that differs, signs at the leaf that the caller names with the warning, is
-    /// kept across a restart and repeats idempotently. The top re-bind leaf, 15, leaves the exit leaf open.
+    /// re-bind needs a deposit proof at leaf 1 that differs, signs at the leaf that the caller names with the warning,
+    /// is kept across a restart and repeats idempotently. The top re-bind leaf, 15, leaves the exit leaf open.
     #[test]
     fn a_re_bind_signs_at_a_spare_leaf_only_behind_the_flag() {
         let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
@@ -2176,20 +2178,20 @@ pub(crate) mod tests {
             signers[0].round2_shares(FIRST_SPARE_LEAF, &b, &quorum, &rho),
             Err(StepError::Refused(reason)) if reason.contains("spare one-off leaf")
         ));
-        // A re-bind of a key with no binding is refused: it signs at leaf 1.
+        // A re-bind of a key with no deposit proof is refused: it signs at leaf 1.
         assert!(matches!(
             one_off_sign(&signers, rebind(0), &b, &quorum),
-            Err(StepError::Refused(reason)) if reason.contains("holds no binding")
+            Err(StepError::Refused(reason)) if reason.contains("holds no deposit proof")
         ));
-        one_off_sign(&signers, OneOffRequest::Preregistration, &a, &quorum).unwrap();
-        // The binding of leaf 1 again, and a spare past leaf 15, are refused.
+        one_off_sign(&signers, OneOffRequest::DepositProof, &a, &quorum).unwrap();
+        // The deposit proof of leaf 1 again, and a spare past leaf 15, are refused.
         assert!(matches!(
             one_off_sign(&signers, rebind(0), &a, &quorum),
-            Err(StepError::Refused(reason)) if reason.contains("holds this binding")
+            Err(StepError::Refused(reason)) if reason.contains("holds this deposit proof")
         ));
         assert!(rebind(13).leaf().is_err());
         assert!(rebind(u32::MAX).leaf().is_err());
-        // With the flag, the different binding signs at the named spare leaf, with the warning.
+        // With the flag, the different configuration signs at the named spare leaf, with the warning.
         let (signature, warning) = one_off_sign(&signers, rebind(0), &b, &quorum).unwrap();
         assert_eq!(
             (signature_leaf(&signature), warning),
@@ -2202,10 +2204,10 @@ pub(crate) mod tests {
             one_off_sign(&again, rebind(0), &b, &quorum),
             Ok((signature, Some(crate::layout::REBIND_WARNING)))
         );
-        // The same binding at another spare is refused, another binding at the used spare too.
+        // The same proof at another spare is refused, another configuration at the used spare too.
         assert!(matches!(
             one_off_sign(&again, rebind(1), &b, &quorum),
-            Err(StepError::Refused(reason)) if reason.contains("spare leaf 3 holds this binding")
+            Err(StepError::Refused(reason)) if reason.contains("spare leaf 3 holds this deposit proof")
         ));
         let refused = Err(StepError::Refused("leaf 3 holds another root".into()));
         assert_eq!(one_off_sign(&again, rebind(0), &c, &quorum), refused);

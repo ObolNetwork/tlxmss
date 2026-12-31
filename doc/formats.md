@@ -20,9 +20,13 @@ randomizer, the 80 chain values and the 32 path nodes (2,264 bytes). The message
 EIP-8483 registration contracts of ethereum/sys-asm#62 (merged at f5e68060) call. An EIP-8483 registration is
 `bls_pubkey (48) ‖ xmss_pubkey (40) ‖ vrf_root (40) ‖ sweep_threshold (2, little-endian) ‖ signature (2,264)`, 2,394
 bytes; its proof of possession signs `m0 ‖ 0^8` with `m0 = keccak256(keccak256("leanXMSS registration proof of
-possession v1") ‖ uint256(chain_id) ‖ bls_pubkey ‖ xmss_pubkey)`. The EIP-8394 deposit binding of ethereum/EIPs#12968
-(an open draft) signs `keccak256(keccak256("PQ validator deposit v1") ‖ uint256(chain_id) ‖ contract ‖ xmss_pubkey ‖
-vrf_root ‖ withdrawal_credentials ‖ sweep_threshold (8, little-endian gwei)) ‖ 0^8`. `demo/prereg.py` writes both.
+possession v1") ‖ uint256(chain_id) ‖ bls_pubkey ‖ xmss_pubkey)`. The EIP-8394 deposit proof of possession of
+ethereum/EIPs#12968 (1917feab, an open draft) signs
+`keccak256(keccak256("PQ validator deposit v1") ‖ uint256(chain_id) ‖ configuration) ‖ 0^8`, where `configuration` is
+the SSZ `ValidatorDepositRequest` without `amount`: `xmss_pubkey (40) ‖ vrf_root (40) ‖ execution_address (20) ‖
+max_effective_balance (8, little-endian gwei)`, 108 bytes
+([`src/deposit.rs`](../src/deposit.rs)). The same proof serves a direct deposit (tag `0x07`, 2,380 bytes after the tag)
+and a preregistration (`0x0b`, 2,372 bytes). `demo/prereg.py` writes both.
 
 ## Keystore (JSON)
 
@@ -202,25 +206,28 @@ record of the format above; the format does not change. Its leaves are fixed per
 | Leaf | One-off | Policy |
 | --- | --- | --- |
 | 0 | EIP-8483 registration proof of possession | canonical message: a re-sign is idempotent, another message refused |
-| 1 | EIP-8205 withdrawal-credentials preregistration | signed once: for a key with no binding, again only for the identical binding |
+| 1 | EIP-8394 deposit proof of possession | signed once: for a key with none, again only for the identical configuration |
 | 2 | voluntary exit | canonical message: a re-sign is idempotent, another message refused |
-| 3 to 15 | spare: a re-bind of the preregistration, behind an explicit flag | the record keeps the re-bind's root like any leaf |
+| 3 to 15 | spare: a re-bind of the deposit proof, behind an explicit flag | the record keeps the re-bind's root like any leaf |
 | 16 to 255 | spare (`gasper-v0` only), unused | refused for a layout key |
 
-The window of 64 roots from base 0 holds every leaf from 0 to 63, so the record shows the binding at leaf 1, any re-bind
-and the exit. `Signer::one_off_shares` reads it: it refuses a different binding when leaf 1 holds another root, and a
-re-bind (`OneOffRequest::Rebind`) unless leaf 1 holds a different binding and no other re-bind leaf holds this one. A
+The window of 64 roots from base 0 holds every leaf from 0 to 63, so the record shows the deposit proof at leaf 1, any
+re-bind and the exit. `Signer::one_off_shares` reads it: it refuses a different configuration when leaf 1 holds another
+root, and a re-bind (`OneOffRequest::Rebind`) unless leaf 1 holds a different proof and no other re-bind leaf holds this
+one. A
 re-bind is capped at leaf 15 in both layouts: a leaf of 64 or more would slide the window past the fixed leaves and
 close an unsigned exit. For a key whose keystore names a layout, the generic round 2, the C ABI and the networked
 signer refuse every spare leaf (`KeyShare::check_spare`), so a re-bind needs the flag, which only the Rust API has
-for now. A re-bind does not revoke the earlier binding: whoever holds it can submit it, and resubmit it
-after it expires, so a re-bind only helps if the earlier binding was never published.
+for now. A re-bind does not revoke the earlier proof: while the key is unused, whoever holds it can deposit or
+preregister its configuration (a preregistration needs no ETH and names no payer), which then occupies the key for
+good, so a re-bind only helps if the earlier proof was never published.
 
 One-off signing is meant to run from one keystore copy with its own records, possibly on an admin box, while the
 production signer keeps the duty partitions; each layout region is a separate partition either way. Sign one-offs
 from the same records every time: the policy is only as good as the record it reads. Today a records directory holds
 every partition of the key, so each copy keeps its own directory and uses only its share of it. The records cannot see
-the chain: a tool also refuses a preregistration when the chain shows one, a pending deposit or a validator for the key.
+the chain: a tool also refuses a deposit proof when the EIP-8394 registry shows the key occupied or preregistered, or
+the chain a pending deposit or a validator for it.
 
 ### Precomputed round 1 of the one-offs (`one_off_rho.json`)
 
@@ -259,7 +266,7 @@ signs from the records (the CLI takes the records' lock).
   - the one-off partition (below leaf `2^24`), whose leaves are fixed per kind, gets exactly the imported leaves
     marked used in its window, each with the reserved root `IMPORTED_ROOT` (`"tlxmss: EIP-8559 imported leaf, no
     root!"`, 40 bytes), which no signing takes; both rounds refuse such a leaf. A file with leaves 0 and 2 (proof of
-    possession and exit) leaves the preregistration at leaf 1 open. A leaf that already holds a root keeps it. Only an
+    possession and exit) leaves the deposit proof at leaf 1 open. A leaf that already holds a root keeps it. Only an
     imported leaf above the window (64 leaves from the base) falls back to the floor;
   - the partition then waits for its fence (`raise_floor`), which keeps the imported leaves closed;
   - the file's `signed_blocks` and `signed_attestations` are counted, not kept: the validator client imports them

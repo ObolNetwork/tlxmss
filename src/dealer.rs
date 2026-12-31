@@ -816,6 +816,56 @@ mod tests {
         assert!(matches!(other, Err(crate::steps::StepError::Refused(_))), "{other:?}");
     }
 
+    /// A dealt key signs its EIP-8394 deposit proof at leaf 1 with the dealer's precomputed `ρ_1`: the message of the
+    /// keystore's chain and configuration, which the unmodified leanXMSS verifier accepts. Every quorum gives the same
+    /// signature, a re-sign is idempotent, and a different configuration at leaf 1 is refused.
+    #[test]
+    fn a_dealt_key_signs_its_deposit_proof_at_leaf_1() {
+        let (dirs, deal) = dealt(&spec(3, 4, Some((0, 15))));
+        let public = Keystore::read(&out(&dirs[0]).join(KEYSTORE_FILE))
+            .unwrap()
+            .public()
+            .unwrap();
+        let address = [0xab; 20];
+        let message = crate::deposit::message_of(&public, address, 2048 * 1_000_000_000).unwrap();
+        let leaf = crate::layout::DEPOSIT_PROOF_LEAF;
+        let rho = deal.one_off_rho.iter().find(|(l, _)| *l == leaf).unwrap().1;
+        let signers: Vec<Signer> = dirs.iter().map(|dir| import(dir)).collect();
+        let sign = |message: &wots::Message, quorum: &[usize]| {
+            let parts: Vec<Vec<u8>> = quorum
+                .iter()
+                .map(|&j| signers[j].one_off_shares(OneOffRequest::DepositProof, message, quorum, &rho))
+                .map(|part| part.map(|part| part.shares))
+                .collect::<Result<_, _>>()?;
+            let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+            Ok::<_, crate::steps::StepError>(
+                signers[quorum[0]]
+                    .combine_round2(leaf, message, quorum, &rho, &parts)
+                    .unwrap(),
+            )
+        };
+        let signature = sign(&message, &[0, 1, 2]).unwrap();
+        assert_eq!(wots::signature_leaf(&signature), Some(leaf));
+        assert!(::lean_xmss::verify(
+            &::lean_xmss::LeanXmssPublicKey::from_bytes(&deal.public_key),
+            &message,
+            &::lean_xmss::LeanXmssSignature::from_bytes(&signature),
+        ));
+        assert_eq!(sign(&message, &[1, 2, 3]), Ok(signature));
+        let other = crate::deposit::message_of(&public, address, 32 * 1_000_000_000).unwrap();
+        assert!(matches!(
+            sign(&other, &[0, 1, 2]),
+            Err(crate::steps::StepError::Refused(reason)) if reason.contains("another deposit proof")
+        ));
+        // A key without a VRF tree has no vrf_root to deposit.
+        let (dirs, _) = dealt(&spec(2, 3, None));
+        let public = Keystore::read(&out(&dirs[0]).join(KEYSTORE_FILE))
+            .unwrap()
+            .public()
+            .unwrap();
+        assert!(crate::deposit::message_of(&public, address, 1).is_err());
+    }
+
     /// The operators of a dealt key share one VRF tree: the same root and slots in every keystore and the same seed in
     /// every share, which gives that root and proofs of the first and the last slot.
     #[test]
