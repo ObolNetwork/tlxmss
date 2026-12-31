@@ -25,6 +25,8 @@ loader that orders the term seeds wrongly fails that vector.
   `verify` of ethereum/lean-xmss's `evm/xmss.py` and its EVM verifier at `3b90ffe` (below). leanVM 0.26 does not
   interoperate with 0.24 or earlier.
 - **Signing quorums.** The first `t` operators and the last `t` operators produce the same signature.
+- **Chain and checksum.** Every keystore has `chain_id` 1 and `role` 0. Its checksum covers the clear fields as the
+  ERC's Keystore section defines it, so a loader that uses ERC-8519's shorter pre-image refuses every vector.
 
 ## Inputs
 
