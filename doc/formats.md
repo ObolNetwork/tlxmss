@@ -32,20 +32,40 @@ version 5 ([`src/keystore.rs`](../src/keystore.rs)). Test vectors are in [`vecto
 
 | Field | Value |
 | --- | --- |
-| `crypto` | ERC-8519: `kdf` (`scrypt`, or `pbkdf2` with `hmac-sha256`; `dklen` 64), `cipher` (`aes-256-ctr` under `dk[0..32]`), `checksum` (`SHA256(dk[32..64] ‖ ciphertext)`) |
+| `crypto` | ERC-8519: `kdf` (`scrypt`, or `pbkdf2` with `hmac-sha256`; `dklen` 64), `cipher` (`aes-256-ctr` under `dk[0..32]`), `checksum` (SHA-256 of ERC-8519's pre-image extended to every clear field below; see [Checksum](#checksum)) |
 | `description` | free text |
 | `scheme` | `"leanxmss-threshold-prawns-v0"`; any other scheme is refused |
 | `pubkey` | hex of the group public key `P ‖ root`, 40 bytes |
 | `path` | `""` |
 | `uuid` | a random UUID v4 |
 | `version` | `5`, the ERC-8519 version |
+| `chain_id` | ERC-8519's: the chain the key is for, `1 ≤ chain_id < 2^31` |
+| `role` | ERC-8519's: `0`, a validator; any other role is refused |
 | `threshold`, `operators`, `index` | `t`, `n` and the operator number |
 | `leaves` | the ranges, `[{"first": 0, "last": 7}, ...]`, canonical (sorted, disjoint, adjacent ranges merged, at most 16) |
 | `layout` | optional: the name and version of the leaf layout, e.g. `"gasper-v0"`, when the export knows it |
 | `vrf` | optional: `{"root": hex of the 40-byte root, "slots": {"first": f, "last": l}}` of the VRF tree |
 | `cache` | `{"sha256": hex, "size": bytes, "hash_tree_root": hex}` of the public cache; `hash_tree_root` (the ERC's proposed field, 32 bytes) is optional on parse, written by every export, checked by a load when present, and required by a signer-only open |
-| `origin` | optional: absent for a key ceremony, `"dealer"` for a key of `tlxmss deal` ([`src/dealer.rs`](../src/dealer.rs)); any other value is refused. Every load states the origin it expects (the unpinned opens a key ceremony's, a pin its `origin`), so a dealer's keystore never loads where a ceremony's is expected. It is not authenticated by the keystore: the DV client binds it in its signed lock |
-| `context` | optional: 32 bytes in hex; tlxmss writes none, and its signing binds no context (the PRAWNS masks are keyed by the pair keys) |
+| `origin` | optional: absent for a key ceremony, `"dealer"` for a key of `tlxmss deal` ([`src/dealer.rs`](../src/dealer.rs)); any other value is refused. Every load states the origin it expects (the unpinned opens a key ceremony's, a pin its `origin`), so a dealer's keystore never loads where a ceremony's is expected. It sits under the checksum, and the DV client binds it in its signed lock too |
+
+### Checksum
+
+ERC-8519 puts the public key under the checksum, so that changing a clear field needs the password. A threshold
+keystore extends that to every clear field a signer pins from. `checksum.message` is `SHA256` of:
+
+```text
+DK_slice (32) | iv (16) | BE32(len(cipher_message)) | cipher_message
+  | pubkey (40) | vrf_root (40; zero without vrf) | BE32(chain_id) | BE32(role)
+  | BE32(threshold) | BE32(operators) | BE32(index) | BE32(vrf.slots.first) | BE32(vrf.slots.last) (zero without vrf)
+  | cache.sha256 (32) | cache.hash_tree_root (32; zero if absent) | BE64(cache.size)
+  | BE32(range count) | BE32(first) | BE32(last) for each range of leaves
+  | BE32(len(layout)) | layout | BE32(len(origin)) | origin   (UTF-8; an absent field has length 0)
+```
+
+`DK_slice` is `decryption_key[32..64]`. The order up to `role` is ERC-8519's. The ciphertext carries its length because
+a share's length depends on `t` and `n`. ERC-8519's two log lifetimes don't apply to a threshold key, whose leaves are
+explicit ranges; the ranges and the VRF slots take their place. The checksum shows only that someone with the password
+wrote the fields. A load still checks each field against the share and the cache.
 
 The decrypted secret is the SSZ serialization of the ERC's `ThresholdShare`, with `MAX_TERMS = 2^16` and
 `MAX_OPERATORS = 32`:
@@ -221,8 +241,8 @@ and `last` both included. `Signer::export_8559` / `import_8559`, `tlxmss_signer_
 `tlxmss_signer_import_8559` and `tlxmss signing-protection export|import` run them. Run them only while no signer
 signs from the records (the CLI takes the records' lock).
 
-- **Chain.** tlxmss knows no chain: the caller gives `genesis_validators_root`, which an export writes and an import
-  must match.
+- **Chain.** The caller gives `genesis_validators_root`, which an export writes and an import must match. The
+  keystore's `chain_id` doesn't stand in for it.
 - **Export.** One item, `pubkey` the 40-byte group key, with the used leaves of every partition, sorted and merged:
   every leaf below the base, each used leaf of the window and the last signed leaf; a pending or exhausted partition
   whole (a pending record may be stale), so export after the fence. `signed_blocks` and `signed_attestations` are

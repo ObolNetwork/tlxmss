@@ -97,6 +97,8 @@ pub struct DealSpec {
     /// The first and last slot of the VRF tree, if the key has one.
     pub vrf_slots: Option<(u32, u32)>,
     pub kdf: Kdf,
+    /// The chain of the keys, the keystores' `chain_id`.
+    pub chain_id: u32,
 }
 
 /// The public outcome of a deal, the same for every operator.
@@ -180,6 +182,9 @@ fn deal_from_seed(
 ) -> Result<Dealt, String> {
     let group = Group::shape(spec.operators, spec.threshold)?;
     check_ack_quorum(group.n, group.t, None)?;
+    if !(1..=crate::keystore::MAX_CHAIN_ID).contains(&spec.chain_id) {
+        return Err(format!("the chain_id {} is not in 1..2^31", spec.chain_id));
+    }
     if out_dirs.len() != group.n || passwords.len() != group.n {
         return Err(format!(
             "a key of {} operators takes {} output directories and passwords, not {} and {}",
@@ -311,6 +316,7 @@ fn write_operators(
             public_key,
             tree: &tree,
             vrf: vrf.map(|vrf| (vrf, vrf_seed)),
+            chain_id: spec.chain_id,
             layout: spec.layout.as_deref(),
             origin: Origin::Dealer,
         };
@@ -611,6 +617,7 @@ mod tests {
             layout_params: None,
             vrf_slots: vrf,
             kdf: SCRYPT,
+            chain_id: 1,
         }
     }
 
@@ -666,7 +673,7 @@ mod tests {
             let rng = &mut rand::rngs::StdRng::from_os_rng();
             dkg::keygen(dir, &network, &ranges, 16, &settings, rng).await.unwrap();
             let (keystore, cache) = (dir.join("ks.json"), dir.join("cache.ssz"));
-            signer::export_layout(dir, &PASSWORD, SCRYPT, Some(ORBIT_V0), &keystore, &cache).unwrap();
+            signer::export_layout(dir, &PASSWORD, SCRYPT, 1, Some(ORBIT_V0), &keystore, &cache).unwrap();
         });
         let (dealt_dirs, dealt) = dealt(&spec(3, 4, Some((0, 15))));
         let mut fields = vec![];

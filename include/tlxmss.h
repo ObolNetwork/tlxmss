@@ -481,19 +481,22 @@ int tlxmss_dkg_stats(const TlxmssDkg *dkg, TlxmssDkgStats *stats, char *err, siz
 /* Stops the ceremony if it runs and frees the handle. A null handle is fine. */
 void tlxmss_dkg_free(TlxmssDkg *dkg);
 
-/* Writes the keystore (scheme "leanxmss-threshold-prawns-v0") and the public cache of the key share in the staging directory `dir`, as
- * `tlxmss export`. The 40-byte public key goes to `public_key` if it is not null. The folders of `keystore` and `cache`
- * must be apart from `dir` (TLXMSS_INVALID otherwise). The password is a byte buffer, as for tlxmss_signer_open. */
+/* Writes the keystore (scheme "leanxmss-threshold-prawns-v0") and the public cache of the key share in the staging
+ * directory `dir`, as `tlxmss export`, for the chain `chain_id`: the keystore's chain_id, 1 <= chain_id < 2^31
+ * (TLXMSS_INVALID otherwise), under the keystore's checksum with the other clear fields. The 40-byte public key goes to
+ * `public_key` if it is not null. The folders of `keystore` and `cache` must be apart from `dir` (TLXMSS_INVALID
+ * otherwise). The password is a byte buffer, as for tlxmss_signer_open. */
 int tlxmss_dkg_export(const char *dir, const uint8_t *password, size_t password_len, uint32_t kdf, uint32_t kdf_param,
-                      const char *keystore, const char *cache, uint8_t *public_key, char *err, size_t err_len);
+                      uint32_t chain_id, const char *keystore, const char *cache, uint8_t *public_key, char *err,
+                      size_t err_len);
 
 /* As tlxmss_dkg_export, with `layout` (a C string, or null for none) as the keystore's `layout`: the name and version
  * of the leaf layout the key was made for, such as "gasper-v0". The cache's SSZ hash_tree_root, which the keystore
  * carries as cache.hash_tree_root, goes to `cache_root` if it is not null: computed in the pass that wrote the cache
  * and its SHA-256. */
 int tlxmss_dkg_export_layout(const char *dir, const uint8_t *password, size_t password_len, uint32_t kdf,
-                             uint32_t kdf_param, const char *layout, const char *keystore, const char *cache,
-                             uint8_t *public_key, uint8_t *cache_root, char *err, size_t err_len);
+                             uint32_t kdf_param, uint32_t chain_id, const char *layout, const char *keystore,
+                             const char *cache, uint8_t *public_key, uint8_t *cache_root, char *err, size_t err_len);
 
 /* Wipes the staging directory after tlxmss_dkg_free: each file of the key share is overwritten with zeros, synced and
  * removed, and the directory is left empty and synced. TLXMSS_OK once all is wiped, or if the directory does not
@@ -526,6 +529,7 @@ typedef struct TlxmssDealSpec {
     uint32_t vrf_last_slot;
     uint32_t kdf;              /* TLXMSS_KDF_*, with kdf_param (0 for the default) */
     uint32_t kdf_param;
+    uint32_t chain_id;         /* the keystores' chain_id, 1 <= chain_id < 2^31 */
 } TlxmssDealSpec;
 
 typedef struct TlxmssDealResult {

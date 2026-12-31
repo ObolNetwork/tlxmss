@@ -336,10 +336,17 @@ impl KeyShare {
     }
 }
 
-/// Writes the keystore of the key share in the `prawns` folder of `dir` to `keystore`, and its cache to `cache`. Both
-/// files must be new.
-pub fn export(dir: &Path, password: &str, kdf: Kdf, keystore: &Path, cache: &Path) -> Result<Keystore, String> {
-    export_layout(dir, password, kdf, None, keystore, cache)
+/// Writes the keystore of the key share in the `prawns` folder of `dir` for the chain `chain_id` to `keystore`, and its
+/// cache to `cache`. Both files must be new.
+pub fn export(
+    dir: &Path,
+    password: &str,
+    kdf: Kdf,
+    chain_id: u32,
+    keystore: &Path,
+    cache: &Path,
+) -> Result<Keystore, String> {
+    export_layout(dir, password, kdf, chain_id, None, keystore, cache)
 }
 
 /// [`export`], with the name and version of the leaf layout the key was made for, if known, as the keystore's
@@ -348,11 +355,12 @@ pub fn export_layout(
     dir: &Path,
     password: &str,
     kdf: Kdf,
+    chain_id: u32,
     layout: Option<&str>,
     keystore: &Path,
     cache: &Path,
 ) -> Result<Keystore, String> {
-    let (public, share) = export_parts(dir, layout, cache)?;
+    let (public, share) = export_parts(dir, chain_id, layout, cache)?;
     let written = Keystore::new(&share, &public, password, kdf);
     written.write(keystore)?;
     Ok(written)
@@ -360,7 +368,12 @@ pub fn export_layout(
 
 /// The clear fields and the share of the key in the `prawns` folder of `dir`, after it writes the cache to the new file
 /// `cache`.
-pub(crate) fn export_parts(dir: &Path, layout: Option<&str>, cache: &Path) -> Result<(Public, Share), String> {
+pub(crate) fn export_parts(
+    dir: &Path,
+    chain_id: u32,
+    layout: Option<&str>,
+    cache: &Path,
+) -> Result<(Public, Share), String> {
     let key = KeyShare::from_prawns(dir)?;
     let PublicTree::File(tree) = &key.tree else {
         unreachable!("a key from a directory has its tree file")
@@ -378,6 +391,7 @@ pub(crate) fn export_parts(dir: &Path, layout: Option<&str>, cache: &Path) -> Re
         tree,
         // A ceremony without a VRF tree still derives a VRF seed; the share holds it only when the key has the tree.
         vrf: vrf.zip(key.vrf_seed.as_deref()),
+        chain_id,
         layout,
         origin: Origin::Ceremony,
     };
@@ -393,6 +407,8 @@ pub(crate) struct ShareParts<'a> {
     pub tree: &'a Tree,
     /// The VRF tree and its seed, if the key has one.
     pub vrf: Option<(Vrf, &'a [u8; 32])>,
+    /// The chain the key is for, the keystore's `chain_id`.
+    pub chain_id: u32,
     pub layout: Option<&'a str>,
     pub origin: Origin,
 }
@@ -403,6 +419,7 @@ pub(crate) fn export_share(parts: &ShareParts, cache: &Path) -> Result<(Public, 
     let cache = cache::export(parts.tree, &parts.public_key, cache)?;
     let public = Public {
         pubkey: parts.public_key,
+        chain_id: parts.chain_id,
         threshold: parts.group.t as u32,
         operators: parts.group.n as u32,
         index: parts.operator.id as u32,
@@ -410,7 +427,6 @@ pub(crate) fn export_share(parts: &ShareParts, cache: &Path) -> Result<(Public, 
         layout: parts.layout.map(str::to_string),
         vrf: parts.vrf.map(|(vrf, _)| vrf),
         cache,
-        context: None,
         origin: parts.origin,
     };
     let share = Share::of(parts.group, parts.operator, parts.vrf.map(|(_, seed)| seed));
@@ -663,7 +679,7 @@ mod tests {
         dirs.iter()
             .map(|dir| {
                 let (keystore, cache) = (dir.join("keystore.json"), dir.join("cache.ssz"));
-                let written = export(dir, &PASSWORD, FAST, &keystore, &cache).unwrap();
+                let written = export(dir, &PASSWORD, FAST, 1, &keystore, &cache).unwrap();
                 let read = Keystore::read(&keystore).unwrap();
                 assert_eq!(read, written);
                 assert_eq!(
@@ -1041,7 +1057,7 @@ mod tests {
         // The buffers of the keystore, the files and the ceremony.
         zeroized_on_drop::<Zeroizing<[u8; 32]>>();
         let _: fn(&str) -> Zeroizing<Vec<u8>> = crate::keystore::encode_password;
-        type Decrypt = fn(&crate::keystore::Crypto, &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
+        type Decrypt = fn(&crate::keystore::Crypto, &[u8], &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
         let _: Decrypt = crate::keystore::decrypt;
         let _: fn(&Path) -> Option<Zeroizing<[u8; 32]>> = store::try_read_vrf_seed;
         let _: fn(&Path) -> Option<Zeroizing<Vec<crate::prawns::Key>>> = store::read_mpc_keys;
@@ -1078,11 +1094,11 @@ mod tests {
         let dirs = temp_dirs(3);
         dealt(&dirs);
         let (path, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
-        let keystore = export_layout(&dirs[0], &PASSWORD, FAST, Some("gasper-v0"), &path, &cache).unwrap();
+        let keystore = export_layout(&dirs[0], &PASSWORD, FAST, 1, Some("gasper-v0"), &path, &cache).unwrap();
         assert_eq!(Keystore::read(&path).unwrap().layout.as_deref(), Some("gasper-v0"));
         assert!(KeyShare::from_keystore(&keystore, &PASSWORD, &cache).is_ok());
         let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
-        let keystore = export(&dirs[1], &PASSWORD, FAST, &path, &cache).unwrap();
+        let keystore = export(&dirs[1], &PASSWORD, FAST, 1, &path, &cache).unwrap();
         assert!(!keystore.to_json().contains("layout"));
     }
 
@@ -1097,7 +1113,7 @@ mod tests {
         store::write_vrf_seed(&dirs[1], &seed);
         store::write_vrf_root(&dirs[1], 16, &vrf_root);
         let (path, cache) = (dirs[1].join("keystore.json"), dirs[1].join("cache.ssz"));
-        let keystore = export(&dirs[1], &PASSWORD, FAST, &path, &cache).unwrap();
+        let keystore = export(&dirs[1], &PASSWORD, FAST, 1, &path, &cache).unwrap();
         assert_eq!(
             keystore.vrf,
             Some(crate::keystore::VrfField {
@@ -1108,6 +1124,8 @@ mod tests {
         let load = |change: &dyn Fn(&mut Keystore)| {
             let mut changed = keystore.clone();
             change(&mut changed);
+            // Sealed again, as a writer with the password would: the checks behind the checksum.
+            changed.reseal(&PASSWORD);
             KeyShare::from_keystore(&changed, &PASSWORD, &cache).err()
         };
         // The share of the keystore, changed and encrypted again under the same clear fields.
@@ -1124,6 +1142,29 @@ mod tests {
         assert_eq!(
             KeyShare::from_keystore(&keystore, &crate::test_passwords::password("other"), &cache).err(),
             wrong
+        );
+        // 0. Every clear field a signer pins from sits under the checksum: changed without the password, it fails as a
+        // wrong password does, before any later check.
+        for change in [
+            &(|k: &mut Keystore| k.index = 2) as &dyn Fn(&mut Keystore),
+            &|k| k.chain_id = 2,
+            &|k| k.leaves.0[0].last -= 1,
+            &|k| k.cache.size += 1,
+            &|k| k.cache.hash_tree_root = None,
+            &|k| k.layout = Some("gasper-v0".into()),
+            &|k| k.vrf.as_mut().unwrap().slots.last -= 1,
+        ] {
+            let mut changed = keystore.clone();
+            change(&mut changed);
+            assert_eq!(KeyShare::from_keystore(&changed, &PASSWORD, &cache).err(), wrong);
+        }
+        // A changed origin is refused before the KDF by the origin check, and by the checksum where that is bypassed.
+        let mut dealer = keystore.clone();
+        dealer.origin = Some("dealer".into());
+        assert_eq!(dealer.decrypt(&PASSWORD).err(), wrong);
+        assert_eq!(
+            load(&|k| k.role = 1),
+            Some("the keystore role 1 is not 0, a validator".into())
         );
 
         // 1. The version and the scheme, before the KDF: a KDF that cannot run is not reached.

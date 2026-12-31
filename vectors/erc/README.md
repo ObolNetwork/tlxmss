@@ -111,9 +111,10 @@ All vectors are positive. These cases are missing:
 - portable rejects with a single change each: a wrong `cache.sha256`, a changed commitment or masked value, a header
   of another scheme or parameter set, ranges that differ from `leaves`, a wrong VRF root or interval, a missing or
   extra VRF seed, and a wrong term-seed count;
-- the optional `layout` and `context` fields;
+- the optional `layout` and `origin` fields;
+- a clear field changed without resealing, which the checksum refuses;
 - profile-level checks against an agreed record of the key, which are outside this ERC: same ranges with another
-  layout, a swapped operator index, another `context`, and other VRF metadata.
+  layout, a swapped operator index, another `chain_id`, and other VRF metadata.
 
 ## Schema notes
 

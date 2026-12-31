@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::slice;
 
 use crate::dealer::{self, DealSpec, LayoutParams};
-use crate::ffi::dkg::kdf_of;
+use crate::ffi::dkg::{chain_id_of, kdf_of};
 use crate::ffi::{Error, FAILED, TlxmssRange, call, invalid, password, text};
 use crate::ranges::Ranges;
 use crate::wots::PUB_KEY_SIZE;
@@ -35,6 +35,8 @@ pub struct TlxmssDealSpec {
     /// `TLXMSS_KDF_*` and its parameter, 0 for the default.
     pub kdf: u32,
     pub kdf_param: u32,
+    /// The chain of the keys, the keystores' `chain_id`: `1 <= chain_id < 2^31`.
+    pub chain_id: u32,
 }
 
 /// The public outcome of a deal, as `include/tlxmss.h` declares it.
@@ -112,6 +114,7 @@ pub unsafe extern "C" fn tlxmss_deal(
                 layout_params,
                 vrf_slots,
                 kdf: kdf_of(spec.kdf, spec.kdf_param)?,
+                chain_id: chain_id_of(spec.chain_id)?,
             };
             let dirs: Vec<PathBuf> = slice::from_raw_parts(output_dirs, count)
                 .iter()
@@ -191,6 +194,7 @@ mod tests {
             vrf_last_slot: 15,
             kdf: KDF_SCRYPT,
             kdf_param: 10,
+            chain_id: 1,
         };
         let (mut result, mut err) = (
             TlxmssDealResult {

@@ -950,10 +950,18 @@ pub(crate) mod tests {
         dirs.iter()
             .map(|dir| {
                 let (keystore, cache) = (dir.join("keystore.json"), dir.join("cache.ssz"));
-                crate::signer::export(dir, &PASSWORD, fast, &keystore, &cache).unwrap();
+                crate::signer::export(dir, &PASSWORD, fast, 1, &keystore, &cache).unwrap();
                 (keystore, cache)
             })
             .collect()
+    }
+
+    /// The JSON of an edited keystore with its checksum sealed again under [`PASSWORD`], as a writer with the password
+    /// would: a signer then opens it and the checks behind the checksum see the edit.
+    pub(crate) fn resealed(json: serde_json::Value) -> String {
+        let mut keystore: crate::keystore::Keystore = serde_json::from_value(json).unwrap();
+        keystore.reseal(&PASSWORD);
+        serde_json::to_string(&keystore).unwrap()
     }
 
     /// The JSON of a keystore whose `crypto` is `crypto`, or absent for `None`.
@@ -1554,7 +1562,7 @@ pub(crate) mod tests {
         json["cache"]["sha256"] = hex::encode(Sha256::digest(&bytes)).into();
         json["cache"].as_object_mut().unwrap().remove("hash_tree_root");
         let rewritten = dirs[0].join("rewritten.json");
-        std::fs::write(&rewritten, json.to_string()).unwrap();
+        std::fs::write(&rewritten, resealed(json)).unwrap();
         assert!(
             Combiner::open(&rewritten, &replaced).is_ok(),
             "the unpinned combiner takes the consistent pair"
@@ -1710,7 +1718,7 @@ pub(crate) mod tests {
         json["cache"]["sha256"] = hex::encode(sha256).into();
         json["cache"].as_object_mut().unwrap().remove("hash_tree_root");
         let edited = keystore.with_file_name("edited.json");
-        std::fs::write(&edited, json.to_string()).unwrap();
+        std::fs::write(&edited, resealed(json)).unwrap();
         for mode in [Mode::Resume, Mode::Recover] {
             let records = keystore.parent().unwrap().join("records");
             let error = Signer::open(&edited, &PASSWORD, cache, &records, mode).err().unwrap();
@@ -1864,7 +1872,7 @@ pub(crate) mod tests {
         let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
         json["cache"].as_object_mut().unwrap().remove("hash_tree_root");
         let rootless = keystore.with_file_name("rootless.json");
-        std::fs::write(&rootless, json.to_string()).unwrap();
+        std::fs::write(&rootless, resealed(json)).unwrap();
         let fresh = keystore.parent().unwrap().join("fresh");
         let error = Signer::open_proved(&rootless, &PASSWORD, &fresh, &pin_of(keystore), Mode::Provision).err();
         assert!(error.unwrap().contains("does not support commitment proofs"));
@@ -1930,7 +1938,7 @@ pub(crate) mod tests {
         let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(keystore).unwrap()).unwrap();
         json["layout"] = "gasper-v0".into();
         let edited = keystore.with_file_name("edited.json");
-        std::fs::write(&edited, json.to_string()).unwrap();
+        std::fs::write(&edited, resealed(json)).unwrap();
         let records = keystore.parent().unwrap().join("records");
         for mode in [Mode::Resume, Mode::Recover] {
             let error = Signer::open_proved(&edited, &PASSWORD, &records, &pin_of(keystore), mode).err();
@@ -2218,7 +2226,7 @@ pub(crate) mod tests {
         let dirs = dealt_ranges(3, 2, &Ranges::prefix(16).unwrap());
         let fast = crate::keystore::Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
         let (keystore, cache) = (dirs[0].join("keystore.json"), dirs[0].join("cache.ssz"));
-        crate::signer::export_layout(&dirs[0], &PASSWORD, fast, Some("gasper-v0"), &keystore, &cache).unwrap();
+        crate::signer::export_layout(&dirs[0], &PASSWORD, fast, 1, Some("gasper-v0"), &keystore, &cache).unwrap();
         let signer = Signer::open(&keystore, &PASSWORD, &cache, &dirs[0].join("records"), Mode::Provision).unwrap();
         assert_eq!(signer.key().layout(), Some("gasper-v0"));
         for leaf in [3, 5, 64, 255] {
