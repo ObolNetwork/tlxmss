@@ -1851,7 +1851,10 @@ pub(crate) mod tests {
         let rho = round1_rho(&full, leaf, &quorum);
         // A fresh signer (as after a restart) holds no commitment: check_rho asks for the proof, which it then takes.
         let proof = combiner.commitment_proof(leaf).unwrap();
-        assert!(matches!(proved[0].check_rho(leaf, &rho), Err(StepError::NoCommitment(_))));
+        assert!(matches!(
+            proved[0].check_rho(leaf, &rho),
+            Err(StepError::NoCommitment(_))
+        ));
         proved[0].add_proof(leaf, &proof).unwrap();
         proved[0].check_rho(leaf, &rho).unwrap();
         assert!(matches!(proved[0].check_rho(leaf, &[0; N]), Err(StepError::Failed(_))));
