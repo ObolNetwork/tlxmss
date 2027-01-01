@@ -328,7 +328,7 @@ impl Region {
     /// - A duty partition gets its floor raised past the highest imported leaf in it. The import carries no roots, so
     ///   every leaf below that floor is closed, a re-sign too, and the gaps between imported leaves with them.
     /// - A one-off partition, whose leaves are fixed per kind, gets exactly the imported leaves marked used, each with
-    ///   [`IMPORTED_ROOT`], so an unsigned fixed leaf between them (the preregistration between the proof of
+    ///   [`IMPORTED_ROOT`], so an unsigned fixed leaf between them (the deposit proof between the proof of
     ///   possession and the exit) stays open. A used leaf keeps its own root. Only an imported leaf above the window
     ///   falls back to the floor.
     fn import(&self, used: &[(u32, u32)]) -> Option<Region> {

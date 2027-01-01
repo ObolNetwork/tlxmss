@@ -132,6 +132,8 @@ enum Command {
             help = "The name and version of the leaf layout the key was made for, as the keystore's layout (e.g. gasper-v0)"
         )]
         layout: Option<String>,
+        #[arg(long, help = "The chain the key is for, the keystore's chain_id (1 for mainnet)")]
+        chain_id: u32,
     },
     #[command(
         about = "Deals a key alone, as a trusted dealer that sees every secret: writes each operator's keystore (origin dealer), cache, provisioned leaf records, one-off round-1 values and manifest"
@@ -208,6 +210,8 @@ struct DealArgs {
     operators: usize,
     #[arg(long, value_enum, help = "The leaf layout of the key")]
     layout: LayoutName,
+    #[arg(long, help = "The chain the keys are for, the keystores' chain_id (1 for mainnet)")]
+    chain_id: u32,
     #[arg(long, value_enum, default_value_t = RoleName::Core, help = "The attesting role at generation, for orbit-v0")]
     role: RoleName,
     #[arg(long, help = "The anchor epoch of the layout, the network's PQ fork epoch")]
@@ -342,6 +346,7 @@ fn deal(args: DealArgs) {
             KdfName::Scrypt => Kdf::default(),
             KdfName::Pbkdf2 => Kdf::Pbkdf2 { c: 262_144 },
         },
+        chain_id: args.chain_id,
     };
     let passwords: Vec<&str> = passwords.iter().map(|password| password.as_str()).collect();
     parallel::init();
@@ -533,14 +538,15 @@ async fn main() {
             password_file,
             kdf,
             layout,
+            chain_id,
         } => {
             let password = password(password_file.as_deref());
             let kdf = match kdf {
                 KdfName::Scrypt => Kdf::default(),
                 KdfName::Pbkdf2 => Kdf::Pbkdf2 { c: 262_144 },
             };
-            let keystore =
-                signer::export_layout(&sk, &password, kdf, layout.as_deref(), &out, &cache).unwrap_or_else(fail);
+            let keystore = signer::export_layout(&sk, &password, kdf, chain_id, layout.as_deref(), &out, &cache)
+                .unwrap_or_else(fail);
             eprintln!(
                 "cache.sha256 {} cache.size {}",
                 keystore.cache.sha256, keystore.cache.size

@@ -91,7 +91,7 @@ fn key_vectors(n: usize, t: usize, vrf: bool) -> BTreeMap<String, Vec<u8>> {
     let mut cache: Option<Vec<u8>> = None;
     for (i, dir) in dirs.iter().enumerate() {
         let cache_path = dir.join("cache.ssz");
-        let (public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
+        let (public, share) = signer::export_parts(dir, 1, None, &cache_path).unwrap();
         assert_eq!(public.cache.hash_tree_root, Some(cache_root(&shape)));
         let bytes = fs::read(&cache_path).unwrap();
         assert!(
@@ -223,7 +223,7 @@ fn sparse_vectors() -> BTreeMap<String, Vec<u8>> {
     let mut cache: Option<Vec<u8>> = None;
     for (i, dir) in dirs.iter().enumerate() {
         let cache_path = dir.join("cache.ssz");
-        let (mut public, share) = signer::export_parts(dir, None, &cache_path).unwrap();
+        let (mut public, share) = signer::export_parts(dir, 1, None, &cache_path).unwrap();
         assert_eq!(public.cache.hash_tree_root, Some(cache_root(SPARSE)));
         // The store keeps a prefix of slots; this key's tree starts at slot 5.
         public.vrf = Some(crate::keystore::Vrf {

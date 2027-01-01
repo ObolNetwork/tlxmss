@@ -74,8 +74,8 @@ pub const ERC_SCHEMA_3DAB0A8A: &str = r##"{
     }
 }"##;
 
-/// The ERC schema with the fixes this crate proposes, and its proposed optional `cache.hash_tree_root`: `pubkey` and `vrf.root` are 40 bytes (80 hex characters),
-/// as `lean_xmss::PUB_KEY_SIZE` and `lean_vrf::VRF_VALUE_LEN` have them at leanVM bindings-v0.24.0-beta.1.
+/// The ERC schema with the fixes this crate proposes: `pubkey` and `vrf.root` are 40 bytes (80 hex characters), the
+/// optional `cache.hash_tree_root`, ERC-8519's required `chain_id` and `role`, and no `context`.
 pub fn fixed_schema() -> Value {
     let mut schema: Value = serde_json::from_str(ERC_SCHEMA_3DAB0A8A).unwrap();
     let properties = &mut schema["definitions"]["ThresholdKeystore"]["properties"];
@@ -84,6 +84,14 @@ pub fn fixed_schema() -> Value {
     // The ERC's proposed `cache.hash_tree_root`, optional.
     properties["cache"]["properties"]["hash_tree_root"] =
         serde_json::json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" });
+    // ERC-8519's chain_id and role, under the checksum; the opaque context is gone.
+    properties["chain_id"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 2147483647 });
+    properties["role"] = serde_json::json!({ "type": "integer", "const": 0 });
+    properties.as_object_mut().unwrap().remove("context");
+    let required = schema["definitions"]["ThresholdKeystore"]["required"]
+        .as_array_mut()
+        .unwrap();
+    required.extend(["chain_id".into(), "role".into()]);
     schema
 }
 

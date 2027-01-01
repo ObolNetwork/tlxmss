@@ -5,16 +5,21 @@
 //! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`,
 //!   40-byte public key, 2,264-byte signatures), signed with PRAWNS. The formats are v0: they change without
 //!   migration until a key runs on a public devnet, and are versioned from then on.
-//! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64),
-//!   AES-256-CTR under the first half of the decryption key, and the checksum `SHA256(dk[32..64] || ciphertext)`.
+//! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64) and
+//!   AES-256-CTR under the first half of the decryption key. Its checksum is ERC-8519's, extended to every clear field
+//!   a signer pins from ([`Public::checksum_fields`]): changing the key, the cache, the leaves or the shape needs the
+//!   password, as changing `pubkey` does in ERC-8519.
 //! - The secret is the SSZ `ThresholdShare` of the ERC ([`Share`]): `t`, `n`, the operator number, `P`, the term seeds
 //!   in canonical term order, the pair keys and the VRF seed, if the key has one. It never holds the MPC keys of a
 //!   ceremony.
-//! - The clear fields name the key: `pubkey`, `threshold`, `operators`, `index`, `leaves` (the ranges, `[{"first": 0,
-//!   "last": 7}, ...]`), the optional `layout`, `vrf` (`{"root", "slots": {"first", "last"}}`) if the key has a VRF
-//!   tree, `cache` (`{"sha256", "size"}` of the public cache) and the optional `context`.
-//! - The checksum covers only the ciphertext. A loader checks the secret against the clear fields and the cache
-//!   against both, in the order of the ERC's Loading section, as [`crate::signer::KeyShare::from_keystore`] does.
+//! - The clear fields name the key: `pubkey`, `chain_id`, `role` (0, a validator, as in ERC-8519), `threshold`,
+//!   `operators`, `index`, `leaves` (the ranges, `[{"first": 0, "last": 7}, ...]`), the optional `layout`, `vrf`
+//!   (`{"root", "slots": {"first", "last"}}`) if the key has a VRF tree, `cache` (`{"sha256", "size",
+//!   "hash_tree_root"}` of the public cache) and the optional `origin`.
+//! - The checksum covers the ciphertext and those clear fields. A loader still checks the secret against the clear
+//!   fields and the cache against both, in the order of the ERC's Loading section, as
+//!   [`crate::signer::KeyShare::from_keystore`] does: the checksum proves who wrote the fields, not that they are the
+//!   key's.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -39,6 +44,12 @@ use crate::wots::{self, Digest, N, PublicKey};
 
 /// The keystore version of ERC-8519.
 pub const VERSION: u64 = 5;
+
+/// The ERC-8519 role of a validator, the only role of a threshold key.
+pub const ROLE_VALIDATOR: u32 = 0;
+
+/// The largest `chain_id` of ERC-8519, `2^31 - 1`.
+pub const MAX_CHAIN_ID: u32 = (1 << 31) - 1;
 
 /// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`), signed with
 /// PRAWNS. The public cache names it in its header too. The formats are v0: they change without migration until a key
@@ -83,6 +94,10 @@ pub struct Keystore {
     pub path: String,
     pub uuid: String,
     pub version: u64,
+    /// The chain the key is for, as in ERC-8519: `1 <= chain_id < 2^31`.
+    pub chain_id: u32,
+    /// The ERC-8519 role, always [`ROLE_VALIDATOR`]: a threshold key is a validator's.
+    pub role: u32,
     pub threshold: u32,
     pub operators: u32,
     /// The operator number, `0 <= index < operators`.
@@ -95,11 +110,8 @@ pub struct Keystore {
     /// The VRF tree, if the key has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrf: Option<VrfField>,
-    /// The SHA-256 and the size of the public cache.
+    /// The SHA-256, the size and the SSZ root of the public cache.
     pub cache: CacheField,
-    /// 32 opaque bytes in hex that the signing protocol may bind to, if set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
     /// Who made the key: absent for a key ceremony (the DKG), `"dealer"` for a trusted dealer ([`Origin`]). A load
     /// states the origin it expects and refuses any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +422,8 @@ pub struct CacheId {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Public {
     pub pubkey: PublicKey,
+    /// The chain the key is for, `1 <= chain_id <= MAX_CHAIN_ID`.
+    pub chain_id: u32,
     pub threshold: u32,
     pub operators: u32,
     pub index: u32,
@@ -417,11 +431,54 @@ pub struct Public {
     pub layout: Option<String>,
     pub vrf: Option<Vrf>,
     pub cache: CacheId,
-    pub context: Option<[u8; 32]>,
     pub origin: Origin,
 }
 
 impl Public {
+    /// The clear fields under the checksum, which follow the ciphertext in its pre-image. The checksum is ERC-8519's,
+    /// extended to the clear fields of a share:
+    ///
+    /// ```text
+    /// SHA256(DK_slice (32) | iv (16) | BE32(len(cipher_message)) | cipher_message | fields)
+    ///
+    /// fields = pubkey (40) | vrf_root (40, zero without a VRF tree) | BE32(chain_id) | BE32(role)
+    ///   | BE32(threshold) | BE32(operators) | BE32(index) | BE32(vrf_first) | BE32(vrf_last) (zero without a VRF tree)
+    ///   | cache_sha256 (32) | cache_hash_tree_root (32, zero if absent) | BE64(cache_size)
+    ///   | BE32(range_count) | (BE32(first) | BE32(last)) per range
+    ///   | BE32(len(layout)) | layout | BE32(len(origin)) | origin  (UTF-8; an absent field has length 0)
+    /// ```
+    ///
+    /// with `DK_slice = decryption_key[32..64]`. The first fields follow ERC-8519's order (`DK_slice | iv |
+    /// cipher_message | pubkey | vrf_root | BE32(chain_id) | BE32(role)`). The ciphertext carries its length because a
+    /// share's length depends on `t` and `n`; ERC-8519's log lifetimes are replaced by the share's leaf ranges and VRF
+    /// slots, which a threshold key uses in their place.
+    pub fn checksum_fields(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&self.pubkey);
+        out.extend_from_slice(&self.vrf.map_or([0; lean_vrf::VRF_VALUE_LEN], |vrf| vrf.root));
+        out.extend_from_slice(&self.chain_id.to_be_bytes());
+        out.extend_from_slice(&ROLE_VALIDATOR.to_be_bytes());
+        for value in [self.threshold, self.operators, self.index] {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        let (first, last) = self.vrf.map_or((0, 0), |vrf| vrf.slots);
+        out.extend_from_slice(&first.to_be_bytes());
+        out.extend_from_slice(&last.to_be_bytes());
+        out.extend_from_slice(&self.cache.sha256);
+        out.extend_from_slice(&self.cache.hash_tree_root.unwrap_or([0; 32]));
+        out.extend_from_slice(&self.cache.size.to_be_bytes());
+        out.extend_from_slice(&(self.leaves.0.len() as u32).to_be_bytes());
+        for range in &self.leaves.0 {
+            out.extend_from_slice(&range.first.to_be_bytes());
+            out.extend_from_slice(&range.last.to_be_bytes());
+        }
+        for text in [self.layout.as_deref().unwrap_or(""), self.origin.field().unwrap_or("")] {
+            out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        out
+    }
+
     /// Fails unless the keystore's origin is `expected` ([`Origin::check`]).
     pub fn check_origin(&self, expected: Origin) -> Result<(), String> {
         self.origin.check(expected)
@@ -593,12 +650,25 @@ fn decryption_key(password: &[u8], kdf: &Module) -> Result<Zeroizing<[u8; DKLEN]
     Ok(key)
 }
 
-fn checksum(key: &[u8; DKLEN], ciphertext: &[u8]) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(&key[32..])
-        .chain_update(ciphertext)
-        .finalize()
-        .into()
+/// The checksum's pre-image: `DK_slice | iv | BE32(len(ciphertext)) | ciphertext | fields`, with the `fields` of
+/// [`Public::checksum_fields`].
+pub(crate) fn checksum_pre_image(
+    key: &[u8; DKLEN],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+    fields: &[u8],
+) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(32 + 16 + 4 + ciphertext.len() + fields.len()));
+    out.extend_from_slice(&key[32..]);
+    out.extend_from_slice(iv);
+    out.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
+    out.extend_from_slice(ciphertext);
+    out.extend_from_slice(fields);
+    out
+}
+
+fn checksum(key: &[u8; DKLEN], iv: &[u8; 16], ciphertext: &[u8], fields: &[u8]) -> [u8; 32] {
+    Sha256::digest(&*checksum_pre_image(key, iv, ciphertext, fields)).into()
 }
 
 fn apply_keystream(key: &[u8; DKLEN], iv: &[u8; 16], bytes: &mut [u8]) {
@@ -606,14 +676,15 @@ fn apply_keystream(key: &[u8; DKLEN], iv: &[u8; 16], bytes: &mut [u8]) {
     cipher.apply_keystream(bytes);
 }
 
-/// The `crypto` section of ERC-8519 for `secret`, with a random salt and IV.
-pub fn encrypt(secret: &[u8], password: &[u8], kdf: Kdf) -> Crypto {
+/// The `crypto` section for `secret` with the clear `fields` under its checksum ([`Public::checksum_fields`]), with a
+/// fresh random salt and IV: no two keystores share them.
+pub fn encrypt(secret: &[u8], fields: &[u8], password: &[u8], kdf: Kdf) -> Crypto {
     let fixed = Fixed::random();
-    encrypt_with(secret, password, kdf, &fixed.salt, &fixed.iv)
+    encrypt_with(secret, fields, password, kdf, &fixed.salt, &fixed.iv)
 }
 
-/// The `crypto` section of ERC-8519 for `secret`, with this salt and IV.
-pub fn encrypt_with(secret: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], iv: &[u8; 16]) -> Crypto {
+/// [`encrypt`], with this salt and IV: for test vectors only.
+pub fn encrypt_with(secret: &[u8], fields: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], iv: &[u8; 16]) -> Crypto {
     let kdf = match kdf {
         Kdf::Scrypt { log_n, r, p } => Module {
             function: "scrypt".into(),
@@ -634,7 +705,7 @@ pub fn encrypt_with(secret: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], i
         checksum: Module {
             function: "sha256".into(),
             params: json!({}),
-            message: hex::encode(checksum(&key, &ciphertext)),
+            message: hex::encode(checksum(&key, iv, &ciphertext, fields)),
         },
         cipher: Module {
             function: "aes-256-ctr".into(),
@@ -644,9 +715,9 @@ pub fn encrypt_with(secret: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], i
     }
 }
 
-/// The secret of an ERC-8519 `crypto` section, zeroed on drop. A wrong password and a changed ciphertext or checksum
-/// fail the checksum.
-pub fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+/// The secret of a `crypto` section whose checksum covers the clear `fields`, zeroed on drop. A wrong password, a
+/// changed ciphertext, IV or checksum, and a changed clear field fail the checksum.
+pub fn decrypt(crypto: &Crypto, fields: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if crypto.cipher.function != "aes-256-ctr" {
         return Err(format!("unknown cipher {}", crypto.cipher.function));
     }
@@ -659,7 +730,7 @@ pub fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, S
         .ok_or("the iv is not 16 bytes of hex")?;
     let mut bytes = Zeroizing::new(hex::decode(&crypto.cipher.message).map_err(|_| "the ciphertext is not hex")?);
     let key = decryption_key(password, &crypto.kdf)?;
-    if hex::encode(checksum(&key, &bytes)) != crypto.checksum.message.to_lowercase() {
+    if hex::encode(checksum(&key, &iv, &bytes, fields)) != crypto.checksum.message.to_lowercase() {
         return Err("the password is wrong or the keystore is damaged".into());
     }
     apply_keystream(&key, &iv, &mut bytes);
@@ -708,7 +779,14 @@ impl Keystore {
     /// A new keystore of `share` under `password`, with the salt, IV and UUID of `fixed`.
     pub fn new_with(share: &Share, public: &Public, password: &str, kdf: Kdf, fixed: &Fixed) -> Keystore {
         Keystore {
-            crypto: encrypt_with(&share.bytes(), &encode_password(password), kdf, &fixed.salt, &fixed.iv),
+            crypto: encrypt_with(
+                &share.bytes(),
+                &public.checksum_fields(),
+                &encode_password(password),
+                kdf,
+                &fixed.salt,
+                &fixed.iv,
+            ),
             description: format!(
                 "operator {} of a {}-of-{} threshold leanXMSS key",
                 public.index, public.threshold, public.operators
@@ -718,6 +796,8 @@ impl Keystore {
             path: String::new(),
             uuid: uuid(fixed.uuid),
             version: VERSION,
+            chain_id: public.chain_id,
+            role: ROLE_VALIDATOR,
             threshold: public.threshold,
             operators: public.operators,
             index: public.index,
@@ -735,7 +815,6 @@ impl Keystore {
                 size: public.cache.size,
                 hash_tree_root: public.cache.hash_tree_root.map(hex::encode),
             },
-            context: public.context.map(hex::encode),
             origin: public.origin.field().map(str::to_string),
         }
     }
@@ -778,8 +857,21 @@ impl Keystore {
             }),
             None => None,
         };
+        if !(1..=MAX_CHAIN_ID).contains(&self.chain_id) {
+            return Err(format!(
+                "the keystore chain_id {} is not in 1..={MAX_CHAIN_ID}",
+                self.chain_id
+            ));
+        }
+        if self.role != ROLE_VALIDATOR {
+            return Err(format!(
+                "the keystore role {} is not {ROLE_VALIDATOR}, a validator",
+                self.role
+            ));
+        }
         Ok(Public {
             pubkey: hex_bytes(&self.pubkey, "pubkey")?,
+            chain_id: self.chain_id,
             threshold: self.threshold,
             operators: self.operators,
             index: self.index,
@@ -787,7 +879,6 @@ impl Keystore {
             layout: self.layout.clone(),
             vrf,
             cache: self.cache.id()?,
-            context: self.context.as_deref().map(|c| hex_bytes(c, "context")).transpose()?,
             origin: Origin::parse(self.origin.as_deref())?,
         })
     }
@@ -815,11 +906,30 @@ impl Keystore {
         check_version_scheme(Some(self.version), Some(&self.scheme))
     }
 
-    /// The share, after the checks of the version and the scheme (step 1) and of the password. It does not check the
-    /// share against the clear fields, which is step 2 ([`Public::check_share`]).
+    /// The share, after the checks of the version and the scheme (step 1) and of the password, whose checksum covers
+    /// the clear fields: a changed field fails as a wrong password does. It does not check the share against the clear
+    /// fields, which is step 2 ([`Public::check_share`]).
     pub fn decrypt(&self, password: &str) -> Result<Share, String> {
         check_version_scheme(Some(self.version), Some(&self.scheme))?;
-        Share::parse(&decrypt(&self.crypto, &encode_password(password))?)
+        let fields = self.public()?.checksum_fields();
+        Share::parse(&decrypt(&self.crypto, &fields, &encode_password(password))?)
+    }
+
+    /// The checksum recomputed over the clear fields as they now are, as a writer that knows the password would seal
+    /// fields it changed: for tests of the loading checks behind the checksum. Unchanged if the fields don't parse or
+    /// the KDF doesn't run.
+    #[cfg(test)]
+    pub(crate) fn reseal(&mut self, password: &str) {
+        let Ok(public) = self.public() else { return };
+        let crypto = &mut self.crypto;
+        let Ok(key) = decryption_key(&encode_password(password), &crypto.kdf) else {
+            return;
+        };
+        let iv = crypto.cipher.params["iv"].as_str().and_then(|iv| hex::decode(iv).ok());
+        let (Some(Ok(iv)), Ok(bytes)) = (iv.map(<[u8; 16]>::try_from), hex::decode(&crypto.cipher.message)) else {
+            return;
+        };
+        crypto.checksum.message = hex::encode(checksum(&key, &iv, &bytes, &public.checksum_fields()));
     }
 }
 
@@ -840,19 +950,58 @@ mod tests {
     /// A cheap KDF for the tests.
     const FAST: Kdf = Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
 
+    /// The key derivation and the cipher of ERC-8519 on both of its test vectors: the password, the KDF and AES-256-CTR
+    /// give the vectors' account seed. The checksum differs by design ([`Public::checksum_fields`]), so it isn't
+    /// compared.
     #[test]
-    fn the_crypto_section_decrypts_both_test_vectors_of_erc_8519() {
+    fn the_kdf_and_cipher_decrypt_both_test_vectors_of_erc_8519() {
         let password = encode_password(&PASSWORD);
         assert_eq!(hex::encode(&password), "7465737470617373776f7264f09f9491");
         for json in [SCRYPT, PBKDF2] {
             let value: Value = serde_json::from_str(json).unwrap();
             let crypto: Crypto = serde_json::from_value(value["crypto"].clone()).unwrap();
-            assert_eq!(hex::encode(decrypt(&crypto, &password).unwrap()), SEED);
-            assert_eq!(
-                decrypt(&crypto, b"testpassword"),
-                Err("the password is wrong or the keystore is damaged".into())
-            );
+            let key = decryption_key(&password, &crypto.kdf).unwrap();
+            let iv: [u8; 16] = hex::decode(crypto.cipher.params["iv"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let mut bytes = hex::decode(&crypto.cipher.message).unwrap();
+            apply_keystream(&key, &iv, &mut bytes);
+            assert_eq!(hex::encode(bytes), SEED);
         }
+    }
+
+    /// The checksum's pre-image, laid out by hand: ERC-8519's leading fields, the ciphertext's length, then the share's
+    /// clear fields in order.
+    #[test]
+    fn the_checksum_pre_image_is_erc_8519_extended_to_the_clear_fields() {
+        let public = public();
+        let fields = public.checksum_fields();
+        let mut expected = vec![];
+        expected.extend_from_slice(&public.pubkey);
+        expected.extend_from_slice(&[4; 40]);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&0u32.to_be_bytes());
+        for value in [2u32, 3, 1, 0, 63] {
+            expected.extend_from_slice(&value.to_be_bytes());
+        }
+        expected.extend_from_slice(&[5; 32]);
+        expected.extend_from_slice(&[0; 32]);
+        expected.extend_from_slice(&(1u64 << 20).to_be_bytes());
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        for value in [0u32, 7, 1 << 30, (1 << 30) + 7] {
+            expected.extend_from_slice(&value.to_be_bytes());
+        }
+        expected.extend_from_slice(&0u32.to_be_bytes());
+        expected.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(fields, expected);
+        let key = [7u8; DKLEN];
+        let pre_image = checksum_pre_image(&key, &[8; 16], &[9; 3], &fields);
+        assert_eq!(&pre_image[..32], &[7; 32]);
+        assert_eq!(&pre_image[32..48], &[8; 16]);
+        assert_eq!(&pre_image[48..52], &3u32.to_be_bytes());
+        assert_eq!(&pre_image[52..55], &[9; 3]);
+        assert_eq!(&pre_image[55..], &fields[..]);
     }
 
     #[test]
@@ -880,6 +1029,7 @@ mod tests {
     fn public() -> Public {
         Public {
             pubkey: wots::public_key(&[3; N], &[7; N]),
+            chain_id: 1,
             threshold: 2,
             operators: 3,
             index: 1,
@@ -894,7 +1044,6 @@ mod tests {
                 size: 1 << 20,
                 hash_tree_root: None,
             },
-            context: None,
             origin: Origin::Ceremony,
         }
     }
@@ -987,7 +1136,7 @@ mod tests {
                     Public {
                         vrf: None,
                         layout: Some("gasper-v0".into()),
-                        context: Some([9; 32]),
+                        origin: Origin::Dealer,
                         ..public()
                     },
                 ),
@@ -1029,6 +1178,8 @@ mod tests {
             "path",
             "uuid",
             "version",
+            "chain_id",
+            "role",
             "threshold",
             "operators",
             "index",
@@ -1077,7 +1228,6 @@ mod tests {
         let optional = Public {
             vrf: None,
             layout: Some("gasper-v0".into()),
-            context: Some([9; 32]),
             ..public()
         };
         let without_vrf = Keystore::new(
@@ -1094,17 +1244,17 @@ mod tests {
         assert_eq!(validate(&erc, &without_vrf), ["/pubkey: pattern"]);
         assert_eq!(validate(&fixed_schema(), &with_vrf), Vec::<String>::new());
         assert_eq!(validate(&fixed_schema(), &without_vrf), Vec::<String>::new());
-        // The validator does reject: a missing field, another scheme, a count of leaves, a long context.
+        // The validator does reject: a missing field, another scheme, a count of leaves, chain 0.
         let mut changed = with_vrf.clone();
         changed.as_object_mut().unwrap().remove("cache");
         changed["scheme"] = json!("leanxmss");
         changed["leaves"] = json!(16);
-        changed["context"] = json!("00");
+        changed["chain_id"] = json!(0);
         assert_eq!(
             validate(&fixed_schema(), &changed),
             [
                 "/cache: required",
-                "/context: pattern",
+                "/chain_id: minimum",
                 "/leaves: type",
                 "/scheme: enum"
             ]

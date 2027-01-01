@@ -692,6 +692,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
     password_len: usize,
     kdf: u32,
     kdf_param: u32,
+    chain_id: u32,
     keystore: *const c_char,
     cache: *const c_char,
     public_key: *mut u8,
@@ -705,6 +706,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export(
             password_len,
             kdf,
             kdf_param,
+            chain_id,
             std::ptr::null(),
             keystore,
             cache,
@@ -728,6 +730,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
     password_len: usize,
     kdf: u32,
     kdf_param: u32,
+    chain_id: u32,
     layout: *const c_char,
     keystore: *const c_char,
     cache: *const c_char,
@@ -754,6 +757,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
                 dkg::check_staging(Path::new(dir), folder).map_err(|reason| invalid(&reason))?;
             }
             let kdf = kdf_of(kdf, kdf_param)?;
+            let chain_id = chain_id_of(chain_id)?;
             if !store::key_exists(Path::new(dir)) {
                 return Err(Error(INVALID, format!("{dir} holds no key")));
             }
@@ -761,6 +765,7 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
                 Path::new(dir),
                 password,
                 kdf,
+                chain_id,
                 layout,
                 Path::new(keystore),
                 Path::new(cache),
@@ -776,6 +781,14 @@ pub unsafe extern "C" fn tlxmss_dkg_export_layout(
             }
             Ok(())
         })
+    }
+}
+
+/// The keystore `chain_id` of a C `chain_id`, refused outside ERC-8519's `1..2^31`.
+pub(super) fn chain_id_of(chain_id: u32) -> Result<u32, Error> {
+    match (1..=crate::keystore::MAX_CHAIN_ID).contains(&chain_id) {
+        true => Ok(chain_id),
+        false => Err(invalid(&format!("chain_id {chain_id} is not in 1..2^31"))),
     }
 }
 
@@ -1032,6 +1045,7 @@ mod tests {
                 2,
                 KDF_PBKDF2,
                 1000,
+                1,
                 keystore_c.as_ptr(),
                 cache_c.as_ptr(),
                 public_key.as_mut_ptr(),
@@ -1414,6 +1428,7 @@ mod tests {
                     2,
                     KDF_PBKDF2,
                     1000,
+                    1,
                     keystore.as_ptr(),
                     cache.as_ptr(),
                     null_mut(),

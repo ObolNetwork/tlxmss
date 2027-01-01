@@ -4,10 +4,10 @@
 Leaf layout (the one-offs of gasper-v0, src/layout.rs):
   leaf 0          EIP-8483 proof of possession, fixed; emits the registration calldata of the merged
                   ethereum/sys-asm#62 (f5e68060) and the call of the standalone leanXMSS verifier
-  leaf 1          the deposit binding of EIP-8394 as ethereum/EIPs#12968 revises it (d5a394b6, an open draft),
-                  fixed, signed once; emits the deposit, preregister and finalize calldata
+  leaf 1          the deposit proof of possession of EIP-8394 as ethereum/EIPs#12968 revises it (1917feab, an open
+                  draft), fixed, signed once; emits the deposit, preregister and finalize calldata
   leaf 2          the pre-signed voluntary exit, fixed, one canonical message
-  leaves 3..      spare one-offs, for an explicit re-bind of the deposit binding only
+  leaves 3..      spare one-offs, for an explicit re-bind of the deposit proof only
 
 The key is leanXMSS at leanVM bindings-v0.26.0, the format of ethereum/lean-xmss 627950c / 3b90ffe: the public key is
 P || root, the signature's leaf index is big-endian, and the signed context is "leanXMSS:160-v1" and 3 zero bytes.
@@ -20,11 +20,12 @@ Every signature is checked with the CLI's `verify` (upstream leanVM `lean_xmss::
 checkout.
 
 The exit message is PROVISIONAL: the exit system contract's EIP is still "EIPXXXX", so it is built under the phase0
-exit domain at the genesis fork version. The deposit binding is provisional with EIPs#12968, and its contract address
-is a DEMO placeholder: a binding signed against a placeholder is worthless on the real contract, so never bind a key
-you keep (these keys are throwaway).
+exit domain at the genesis fork version. The deposit proof is provisional with EIPs#12968: it binds the chain and the
+configuration, not a contract, so a proof signed here is valid on any contract of that draft on that chain. Use
+throwaway keys and a devnet chain id.
 
 Usage: demo/prereg.py [--leaves 16] [--dir DIR] [--lean-xmss PATH]
+       demo/prereg.py --deposit-vector   (prints the deposit proof message of fixed inputs, a vector for src/deposit.rs)
 """
 
 import argparse
@@ -119,24 +120,39 @@ def verifier_calldata(xmss_pubkey: bytes, msg: bytes, sig: bytes) -> bytes:
     return out
 
 
-# EIP-8394 as ethereum/EIPs#12968 (d5a394b6) revises it: one-byte selectors, no fee.
-DEPOSIT_DOMAIN_TAG = b"PQ validator deposit v1"
-SELECTOR_DEPOSIT, SELECTOR_PREREGISTER, SELECTOR_FINALIZE = b"\x00", b"\x06", b"\x07"
-DEMO_DEPOSIT_CONTRACT = bytes.fromhex("8394" * 10)  # a DEMO placeholder: the EIP lists the address as TBD
+# EIP-8394 as ethereum/EIPs#12968 (1917feab) revises it: one-byte calldata tags, no fee.
+VALIDATOR_PROOF_DOMAIN_TAG = b"PQ validator deposit v1"
+TAG_DEPOSIT, TAG_PREREGISTER, TAG_FINALIZE = b"\x07", b"\x0b", b"\x0c"
 
 
-def deposit_signed_fields(xmss_pubkey: bytes, vrf_root: bytes, withdrawal_credentials: bytes,
-                          sweep_threshold_gwei: int) -> bytes:
-    """pubkey (40) ++ vrf_material (40) ++ withdrawal_credentials (32) ++ sweep_threshold (8, little-endian gwei)."""
-    out = xmss_pubkey + vrf_root + withdrawal_credentials + sweep_threshold_gwei.to_bytes(8, "little")
-    assert len(out) == 120
+def validator_configuration(xmss_pubkey: bytes, vrf_root: bytes, execution_address: bytes,
+                            max_effective_balance_gwei: int) -> bytes:
+    """The SSZ ValidatorDepositRequest without its final amount: pubkey (40) ++ vrf_root (40) ++ execution_address (20)
+    ++ max_effective_balance (8, little-endian gwei), 108 bytes."""
+    out = xmss_pubkey + vrf_root + execution_address + max_effective_balance_gwei.to_bytes(8, "little")
+    assert len(out) == 108
     return out
 
 
-def deposit_root(signed_fields: bytes, chain_id: int, contract: bytes) -> bytes:
-    """The deposit binding's digest, keccak256(POP_DOMAIN ++ chain_id (32, big-endian) ++ contract (20) ++
-    signed_fields), POP_DOMAIN = keccak256("PQ validator deposit v1"). The amount is not signed."""
-    return keccak256(keccak256(DEPOSIT_DOMAIN_TAG) + chain_id.to_bytes(32, "big") + contract + signed_fields)
+def deposit_root(configuration: bytes, chain_id: int) -> bytes:
+    """The deposit proof's digest, keccak256(VALIDATOR_PROOF_DOMAIN ++ uint256_be(chain_id) ++ configuration), with
+    VALIDATOR_PROOF_DOMAIN = keccak256("PQ validator deposit v1"). The amount is not signed."""
+    return keccak256(keccak256(VALIDATOR_PROOF_DOMAIN_TAG) + chain_id.to_bytes(32, "big") + configuration)
+
+
+# The inputs of the deposit vector of src/deposit.rs.
+VECTOR_CHAIN_ID = 1
+VECTOR_PUBKEY = bytes(range(1, 41))
+VECTOR_VRF_ROOT = bytes(range(41, 81))
+VECTOR_EXECUTION_ADDRESS = bytes.fromhex("8394" * 10)
+VECTOR_MAX_EFFECTIVE_BALANCE_GWEI = 2048 * 10**9
+
+
+def deposit_vector() -> None:
+    configuration = validator_configuration(VECTOR_PUBKEY, VECTOR_VRF_ROOT, VECTOR_EXECUTION_ADDRESS,
+                                            VECTOR_MAX_EFFECTIVE_BALANCE_GWEI)
+    print(f"configuration {configuration.hex()}")
+    print(f"message       {(deposit_root(configuration, VECTOR_CHAIN_ID) + bytes(8)).hex()}")
 
 
 def tlxmss_binary() -> str:
@@ -163,10 +179,15 @@ def main() -> None:
     ap.add_argument("--vrf-slots", type=int, default=1 << 16, help="the VRF tree covers slots 0..N")
     ap.add_argument("--sweep-threshold", type=int, default=0, help="whole ETH, 0 for none, else 32 to 2048")
     ap.add_argument("--amount-gwei", type=int, default=32 * 10**9, help="the deposit amount, unsigned")
+    ap.add_argument("--max-effective-balance-gwei", type=int, default=2048 * 10**9, help="signed in the deposit proof")
+    ap.add_argument("--deposit-vector", action="store_true", help="print the deposit vector of src/deposit.rs and exit")
     ap.add_argument("--lean-xmss", default=None, help="an ethereum/lean-xmss checkout: also verify with its evm/xmss.py")
     ap.add_argument("--dir", default=None, help="key dirs and logs (default: a temp dir)")
     ap.add_argument("--port", type=int, default=47560)
     a = ap.parse_args()
+    if a.deposit_vector:
+        deposit_vector()
+        return
     assert a.leaves & (a.leaves - 1) == 0 and a.leaves >= 4
     a.bin = tlxmss_binary()
     if not re.fullmatch(r"(0x)?[0-9a-fA-F]{96}", a.bls_pubkey):
@@ -226,12 +247,12 @@ def main() -> None:
                 vrf_ok = False
         print(f"  one VRF seed at all operators, root and slot-7 proof check with py-lean-pq: {vrf_ok}")
 
-        withdrawal_credentials = bytes.fromhex("02" + "00" * 11) + bytes.fromhex("ab" * 20)  # demo 0x02 address
+        execution_address = bytes.fromhex("ab" * 20)  # a demo withdrawal address
         bls_pubkey = bytes.fromhex(a.bls_pubkey.removeprefix("0x"))
         assert len(bls_pubkey) == 48, "--bls-pubkey is 48 bytes"
-        signed_fields = deposit_signed_fields(pk, vrf_root, withdrawal_credentials, a.sweep_threshold * 10**9)
+        configuration = validator_configuration(pk, vrf_root, execution_address, a.max_effective_balance_gwei)
         plan = [(0, "EIP-8483 proof of possession", pop_root(pk, bls_pubkey, a.chain_id)),
-                (1, "EIP-8394 deposit binding", deposit_root(signed_fields, a.chain_id, DEMO_DEPOSIT_CONTRACT))]
+                (1, "EIP-8394 deposit proof", deposit_root(configuration, a.chain_id))]
         plan += [(2, "exit (provisional)", exit_root(pk))]
         files = []
 
@@ -260,10 +281,11 @@ def main() -> None:
                 files.append(("eip8483-registration.calldata", calldata))
                 files.append(("lean-xmss-verify.calldata", verifier_calldata(pk, msg, sig)))
             if leaf == 1:
-                record = signed_fields + a.amount_gwei.to_bytes(8, "little")
-                files.append(("eip8394-deposit.calldata", SELECTOR_DEPOSIT + record + sig))
-                files.append(("eip8394-preregister.calldata", SELECTOR_PREREGISTER + signed_fields + sig))
-                files.append(("eip8394-finalize.calldata", SELECTOR_FINALIZE + record))
+                record = configuration + a.amount_gwei.to_bytes(8, "little")
+                assert len(record + sig) == 2380 and len(configuration + sig) == 2372
+                files.append(("eip8394-deposit.calldata", TAG_DEPOSIT + record + sig))
+                files.append(("eip8394-preregister.calldata", TAG_PREREGISTER + configuration + sig))
+                files.append(("eip8394-finalize.calldata", TAG_FINALIZE + record))
             print(f"leaf {leaf:>3} {what:<34} {len(sig)} B in {ms:5.0f} ms  leanVM verify={cli}  py-lean-pq={py}  "
                   f"lean-xmss xmss.py={ref}")
 

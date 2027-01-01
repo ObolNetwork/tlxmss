@@ -7,7 +7,7 @@
 //! ```text
 //!                                 gasper-v0                         orbit-v0
 //! leaf 0                          proof of possession (EIP-8483)    proof of possession (EIP-8483)
-//! leaf 1                          preregistration (EIP-8205)        preregistration (EIP-8205)
+//! leaf 1                          deposit proof (EIP-8394)          deposit proof (EIP-8394)
 //! leaf 2                          voluntary exit                    voluntary exit
 //! leaves 3 ..                     spare, to 2^8 - 1                 spare, to 2^4 - 1
 //! leaves 2^24 .. 2^30 - 1         attestations: epoch e at          as gasper-v0, every role;
@@ -22,13 +22,14 @@
 //! ```
 //!
 //! - The one-off region has a fixed leaf per kind ([`OneOff`], [`Layout::one_off_leaf`]): leaf 0 the EIP-8483 proof
-//!   of possession, leaf 1 the EIP-8205 withdrawal-credentials preregistration, leaf 2 the voluntary exit; the leaves
+//!   of possession, leaf 1 the EIP-8394 deposit proof of possession, leaf 2 the voluntary exit; the leaves
 //!   from 3 are spare. The specs verify a signature at any leaf, so the fixed leaves are this layout's rule, not the
 //!   chain's. The proof of possession and the exit sign one canonical message each, so a re-sign is idempotent and the
-//!   leaf guard refuses any other message. The preregistration is signed once by default: at leaf 1 for a key with no
-//!   binding, again only for the identical binding. A re-bind (a different binding) goes to a spare leaf from 3 to
-//!   [`REBIND_LAST_LEAF`] only behind an explicit flag ([`crate::steps::Signer::one_off_shares`]); the earlier binding
-//!   stays valid for whoever holds it, so a re-bind only helps if it was never published ([`REBIND_WARNING`]).
+//!   leaf guard refuses any other message. The deposit proof ([`crate::deposit`]) binds the key's deposit configuration
+//!   and is signed once: at leaf 1 for a key with none, again only for the identical configuration. A re-bind (a
+//!   different configuration) goes to a spare leaf from 3 to [`REBIND_LAST_LEAF`] only behind an explicit flag
+//!   ([`crate::steps::Signer::one_off_shares`]); the earlier proof stays valid for whoever holds it, so a re-bind only
+//!   helps if it was never published ([`REBIND_WARNING`]).
 //! - `anchor_epoch` is the first epoch of the layout, the epoch of the fork that brings post-quantum validator keys. It
 //!   is a parameter, not a constant of this crate, because that fork has no epoch yet; every cluster of a network must
 //!   pass the same value. A duty before it has no leaf.
@@ -115,8 +116,8 @@ pub const ORBIT_V0: &str = "orbit-v0";
 /// The leaf of the proof of possession (EIP-8483), a canonical message.
 pub const POP_LEAF: u32 = 0;
 
-/// The leaf of the EIP-8205 withdrawal-credentials preregistration, signed once by default.
-pub const PREREGISTRATION_LEAF: u32 = 1;
+/// The leaf of the EIP-8394 deposit proof of possession ([`crate::deposit`]), signed once.
+pub const DEPOSIT_PROOF_LEAF: u32 = 1;
 
 /// The leaf of the voluntary exit, a canonical message.
 pub const EXIT_LEAF: u32 = 2;
@@ -124,22 +125,23 @@ pub const EXIT_LEAF: u32 = 2;
 /// The first spare one-off leaf.
 pub const FIRST_SPARE_LEAF: u32 = 3;
 
-/// The last leaf that a re-bind of the preregistration may take, in both layouts: the one-offs of orbit-v0 end here,
+/// The last leaf that a re-bind of the deposit proof may take, in both layouts: the one-offs of orbit-v0 end here,
 /// and in gasper-v0 a leaf of 64 or more would slide the 64-leaf window of the leaf guard past the fixed leaves.
 pub const REBIND_LAST_LEAF: u32 = ORBIT_ONE_OFF_END - 1;
 
-/// What a re-bind of the preregistration warns: the earlier binding is not revoked.
-pub const REBIND_WARNING: &str = "a re-bind does not revoke the earlier binding: any earlier signed preregistration \
-     stays valid, and whoever holds it can submit it, and resubmit it after it expires; a re-bind only helps if the \
-     earlier binding was never published";
+/// What a re-bind of the deposit proof warns: the earlier proof is not revoked.
+pub const REBIND_WARNING: &str = "a re-bind does not revoke the earlier deposit proof: while the key is unused, \
+     whoever holds the earlier proof can deposit or preregister its configuration, which then binds the key for good \
+     (a preregistration needs no ETH and names no payer); a re-bind only helps if the earlier proof was never \
+     published";
 
 /// A kind of one-off message, each at a fixed leaf of the one-off region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OneOff {
     /// The EIP-8483 registration proof of possession, at [`POP_LEAF`].
     ProofOfPossession,
-    /// The EIP-8205 withdrawal-credentials preregistration, at [`PREREGISTRATION_LEAF`].
-    Preregistration,
+    /// The EIP-8394 deposit proof of possession, at [`DEPOSIT_PROOF_LEAF`].
+    DepositProof,
     /// The voluntary exit, at [`EXIT_LEAF`].
     Exit,
     /// The spare leaf `FIRST_SPARE_LEAF + n`.
@@ -151,7 +153,7 @@ impl OneOff {
     pub fn leaf(self) -> Option<u32> {
         match self {
             OneOff::ProofOfPossession => Some(POP_LEAF),
-            OneOff::Preregistration => Some(PREREGISTRATION_LEAF),
+            OneOff::DepositProof => Some(DEPOSIT_PROOF_LEAF),
             OneOff::Exit => Some(EXIT_LEAF),
             OneOff::Spare(n) => FIRST_SPARE_LEAF.checked_add(n),
         }
@@ -161,7 +163,7 @@ impl OneOff {
     pub fn of_leaf(leaf: u32) -> OneOff {
         match leaf {
             POP_LEAF => OneOff::ProofOfPossession,
-            PREREGISTRATION_LEAF => OneOff::Preregistration,
+            DEPOSIT_PROOF_LEAF => OneOff::DepositProof,
             EXIT_LEAF => OneOff::Exit,
             _ => OneOff::Spare(leaf - FIRST_SPARE_LEAF),
         }
@@ -851,7 +853,7 @@ mod tests {
     }
 
     /// A core validator of orbit-v0 attests at epoch-indexed leaves as in gasper-v0; its key has the 16 one-off leaves
-    /// (the fixed proof of possession, preregistration and exit, then spares) and no aggregate class. It may add the
+    /// (the fixed proof of possession, deposit proof and exit, then spares) and no aggregate class. It may add the
     /// counted attestation class, whose leaves are apart from the epoch-indexed ones.
     #[test]
     fn a_core_key_of_orbit_v0_has_epoch_indexed_attestations_and_no_aggregate_class() {
@@ -864,7 +866,7 @@ mod tests {
         assert_eq!(ranges.as_slice(), [(0, 15), (a, a + 63), class(0), class(1), ptc]);
         assert_eq!(layout.attestation_leaf(ANCHOR + 1000), Ok(a));
         assert_eq!(layout.one_off_leaf(OneOff::ProofOfPossession), Ok(0));
-        assert_eq!(layout.one_off_leaf(OneOff::Preregistration), Ok(1));
+        assert_eq!(layout.one_off_leaf(OneOff::DepositProof), Ok(1));
         assert_eq!(layout.one_off_leaf(OneOff::Exit), Ok(2));
         assert_eq!(layout.one_off_leaf(OneOff::Spare(0)), Ok(3));
         assert_eq!(layout.one_off_leaf(OneOff::Spare(12)), Ok(15));
