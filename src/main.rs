@@ -6,7 +6,6 @@ use std::time::Duration;
 use std::{env, fs, io, thread};
 
 use clap::{Parser, ValueEnum};
-use tikv_jemallocator::Jemalloc;
 use tlxmss::dkg::mpc::LANES;
 use tlxmss::dkg::mpc::reshare::Reshare;
 use tlxmss::dkg::{BATCH_SIZE, Settings};
@@ -28,8 +27,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, Registry, fmt};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "jemalloc")]
 #[global_allocator]
-static GLOBAL: Jemalloc = Jemalloc;
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser)]
 #[command(about = "A t-of-n threshold leanXMSS key (EIP-8450)")]
