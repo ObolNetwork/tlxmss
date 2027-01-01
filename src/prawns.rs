@@ -86,6 +86,17 @@ pub struct Group {
 /// The signing group, by the name of the design note.
 pub type SignGroup = Group;
 
+/// The shapes `(n, t)` that the DKG supports although they fail its integrity condition `n - t + 1 > m`
+/// (`doc/dkg.md`, Section 4.7): only 5-of-7.
+///
+/// At 5-of-7 a coalition of exactly `m = 3` operators holds every copy of one signing term, so during the ceremony it
+/// can feed the MPC a value of that term's PRF that no honest operator checks. The leaves it plants this way fail to
+/// sign, or sign only with its help. It cannot forge: three operators already exceed what 5-of-7 tolerates (two
+/// Byzantine, two offline), since they sit in every signing quorum and can already make any signature fail. So the
+/// gap changes no claim of the shape, and closing it would cost the PRF inside the MPC. 5-of-6 is not listed: it
+/// tolerates one Byzantine operator, as 4-of-6 does without a gap, and its conversion would need two receivers.
+pub const ACCEPTED_GAP_SHAPES: [(usize, usize); 1] = [(7, 5)];
+
 impl Group {
     /// The `t`-of-`(2t - 1)` group of upstream.
     pub fn new(t: usize) -> Group {
@@ -111,12 +122,15 @@ impl Group {
     /// - The MPC of the DKG runs on the terms of size `m = (n - 1) / 2`, so it keeps its secrets against `m`.
     /// - The conversion of `dkg::convert` from the signing sharing needs `t - 1 >= m`, so each signing term contains an
     ///   MPC term.
-    /// - Its consistency needs an honest holder of each signing term, `n - t + 1 > m`. 5-of-7 and 5-of-6 fail this, the
-    ///   integrity gap of `doc/dkg.md`, Section 4.1, and the DKG refuses them.
+    /// - Its consistency needs an honest holder of each signing term, `n - t + 1 > m`. The DKG refuses the shapes that
+    ///   fail this, the integrity gap of `doc/dkg.md`, Section 4.1, except those in [`ACCEPTED_GAP_SHAPES`].
     pub fn shape(n: usize, t: usize) -> Result<Group, String> {
         let m = n.saturating_sub(1) / 2;
         if !(1..=31).contains(&n) || !(1..=n).contains(&t) {
             return Err(format!("the shape {t}-of-{n} is not in 1 <= t <= n <= 31"));
+        }
+        if ACCEPTED_GAP_SHAPES.contains(&(n, t)) {
+            return Ok(Group::with_shape(n, t));
         }
         if t - 1 < m || n - t < m {
             let range = (m + 1, n - m);
@@ -459,7 +473,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_dkg_supports_the_shapes_with_an_honest_holder_of_each_signing_term_and_an_mpc_term_in_it() {
+    fn the_dkg_supports_the_shapes_with_an_honest_holder_of_each_signing_term_and_an_mpc_term_in_it_and_5_of_7() {
         for (n, t) in [
             (1, 1),
             (3, 2),
@@ -471,11 +485,23 @@ pub mod tests {
             (6, 4),
             (6, 3),
             (7, 4),
+            (7, 5),
         ] {
             let group = Group::shape(n, t).unwrap();
             assert_eq!(group.native(), n == 2 * t - 1);
         }
-        for (n, t) in [(7, 5), (6, 5), (5, 2), (5, 4), (4, 4), (4, 1), (7, 3), (33, 17), (3, 4)] {
+        for (n, t) in [
+            (6, 5),
+            (5, 2),
+            (5, 4),
+            (4, 4),
+            (4, 1),
+            (7, 3),
+            (7, 6),
+            (9, 6),
+            (33, 17),
+            (3, 4),
+        ] {
             assert!(Group::shape(n, t).is_err(), "{t}-of-{n}");
         }
         assert_eq!(Group::default_threshold(5), Ok(3));

@@ -981,8 +981,8 @@ the conversion.
 - When $m = t - 1$ the two are the same set, the MPC keys are the signing seeds, and nothing below sends a byte. The code
   keeps the messages, the files and the rounds of $n = 2t - 1$ unchanged, and so of 2-of-4 too.
 - The DKG supports $t$-of-$n$ only if $t - 1 \ge m$ (an MPC term in each signing term) and $n - t + 1 > m$ (an honest
-  holder of each signing term). So it refuses 5-of-7 and 5-of-6, whose integrity gap Section 4 of the design note
-  describes. In every supported shape $t - 1 - m \le n - 2m - 1 \le 1$, so a signing term has at most one receiver
+  holder of each signing term). So it refuses 5-of-6, whose integrity gap Section 4 of the design note describes, and
+  every other shape that fails the second condition, except 5-of-7, which it accepts with that gap (4.7). In every supported shape $t - 1 - m \le n - 2m - 1 \le 1$, so a signing term has at most one receiver
   below.
 
 ### 4.2 Seed generation
@@ -1132,6 +1132,36 @@ a fuzz job (load about 12), in collector mode with batches of 128 chains and 24 
 - Against the measured 883,199 B of 2-of-3 it is 1.26×, almost all of it the reshare of the AND gates for even $n$.
 - pqdv's `_gb_per_tree(4, 1, 64)` gives 662,730 B per leaf, which understates by 40%, as the note says.
 - The signatures at 4 leaves of each run pass `verify`.
+
+### 4.7 The accepted gap at 5-of-7
+
+5-of-7 fails $n - t + 1 > m$: each signing term of 4 operators has $3 = m$ holders. The DKG accepts it anyway
+(`ACCEPTED_GAP_SHAPES`) [arg].
+
+- **What a coalition can do.** Only a coalition $D$ of exactly the 3 holders of one signing term $S_D$ (the 4 others)
+  can use the gap. They hold every copy of $f_{S_D}$, so they can enter a changed value at chosen addresses; every view
+  of the MPC term agrees, and no operator aborts. The honest operators still end with one consistent key. At a planted
+  address the public rows and commitments are not those of the seeds: a signing there fails, unless $D$ undoes its
+  change in its own parts.
+- **What the claim covers.** 5-of-7 targets two faulty operators under a fixed membership and static corruption
+  model. The honest-holder condition holds for two faults; the guarantee first ceases at three, the maximum this static
+  ceremony model considers. Larger coalitions, adaptive corruption and simultaneous extra outages are outside the claim.
+  Three operators are also past the shape's runtime bounds:
+  - $S_D$ has 3 holders, so every quorum of 5 contains a member of $D$, which supplies $S_D$'s part. PRAWNS has no
+    robustness, so $D$ can already make any signature fail, or succeed only with its help, without the gap.
+  - Three operators exceed the two that 5-of-7 can lose and stay live, and three equivocators can already get two
+    messages signed at one leaf.
+- **What it doesn't give.** Privacy holds ($D$ already knows $f_{S_D}$), honest copies stay consistent, and no
+  operator outside $D$ can use the gap. A coalition of two can't use it at all.
+- **What remains different.** A completed ceremony outside the bound may leave some duties unable to sign reliably.
+  That isn't the same as a failed ceremony or a refusal at signing time: detection, recovery and audit differ, and a
+  missing signature is no proof that a planted leaf was never used. Keep durable state after an uncertain completion.
+- **The alternative,** the PRF evaluated inside the MPC for these terms, would give full integrity up to m at about 35
+  times the key-generation traffic. It isn't adopted.
+- **5-of-6 stays refused.** It tolerates one Byzantine operator, as 4-of-6 does with no gap, and its signing terms would
+  need two receivers in the conversion.
+- The test `three_colluders_who_hold_every_copy_of_a_5_of_7_signing_term_plant_a_value_that_no_honest_operator_sees`
+  shows the planted key: no abort, one consistent key among all operators, different from the key of the seeds.
 
 ## References
 

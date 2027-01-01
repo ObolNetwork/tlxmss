@@ -791,7 +791,7 @@ pub mod tests {
     }
 
     /// The shapes with an MPC sharing of their own, and 2-of-4, whose two sharings coincide at another `n`.
-    const SHAPES: [(usize, usize); 4] = [(4, 3), (4, 2), (6, 4), (6, 3)];
+    const SHAPES: [(usize, usize); 5] = [(4, 3), (4, 2), (6, 4), (6, 3), (7, 5)];
 
     #[test]
     fn the_mpc_sharing_has_the_terms_of_m_operators_with_n_minus_m_holders_and_distinct_peer_terms() {

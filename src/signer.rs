@@ -847,6 +847,64 @@ mod tests {
         }
     }
 
+    /// A DKG of 8 leaves at `t`-of-`n`, then an export: every `t`-quorum signs two leaves, each with one signature
+    /// that the upstream verifier accepts, and each share holds `C(n - 1, t - 1)` term seeds and no MPC key.
+    fn a_dkg_exports_and_every_quorum_signs(n: usize, t: usize) {
+        let dirs = temp_dirs(n);
+        let public_key = dkg_shape(n, Some(t), &Ranges::prefix(8).unwrap(), &dirs);
+        let keys = export_and_load(&dirs);
+        let terms = (0..1u32 << (n - 1))
+            .filter(|set| set.count_ones() as usize == t - 1)
+            .count();
+        for (id, (key, dir)) in keys.iter().zip(&dirs).enumerate() {
+            assert_eq!((key.id(), key.threshold(), key.operators()), (id, t, n));
+            assert!(!dir.join("prawns/mpc_keys").exists());
+            let share = Keystore::read(&dir.join("keystore.json"))
+                .unwrap()
+                .decrypt(&PASSWORD)
+                .unwrap();
+            assert_eq!((share.term_seeds.len(), share.pair_keys.len()), (terms, n));
+        }
+        let signers = signers(keys, &dirs, TIMEOUT);
+        let quorums: Vec<Vec<usize>> = (0..1u32 << n)
+            .filter(|set| set.count_ones() as usize == t)
+            .map(|set| (0..n).filter(|&i| set >> i & 1 == 1).collect())
+            .collect();
+        for leaf in [1, 6] {
+            let root = [leaf as u8 + 0x40; wots::MESSAGE_LEN];
+            let signatures: Vec<Signature> = quorums
+                .iter()
+                .map(|quorum| {
+                    let signature = signers[quorum[0]]
+                        .submit_with_quorum(leaf, root, quorum)
+                        .wait()
+                        .unwrap();
+                    assert!(verifies(&public_key, &root, &signature), "{t}-of-{n} {quorum:?}");
+                    signature
+                })
+                .collect();
+            assert!(
+                signatures.iter().all(|signature| *signature == signatures[0]),
+                "{t}-of-{n} leaf {leaf}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_dkg_at_4_of_6_every_one_of_the_15_quorums_signs() {
+        a_dkg_exports_and_every_quorum_signs(6, 4);
+    }
+
+    #[test]
+    fn after_a_dkg_at_4_of_7_every_one_of_the_35_quorums_signs() {
+        a_dkg_exports_and_every_quorum_signs(7, 4);
+    }
+
+    #[test]
+    fn after_a_dkg_at_5_of_7_every_one_of_the_21_quorums_signs() {
+        a_dkg_exports_and_every_quorum_signs(7, 5);
+    }
+
     /// Dealt key shares of 8 keys at 2-of-3, from their directories.
     fn dealt(dirs: &[TempDir]) -> Vec<KeyShare> {
         dealer::keygen(dirs, 8, &mut StdRng::from_os_rng());
