@@ -37,7 +37,7 @@ signature, which clients verify exactly as they verify a solo validator's.
 
 | | |
 |---|---|
-| **Cluster shapes** | 2-of-3, 3-of-5, and 3-of-4 (the MPC runs on its own sharing; see [`doc/dkg.md` §4](doc/dkg.md)). 5-of-7 and 5-of-6 are refused for now. |
+| **Cluster shapes** | 2-of-3, 3-of-4, 3-of-5, 4-of-6 and 4-of-7, and 5-of-7 with an accepted integrity gap (the MPC runs on its own sharing where $n \ne 2t - 1$; see [`doc/dkg.md` §4](doc/dkg.md)). Every quorum of each signs in the tests. 5-of-6 is refused. |
 | **Keys** | Pruned single-tree keys over up to 16 ranges of leaves (a power-of-two prefix is one range). Deterministic DV leaf layouts, `gasper-v0` for `pq` and `orbit-v0` for `pq-orbit` ([`src/layout.rs`](src/layout.rs)), with a devnet lifetime of about 8 weeks. A VRF seed the operators draw together, so RANDAO needs no threshold round. |
 | **Storage** | An ERC-2335/ERC-8519-shaped keystore (`scheme: "leanxmss-threshold-prawns-v0"`) holds the 227 B secret (2-of-3, with a VRF seed), the SSZ `ThresholdShare` of the [threshold keystore ERC](vectors/erc/README.md). A byte-identical SSZ cache of public rows, 4,820 B per leaf, can be recovered from any operator. The formats are v0: they change without migration until a key runs on a public devnet, and are versioned from then on. |
 | **Interfaces** | `ThresholdSigner` (submit, then poll) for validator clients. Stateless signing steps and a C ABI ([`include/tlxmss.h`](include/tlxmss.h)) for consensus-driven clients. A transport seam, with TCP and in-memory transports. |
@@ -49,25 +49,16 @@ signature, which clients verify exactly as they verify a solo validator's.
 
 ## Cluster security
 
-Each cell is the number of compromised operators the cluster tolerates before a forgery.
+Which shapes are supported, and how many corrupt or offline operators each tolerates, is in one table in pqdv:
+[cluster shapes and security](https://github.com/ObolNetwork/pqdv/blob/main/docs/dv-architecture.md#cluster-shapes-and-security).
+In short, the limits are:
+- `t − 1`, the threshold;
+- `m = floor((n-1)/2)`, the hash-only MPC's honest majority;
+- the leaf: two messages at one leaf open a forgery. That bound depends on the agreement quorum `Q`, at `2Q − n − 1`,
+  and on the signing quorums, at `2t − n − 1`.
 
-| Cluster | BLS | leanXMSS, DKG, strict agreement | leanXMSS, DKG, QBFT agreement |
-|---|---|---|---|
-| 2-of-3 | 1 | 1 | 0 |
-| 3-of-4 | 2 | 1 | 1 |
-| 3-of-5 | 2 | 2 | 2 |
-| 5-of-7 (not yet supported) | 4 | 3 | 2 |
-
-Three limits are at work:
-- **The MPC.** A hash-only MPC keeps its secrets only while fewer than half the operators are corrupt, so a DKG key
-  tolerates at most `m = floor((n-1)/2)`.
-- **Equivocation.** A one-time key must sign one message per leaf. If the agreement layer can be split, two quorums can
-  sign two messages at one leaf, and two signatures at one leaf allow a forgery at roughly 2^54–2^62 hashes. So the
-  bound is also `2·Q − n − 1` for an agreement quorum `Q`.
-  - "Strict agreement" is this crate's built-in acknowledgement round. Its quorum is `floor((n+t-1)/2) + 1`: all `n`
-    for 2-of-3 and 3-of-4, and 4 of 5 for 3-of-5.
-  - QBFT agreement uses QBFT's quorum, which trades this bound for liveness.
-- **The threshold.** `t − 1`, as for BLS.
+This crate's built-in acknowledgement round is one such agreement layer. Its default quorum is `floor((n+t-1)/2) + 1`:
+all `n` for 2-of-3 and 3-of-4, and 4 of 5 for 3-of-5. charon uses QBFT's quorum instead.
 
 The round ends as soon as `Q` operators acknowledge the same leaf and message; the signers are then `t` of those
 acknowledgers. A silent or refusing operator costs liveness only, so 3-of-5 keeps signing with one operator down, while
@@ -78,6 +69,14 @@ drops the bound against a coalition that corrupts after the DKG erased its MPC k
 would tolerate none, so it is refused.
 
 A trusted dealer would lift the MPC bound but not the equivocation bound.
+
+**5-of-7's accepted gap.** 5-of-7 targets two faulty operators under a fixed membership and static corruption model.
+During key generation the honest-holder condition holds for two faults but is not guaranteed at three: the three
+holders of one signing term hold every copy of it, so if they collude they can plant values that no honest operator
+checks, and leaves they plant may fail to sign or sign only with their help. A completed ceremony outside that bound may
+leave some duties unable to sign reliably. Three-fault ceremony integrity, adaptive security and simultaneous
+additional outages are outside the claim. The DKG accepts the shape as a named exception
+([`doc/dkg.md` §4.7](doc/dkg.md)).
 
 ## Usage
 
@@ -253,6 +252,21 @@ A run of `dkg --leaves 1024` with all operators on one host (12 vCPUs, 31 GiB, s
 | 2-of-3 |   $7.8$ s | $198$ / $100$                           |         $904$ MB  |      $668$–$684$ MB   |
 | 3-of-5 |  $30.2$ s | $198$ / $100$                           |  $1.097$–$1.099$ GB |   $1.44$–$1.58$ GB  |
 | 3-of-4 |  $24.9$ s | $199$ / $101$                           |  $1.136$–$1.139$ GB |   $0.82$–$0.91$ GB  |
+
+**4-of-6 and 4-of-7 beside 3-of-4** (2026-12-30, bindings-v0.26.0, one `bench/run.py --t 3 4 4 --n 4 6 7 --leaves 512
+--concurrency 8` run with every operator on one host of 12 threads shared with other jobs, at `nice -n 10`):
+
+| Group | Sent per leaf per operator (mean / max) | Ratio to 3-of-4 | Wall time, 512 leaves | Rounds (chains / commitments) | Peak RSS per operator |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 3-of-4 | $1{,}423{,}845$ / $1{,}427{,}053$ B | $1$ | $27.3$ s | $199$ / $101$ | $0.44$–$0.49$ GB |
+| 4-of-6 | $1{,}559{,}746$ / $1{,}569{,}377$ B | $1.095$ | $58.9$ s | $199$ / $101$ | $1.07$–$1.31$ GB |
+| 4-of-7 | $1{,}547{,}366$ / $1{,}550{,}315$ B | $1.087$ | $121.3$ s | $198$ / $100$ | $1.81$–$2.26$ GB |
+
+Traffic per operator grows by under 10%. The wall times grow mostly because six or seven operators share the host's
+CPUs; with one machine per operator the time is set by upload, so it grows by about the same 10%. Every quorum of
+each shape signs, and the signatures pass `verify`, in the tests `after_a_dkg_at_4_of_6_every_one_of_the_15_quorums_signs`
+and `after_a_dkg_at_4_of_7_every_one_of_the_35_quorums_signs` (DKG) and
+`every_quorum_of_a_dealt_key_at_4_of_6_and_4_of_7_gives_one_signature` (dealer).
 
 The signatures of the 2-of-3 and 3-of-5 runs, at leaves $0$, $1$ and $1023$, pass `verify`, and another message fails it. The 3-of-4 row is a later run of `bench/run.py --t 3 --n 4` on the same host with a fuzz job beside it: $1{,}110{,}804$ B per leaf per operator on average ($1.26\times$ 2-of-3; the model of the design note gives $1{,}108{,}206$ B), and at $4{,}096$ leaves $89.4$ s and $0.90$–$1.04$ GB. Its signatures at 4 leaves pass `verify`.
 

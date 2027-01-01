@@ -785,6 +785,17 @@ impl Signer {
         self.public().combine_round1(leaf, quorum, shares)
     }
 
+    /// Fails unless `rho` is the value of the commitment `c_e` of `leaf`, writing nothing: a caller can check `ρ` before
+    /// it writes its own records, then call [`Signer::round2_shares`], which checks it again. A signer without a cache
+    /// that holds no verified commitment for the leaf returns [`StepError::NoCommitment`] and asks for its proof.
+    pub fn check_rho(&self, leaf: u32, rho: &Digest) -> Result<(), StepError> {
+        let result = self.public().check_rho(leaf, rho);
+        if matches!(result, Err(StepError::NoCommitment(_))) {
+            self.solicit(leaf);
+        }
+        result
+    }
+
     /// The round-2 part of this operator for `root` at `leaf` in `quorum`, `N` bytes for each chain below position 3.
     /// It checks `rho` against `c_e`, and records `root` at `leaf` before it computes a part: it refuses a leaf that
     /// holds another root. The record is written once for each `(leaf, root)`, whatever the quorum. For a key whose
@@ -1027,8 +1038,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_steps_give_the_signature_of_the_networked_signer_at_2_of_3_3_of_5_and_3_of_4() {
-        for (n, t) in [(3, 2), (5, 3), (4, 3)] {
+    fn the_steps_give_the_signature_of_the_networked_signer_at_2_of_3_3_of_5_3_of_4_4_of_6_and_4_of_7() {
+        for (n, t) in [(3, 2), (5, 3), (4, 3), (6, 4), (7, 4)] {
             let dirs = dealt_shape(n, t);
             let signers = steps(&dirs, "step-records");
             let networked: Vec<ThresholdSigner> = dirs
@@ -1051,6 +1062,25 @@ pub(crate) mod tests {
                     .unwrap();
                 assert_eq!(signature, expected, "{t}-of-{n}, leaf {leaf}");
             }
+        }
+    }
+
+    #[test]
+    fn every_quorum_of_a_dealt_key_at_4_of_6_4_of_7_and_5_of_7_gives_one_signature() {
+        for (n, t) in [(6, 4), (7, 4), (7, 5)] {
+            let dirs = dealt_shape(n, t);
+            let signers = steps(&dirs, "records");
+            let public_key = signers[0].key().public_key();
+            let (leaf, root) = (4, [0x5a; MESSAGE_LEN]);
+            let signatures: Vec<Signature> = quorums(n, t)
+                .iter()
+                .map(|quorum| step_sign(&signers, leaf, &root, quorum).unwrap())
+                .collect();
+            assert!(wots::verify(&public_key, &root, &signatures[0]), "{t}-of-{n}");
+            assert!(
+                signatures.iter().all(|signature| *signature == signatures[0]),
+                "{t}-of-{n}"
+            );
         }
     }
 
@@ -1808,6 +1838,30 @@ pub(crate) mod tests {
     /// A signer without the cache: a withheld proof releases nothing and writes no record, a proof it did not ask for
     /// or a wrong one is refused and changes nothing, a valid one admits round 2, and a keystore or pin without the
     /// matching root does not open.
+    #[test]
+    fn check_rho_writes_nothing_and_asks_for_the_proof() {
+        let dirs = dealt_shape(4, 3);
+        let exported = exported(&dirs);
+        let full = exported_signers(&exported, "full", Mode::Provision).unwrap();
+        let proved = proved_signers(&exported, "proved", Mode::Provision).unwrap();
+        let combiner = Combiner::open_pinned(&exported[0].0, &exported[0].1, &pin_of(&exported[0].0)).unwrap();
+        let records = exported[0].0.parent().unwrap().join("proved");
+        let (leaf, quorum) = (4, [0, 1, 2]);
+        let before = record_files(&records);
+        let rho = round1_rho(&full, leaf, &quorum);
+        // A fresh signer (as after a restart) holds no commitment: check_rho asks for the proof, which it then takes.
+        let proof = combiner.commitment_proof(leaf).unwrap();
+        assert!(matches!(
+            proved[0].check_rho(leaf, &rho),
+            Err(StepError::NoCommitment(_))
+        ));
+        proved[0].add_proof(leaf, &proof).unwrap();
+        proved[0].check_rho(leaf, &rho).unwrap();
+        assert!(matches!(proved[0].check_rho(leaf, &[0; N]), Err(StepError::Failed(_))));
+        full[0].check_rho(leaf, &rho).unwrap();
+        assert_eq!(record_files(&records), before, "check_rho writes no record");
+    }
+
     #[test]
     fn a_signer_without_the_cache_refuses_wrong_unsolicited_and_withheld_proofs() {
         let dirs = dealt_shape(4, 3);

@@ -223,8 +223,8 @@ impl TlxmssDkg {
     }
 }
 
-/// Checks that the DKG supports a `t`-of-`n` key: 2-of-3, 3-of-4, 3-of-5 and other `t`-of-`(2t - 1)` shapes, not 5-of-7
-/// or 5-of-6.
+/// Checks that the DKG supports a `t`-of-`n` key: the shapes with `m + 1 <= t <= n - m` (2-of-3, 3-of-4, 4-of-6, 4-of-7,
+/// ...) and the accepted-gap shape 5-of-7; not 5-of-6.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tlxmss_dkg_check_shape(n: u32, t: u32, err: *mut c_char, err_len: usize) -> i32 {
     unsafe {
@@ -1348,7 +1348,8 @@ mod tests {
     fn the_handle_refuses_a_shape_a_session_or_a_directory_that_the_dkg_does_not_take() {
         let check = |n, t| unsafe { tlxmss_dkg_check_shape(n, t, null_mut(), 0) };
         assert_eq!((check(3, 2), check(4, 3), check(5, 3)), (OK, OK, OK));
-        assert_eq!((check(7, 5), check(6, 5), check(4, 1)), (INVALID, INVALID, INVALID));
+        assert_eq!((check(6, 4), check(7, 4), check(7, 5)), (OK, OK, OK));
+        assert_eq!((check(7, 6), check(6, 5), check(4, 1)), (INVALID, INVALID, INVALID));
         let base = temp_dir();
         let dir = base.join("staging");
         let new_in = |id, n, t, session, dir: &Path, output: &Path| {
@@ -1376,9 +1377,9 @@ mod tests {
             (code, error_text(&err))
         };
         let new = |id, n, t, session, dir: &Path| new_in(id, n, t, session, dir, &base.join("output"));
-        let (code, err) = new(0, 7, 5, 1, &dir);
+        let (code, err) = new(0, 7, 6, 1, &dir);
         assert_eq!(code, INVALID);
-        assert!(err.contains("5-of-7"), "{err}");
+        assert!(err.contains("6-of-7"), "{err}");
         assert_eq!(new(0, 3, 2, 0, &dir).0, INVALID);
         assert_eq!(new(3, 3, 2, 1, &dir).0, INVALID);
         store::write_pk(&dir, &[0; PUB_KEY_SIZE]);

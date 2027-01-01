@@ -1529,6 +1529,62 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn a_5_of_7_ceremony_matches_the_trusted_dealer() {
+        // 5-of-7 runs the MPC on the 35 triples of operators. Each signing term of 4 has 3 holders, one receiver and a
+        // correction, as at 4-of-6.
+        let group = MpcGroup::new(Group::shape(7, 5).unwrap());
+        assert!(
+            group
+                .conversion
+                .iter()
+                .all(|conversion| conversion.receivers.len() == 1)
+        );
+        for (ands, rounds) in group_ceremony(&group.sign, Reshare::Collector, 4) {
+            assert_eq!(ands, (2 * V * 3 + LANES) as u64 * 36_992);
+            assert_eq!(rounds, [189, 91]);
+        }
+    }
+
+    #[test]
+    fn three_colluders_who_hold_every_copy_of_a_5_of_7_signing_term_plant_a_value_that_no_honest_operator_sees() {
+        // The accepted integrity gap of `ACCEPTED_GAP_SHAPES`: operators 0, 1 and 2 hold every copy of the signing term
+        // {3, 4, 5, 6}. They change its PRF value alike at one address of each batch, so every view of its MPC term
+        // agrees and no operator aborts. The honest operators end with one consistent key, which is not the key of the
+        // seeds: the planted chain values sign only with the colluders' help, and they sit in every quorum anyway.
+        let planted: fn(&mut Party) = |party| {
+            party.corrections = |_, s, _, p, i, c| {
+                let term = Group::with_shape(7, 5).terms.iter().position(|&set| set == 0b111_1000);
+                if Some(s) == term && (p, i) == (1, 2) {
+                    xor(c, [1; N])
+                } else {
+                    c
+                }
+            };
+        };
+        let outcomes = group_operators(
+            &Group::shape(7, 5).unwrap(),
+            Reshare::Collector,
+            4,
+            async |mut party, all_seeds| {
+                if party.id < 3 {
+                    planted(&mut party);
+                }
+                let party = Arc::new(party);
+                (ceremony(&party, [9; N], &[5], 1).await, all_seeds)
+            },
+        );
+        let keys: Vec<_> = outcomes
+            .into_iter()
+            .map(|(outcome, all_seeds)| {
+                let (leaves, cpk, commitments, ..) = outcome.unwrap();
+                ((leaves, cpk, commitments), all_seeds)
+            })
+            .collect();
+        assert!(keys.iter().all(|(key, _)| *key == keys[3].0));
+        assert_ne!(keys[3].0, dealer::keygen_wots(&keys[3].1, [9; N], &[5]));
+    }
+
     /// Each operator runs a ceremony of key 5 at 3-of-4 in batches of 4, one batch at a time, with or without the vote.
     /// Operator `corrupt` runs `setup` on its party first, and it ignores the view values. It returns the outcome of
     /// each operator.
