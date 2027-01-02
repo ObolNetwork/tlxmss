@@ -214,6 +214,18 @@ struct DealArgs {
     chain_id: u32,
     #[arg(long, value_enum, default_value_t = RoleName::Core, help = "The attesting role at generation, for orbit-v0")]
     role: RoleName,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ProfileName::Devnet,
+        help = "The network sizing of orbit-v0's proposer and preferences classes: mainnet (large networks) or devnet"
+    )]
+    profile: ProfileName,
+    #[arg(
+        long,
+        help = "orbit-v0 keys without the PTC window (for clusters constrained by key-generation traffic)"
+    )]
+    no_ptc: bool,
     #[arg(long, help = "The anchor epoch of the layout, the network's PQ fork epoch")]
     anchor_epoch: u64,
     #[arg(
@@ -228,7 +240,10 @@ struct DealArgs {
         help = "The leaves of every class of the key, a power of two up to 65536, else the lifetime's default"
     )]
     class_leaves: Option<u32>,
-    #[arg(long, help = "The leaves of the PTC class, 1 to 65536, after --class-leaves")]
+    #[arg(
+        long,
+        help = "The leaves of the PTC class (orbit-v0: its window), after --class-leaves"
+    )]
     ptc_leaves: Option<u32>,
     #[arg(long, default_value_t = 0, help = "The slots of the key's VRF tree, 0 for none")]
     vrf_slots: u32,
@@ -270,6 +285,12 @@ enum RoleName {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ProfileName {
+    Mainnet,
+    Devnet,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum OriginName {
     Dkg,
     Dealer,
@@ -307,8 +328,12 @@ fn deal(args: DealArgs) {
                 RoleName::Core => (Role::Core, "core"),
                 RoleName::Orbit => (Role::Orbit, "orbit"),
             };
+            let profile = match args.profile {
+                ProfileName::Mainnet => tlxmss::layout::Profile::Mainnet,
+                ProfileName::Devnet => tlxmss::layout::Profile::Devnet,
+            };
             (
-                Layout::orbit_v0(args.anchor_epoch, role, args.lifetime_epochs),
+                Layout::orbit_v0_plan(args.anchor_epoch, role, args.lifetime_epochs, profile, !args.no_ptc),
                 Some(name.to_string()),
             )
         }
