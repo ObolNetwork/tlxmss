@@ -165,7 +165,8 @@ the input has 102 bytes: its address type separates it from every `Th` input of 
 its length from upstream's `first_randomizer` (116 bytes, which hashes `SK.prf`) and the message digest (124 bytes).
 
 5. $P_i$ takes the first $R$ of $R_0, R_0 + 1, R_0 + 2, \dots$ (big endian, mod $2^{160}$) whose digest is a codeword,
-   with the digest of leanXMSS at bindings-v0.24.0-beta.1, which also hashes the root and the leaf index:
+   with the digest of leanXMSS at the pinned bindings-v0.26.0 (as since v0.24.0-beta.1), which also hashes the root and
+   the leaf index:
 ```math
 d = H\big( R \,\Vert\, P \,\Vert\, \mathrm{root} \,\Vert\, \mathrm{FRAME} \,\Vert\, m \,\Vert\, \mathrm{BE}_{32}(e) \big)
 ```

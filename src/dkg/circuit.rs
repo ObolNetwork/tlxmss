@@ -38,7 +38,7 @@ const PAD_AT: usize = PREFIX_LEN + N;
 
 // The input with its padding fits one block, and the value lanes are rate lanes.
 const _: () = assert!(PAD_AT < hash::RATE - 1 && VALUE_LANE + VALUE_LANES <= hash::RATE / 8);
-// leanVM bindings-v0.24.0: `P || ADRSc` is 42 bytes, so the 20-byte value starts two bytes into lane 5.
+// leanVM bindings-v0.24.0 to the pinned v0.26.0: `P || ADRSc` is 42 bytes, so the 20-byte value starts two bytes into lane 5.
 const _: () = assert!(PREFIX_LANES == 6 && VALUE_LANE == 5 && VALUE_SHIFT == 16 && VALUE_LANES == 3);
 
 /// The public lanes of a one-value `Th` input, `P || ADRSc` as little-endian lanes, zero past `PREFIX_LEN`.
