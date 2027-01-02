@@ -2,8 +2,9 @@
 //! (`ethereum/ERCs`, `ERCS/erc-0000.md`, "Threshold Post-Quantum Validator Keystore"): a JSON file in the shape of
 //! ERC-2335 and ERC-8519, version 5, with the scheme `leanxmss-threshold-prawns-v0` ([`SCHEME`]).
 //!
-//! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`,
-//!   40-byte public key, 2,264-byte signatures), signed with PRAWNS. The formats are v0: they change without
+//! - The scheme names the format: a key share of threshold leanXMSS at leanVM bindings-v0.26.0, the pinned revision
+//!   (`N = 20`, `V = 80` as since bindings-v0.24.0-beta.1, 40-byte public key, 2,264-byte signatures; the XMSS and
+//!   VRF code is identical in v0.27.1), signed with PRAWNS. The formats are v0: they change without
 //!   migration until a key runs on a public devnet, and are versioned from then on.
 //! - The `crypto` section is that of ERC-8519: a `kdf` module (`scrypt` or `pbkdf2` with `hmac-sha256`, `dklen` 64) and
 //!   AES-256-CTR under the first half of the decryption key. Its checksum is ERC-8519's, extended to every clear field
@@ -51,8 +52,8 @@ pub const ROLE_VALIDATOR: u32 = 0;
 /// The largest `chain_id` of ERC-8519, `2^31 - 1`.
 pub const MAX_CHAIN_ID: u32 = (1 << 31) - 1;
 
-/// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.24.0-beta.1 (`N = 20`, `V = 80`), signed with
-/// PRAWNS. The public cache names it in its header too. The formats are v0: they change without migration until a key
+/// The scheme of a threshold leanXMSS key share: leanXMSS at leanVM bindings-v0.26.0 (`N = 20`, `V = 80`; the XMSS and VRF
+/// code is identical in v0.27.1), signed with PRAWNS. The public cache names it in its header too. The formats are v0: they change without migration until a key
 /// runs on a public devnet, and are versioned from then on.
 pub const SCHEME: &str = "leanxmss-threshold-prawns-v0";
 
