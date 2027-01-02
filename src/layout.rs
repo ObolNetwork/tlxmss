@@ -15,11 +15,12 @@
 //! leaves 2^30 + k·2^16 ..         rare-duty class k, a dense counter region of 2^16 leaves:
 //!                                   k = 0 proposer (block, payload envelope)        planned
 //!                                   k = 1 proposer preferences                      just in time
-//!                                   k = 2 PTC (payload timeliness committee)        planned (gasper-v0); an epoch
-//!                                                                                   window in orbit-v0
+//!                                   k = 2 PTC (payload timeliness committee)        planned, gasper-v0 only
 //!                                   k = 3 aggregate (aggregate and proof)           planned, gasper-v0 only
 //!                                   k = 4 orbit attestation                         planned, orbit-v0 only, off
 //!                                                                                   by default
+//! leaves 2^31 ..                  none                              PTC window: epoch e at
+//!                                                                   2^31 + (e - start_epoch)
 //! ```
 //!
 //! - The one-off region has a fixed leaf per kind ([`OneOff`], [`Layout::one_off_leaf`]): leaf 0 the EIP-8483 proof
@@ -60,12 +61,17 @@
 //! the class: with `C` candidates for an orbit of 1,024 a validator expects `min(1, 1024 / C)` draws an epoch, and
 //! with `C <= 1024` it is drawn every epoch. Izar has no aggregation, so orbit-v0 has no aggregate class.
 //!
-//! orbit-v0's classes at v1.7.5 (`PTC_SIZE` 64, core 5,120): a proposer class of [`orbit_class_leaves`] with
-//! [`PROPOSER_PACE_LEAVES`] (4,096 for 8 weeks), a preferences class of [`PREFERENCES_PACE_LEAVES`] (2,048), and a
-//! **PTC window** of one leaf per epoch of the key ([`ptc_window_leaves`], [`Layout::ptc_leaf`]): the leaf of epoch `e`
-//! is `base + (e − start_epoch)`, with no counter. A validator holds at most one PTC seat per epoch whatever the sizes,
-//! and a core validator holds one in about 28 % of epochs at v1.7.5 (about 3,580 in 8 weeks, 70,000 in 3 years), more
-//! on small networks, so a counter class would run out. A key longer than [`CLASS_REGION`] epochs has no PTC window.
+//! orbit-v0's classes at v1.7.5 (`PTC_SIZE` 64, core 5,120) depend on the network the key is made for ([`Profile`],
+//! [`Layout::orbit_v0_plan`]): a proposer and a preferences class sized from the proposal rate of a maximum-balance
+//! validator on a large network ([`mainnet_counted_class_leaves`]: 378 leaves each for 8 weeks, 7,387 for 3 years), or
+//! from the 8-week paces of a small devnet ([`orbit_class_leaves`]: 4,096 and 2,048), where rare duties are far more
+//! frequent. Both profiles have a **PTC window** of one leaf per epoch of the key ([`ptc_window_leaves`],
+//! [`Layout::ptc_leaf`]) in its own region from [`PTC_WINDOW_BASE`]: the leaf of epoch `e` is
+//! `PTC_WINDOW_BASE + (e − start_epoch)`, with no counter, for a key of any lifetime. A validator holds at most one PTC
+//! seat per epoch whatever the sizes, and a core validator holds one in about 28 % of epochs at v1.7.5 (about 3,580 in
+//! 8 weeks, 70,000 in 3 years), more on small networks, so a counter class would run out. A cluster that wants smaller,
+//! faster keys uses [`ORBIT_V0_MINIMAL`]: the same regions without the PTC window, so its keys never vote in the PTC,
+//! which earns no rewards.
 //!
 //! A leaf guard ([`crate::guard`]) keeps a window of 64 leaves per partition, so attestations may complete out of order
 //! within 64 epochs, and counted duties within 64 duties.
@@ -107,9 +113,10 @@
 //!
 //! A 3-year gasper-v0 key with all four classes has 256 + 246,544 + 4 × 16,384 = 312,336 leaves (about 2^18.25): 1.27
 //! times an attestation-only key. An 8-week key ([`DEVNET_LIFETIME_EPOCHS`]) has 256 + 12,600 + 4 × 1,024 = 16,952
-//! leaves at its default class size, against 78,392 at 2^14 per class. An 8-week orbit-v0 key of either role has
-//! 16 + 12,600 + 4,096 + 2,048 + 12,600 = 31,360 leaves (proposer, preferences, PTC window), and a 3-year one
-//! 16 + 246,544 + 2 × 16,384 = 279,328, without a PTC window.
+//! leaves at its default class size, against 78,392 at 2^14 per class. An orbit-v0 key of either role has the one-offs,
+//! the attestation window, the two counted classes and the PTC window: for 8 weeks 16 + 12,600 + 378 + 378 + 12,600 =
+//! 25,972 leaves under the mainnet profile and 16 + 12,600 + 4,096 + 2,048 + 12,600 = 31,360 under the devnet one; for
+//! 3 years 16 + 246,544 + 2 × 7,387 + 246,544 = 507,878 (mainnet). Without the PTC window, subtract the lifetime.
 
 use crate::ranges::Ranges;
 
@@ -118,6 +125,10 @@ pub const GASPER_V0: &str = "gasper-v0";
 
 /// The name of the layout for the consensus-specs `pq-orbit` branch (core and orbit attesters, no aggregation).
 pub const ORBIT_V0: &str = "orbit-v0";
+
+/// The name of orbit-v0 without the PTC window: the same regions, and keys that never vote in the payload timeliness
+/// committee (which earns no rewards), about half the leaves. A cluster chooses it to make keys faster.
+pub const ORBIT_V0_MINIMAL: &str = "orbit-v0-minimal";
 
 /// The leaf of the proof of possession (EIP-8483), a canonical message.
 pub const POP_LEAF: u32 = 0;
@@ -180,7 +191,7 @@ impl OneOff {
 pub fn one_off_end_of(name: &str) -> Option<u32> {
     match name {
         GASPER_V0 => Some(GASPER_ONE_OFF_END),
-        ORBIT_V0 => Some(ORBIT_ONE_OFF_END),
+        ORBIT_V0 | ORBIT_V0_MINIMAL => Some(ORBIT_ONE_OFF_END),
         _ => None,
     }
 }
@@ -199,6 +210,11 @@ pub const RARE_BASE: u32 = 1 << 30;
 
 /// The size of the region of each rare-duty class, a power of two.
 pub const CLASS_REGION: u32 = 1 << 16;
+
+/// The first leaf of orbit-v0's PTC window, past the class regions: epoch `e` of a key at
+/// `PTC_WINDOW_BASE + (e − start_epoch)`. Its own region, the upper half of the tree, holds a window of any lifetime
+/// the attestation region allows, so long keys keep their PTC window.
+pub const PTC_WINDOW_BASE: u32 = 1 << 31;
 
 /// The count of leaves of each rare-duty class that a key of [`MAINNET_LIFETIME_EPOCHS`] covers by default; the default
 /// of other lifetimes scales from it ([`default_class_leaves`]).
@@ -340,6 +356,69 @@ pub const PROPOSER_PACE_LEAVES: u32 = 1 << 12;
 /// The proposer preferences class of an orbit-v0 key of [`DEVNET_LIFETIME_EPOCHS`]: 2,048 leaves.
 pub const PREFERENCES_PACE_LEAVES: u32 = 1 << 11;
 
+/// The network sizing of an orbit-v0 key's counted classes (proposer, preferences), chosen from the network the key is
+/// made for. Rare duties are far more frequent on a small devnet than on a large network, so one size for both either
+/// wastes key generation on large networks or runs out on small ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// A large network (mainnet and its public testnets): counted classes sized from the proposal rate of a
+    /// maximum-balance validator on [`MAINNET_TOTAL_STAKE_ETH`], with [`MAINNET_PROPOSER_MARGIN`]
+    /// ([`mainnet_counted_class_leaves`]).
+    Mainnet,
+    /// A devnet of few validators: the 8-week paces [`PROPOSER_PACE_LEAVES`] and [`PREFERENCES_PACE_LEAVES`]
+    /// ([`orbit_class_leaves`]).
+    Devnet,
+}
+
+/// The total active stake, in ETH, that [`Profile::Mainnet`] sizes for. A lower total means more proposals per
+/// validator: at 25M ETH the margin below falls from 2 to about 1.4.
+pub const MAINNET_TOTAL_STAKE_ETH: u64 = 35_000_000;
+
+/// The effective balance, in ETH, of the validator that [`Profile::Mainnet`] sizes for: the Izar maximum (EIP-7251's
+/// 2,048 ETH typical consolidated validator gets four times the margin).
+pub const MAINNET_SIZING_BALANCE_ETH: u64 = 8_192;
+
+/// The margin of [`Profile::Mainnet`] over the expected count of proposer leaves.
+pub const MAINNET_PROPOSER_MARGIN: u64 = 2;
+
+/// The least count of leaves of a counted class, twice the paced counter's burst window of 8 leaves.
+pub const MIN_COUNTED_CLASS_LEAVES: u32 = 16;
+
+/// The leaves of a counted class (proposer, preferences) of a [`Profile::Mainnet`] key of `lifetime_epochs`:
+///
+/// `ceil(MARGIN × 2 × 32 × L × b / S)`, with `MARGIN` = [`MAINNET_PROPOSER_MARGIN`], 2 leaves a proposal (block and
+/// payload envelope), 32 slots an epoch, `L` the lifetime, `b` = [`MAINNET_SIZING_BALANCE_ETH`] and `S` =
+/// [`MAINNET_TOTAL_STAKE_ETH`] (proposers are drawn by effective balance, EIP-8558), from
+/// [`MIN_COUNTED_CLASS_LEAVES`] to [`CLASS_REGION`]. That is 378 leaves for 8 weeks, 2,463 for a year and 7,387 for 3
+/// years. The preferences class takes the same size (one leaf per proposal, so twice the margin). Linear in the
+/// lifetime, not rounded to a power of two: a class need not be aligned.
+pub const fn mainnet_counted_class_leaves(lifetime_epochs: u64) -> u32 {
+    let numerator =
+        MAINNET_PROPOSER_MARGIN as u128 * 2 * 32 * lifetime_epochs as u128 * MAINNET_SIZING_BALANCE_ETH as u128;
+    let leaves = numerator.div_ceil(MAINNET_TOTAL_STAKE_ETH as u128);
+    if leaves <= MIN_COUNTED_CLASS_LEAVES as u128 {
+        MIN_COUNTED_CLASS_LEAVES
+    } else if leaves >= CLASS_REGION as u128 {
+        CLASS_REGION
+    } else {
+        leaves as u32
+    }
+}
+
+/// The leaves of the counted classes (proposer, preferences) of an orbit-v0 key of `lifetime_epochs` under `profile`.
+pub const fn profile_class_leaves(lifetime_epochs: u64, profile: Profile) -> (u32, u32) {
+    match profile {
+        Profile::Mainnet => {
+            let leaves = mainnet_counted_class_leaves(lifetime_epochs);
+            (leaves, leaves)
+        }
+        Profile::Devnet => (
+            orbit_class_leaves(lifetime_epochs, PROPOSER_PACE_LEAVES),
+            orbit_class_leaves(lifetime_epochs, PREFERENCES_PACE_LEAVES),
+        ),
+    }
+}
+
 /// The leaves of a counted class (proposer, preferences) of an orbit-v0 key of `lifetime_epochs`, from its pace over
 /// [`DEVNET_LIFETIME_EPOCHS`] (`pace_leaves`, [`PROPOSER_PACE_LEAVES`] or [`PREFERENCES_PACE_LEAVES`]):
 ///
@@ -359,9 +438,8 @@ pub const fn orbit_class_leaves(lifetime_epochs: u64, pace_leaves: u32) -> u32 {
     }
 }
 
-/// The leaves of the PTC window of an orbit-v0 key of `lifetime_epochs`: one leaf per epoch of the key,
-/// `lifetime_epochs`, when it fits the class region (at most [`CLASS_REGION`] epochs, about 291 days), and none (0) for
-/// a longer key, which then votes in no PTC.
+/// The leaves of the PTC window of an orbit-v0 key of `lifetime_epochs`: one leaf per epoch of the key, in its own
+/// region from [`PTC_WINDOW_BASE`], so a key of any lifetime the attestation region allows has one.
 ///
 /// One leaf per epoch is exact because a validator holds at most one PTC seat per epoch, whatever `PTC_SIZE` and the
 /// core size are (consensus-specs v1.7.5, `specs/izar/beacon-chain.md`): Izar's `get_active_validator_indices` returns
@@ -372,10 +450,11 @@ pub const fn orbit_class_leaves(lifetime_epochs: u64, pace_leaves: u32) -> u32 {
 /// one leaf: the leaf guard refuses the second message (safe), and the window must change
 /// (`the_ptc_window_gives_each_epoch_of_the_key_one_leaf` pins this).
 pub const fn ptc_window_leaves(lifetime_epochs: u64) -> u32 {
-    if lifetime_epochs <= CLASS_REGION as u64 {
-        lifetime_epochs as u32
+    let max = (RARE_BASE - ATTESTATION_BASE) as u64; // the longest lifetime the attestation region allows
+    if lifetime_epochs >= max {
+        max as u32
     } else {
-        0
+        lifetime_epochs as u32
     }
 }
 
@@ -384,7 +463,8 @@ pub const fn ptc_window_leaves(lifetime_epochs: u64) -> u32 {
 pub struct Layout {
     pub kind: Kind,
     pub anchor_epoch: u64,
-    /// The leaves of each class that a key covers, at most [`CLASS_REGION`], in the order of [`ALL_CLASSES`].
+    /// The leaves of each class that a key covers, in the order of [`ALL_CLASSES`]: at most [`CLASS_REGION`], but for
+    /// orbit-v0's PTC window ([`ptc_window_leaves`]).
     pub class_leaves: [u32; CLASSES],
     /// Whether a key covers each class, in the order of [`ALL_CLASSES`].
     pub classes: [bool; CLASSES],
@@ -398,20 +478,34 @@ impl Layout {
     }
 
     /// The orbit-v0 layout of a validator of `role` at generation, with the epoch-indexed attestation window, the
-    /// proposer, preferences and PTC classes, and the default leaves of a key of `lifetime_epochs` for each
-    /// ([`orbit_class_leaves`] for proposer and preferences, the PTC window of [`ptc_window_leaves`], none for a key
-    /// longer than [`CLASS_REGION`] epochs). The orbit attestation class is off by default for
-    /// both roles: every validator attests at its epoch leaf, and only when selected.
+    /// proposer, preferences and PTC classes, and the leaves of a key of `lifetime_epochs` for each under
+    /// [`Profile::Devnet`], the PTC window included ([`Layout::orbit_v0_plan`] with the devnet profile). The orbit
+    /// attestation class is off by default for both roles: every validator attests at its epoch leaf, and only when
+    /// selected.
     pub fn orbit_v0(anchor_epoch: u64, role: Role, lifetime_epochs: u64) -> Layout {
-        Layout::of(Kind::Orbit(role), anchor_epoch, lifetime_epochs)
+        Layout::orbit_v0_plan(anchor_epoch, role, lifetime_epochs, Profile::Devnet, true)
+    }
+
+    /// The orbit-v0 layout of a key of `lifetime_epochs` made for a network of `profile`: the counted classes of
+    /// [`profile_class_leaves`], and the PTC window ([`ptc_window_leaves`]) unless `ptc` is false, which is
+    /// [`ORBIT_V0_MINIMAL`] (a cluster that makes smaller keys: they never vote in the PTC). Every operator derives the
+    /// same ranges from the same inputs.
+    pub fn orbit_v0_plan(anchor_epoch: u64, role: Role, lifetime_epochs: u64, profile: Profile, ptc: bool) -> Layout {
+        let mut layout = Layout::of(Kind::Orbit(role), anchor_epoch, lifetime_epochs);
+        let (proposer, preferences) = profile_class_leaves(lifetime_epochs, profile);
+        layout.class_leaves[RareClass::Proposer as usize] = proposer;
+        layout.class_leaves[RareClass::Preferences as usize] = preferences;
+        layout.class_leaves[RareClass::Ptc as usize] = if ptc { ptc_window_leaves(lifetime_epochs) } else { 0 };
+        layout.classes[RareClass::Ptc as usize] = layout.class_leaves[RareClass::Ptc as usize] > 0;
+        layout
     }
 
     fn of(kind: Kind, anchor_epoch: u64, lifetime_epochs: u64) -> Layout {
         let mut class_leaves = [default_class_leaves(lifetime_epochs); CLASSES];
         if matches!(kind, Kind::Orbit(_)) {
-            class_leaves[RareClass::Proposer as usize] = orbit_class_leaves(lifetime_epochs, PROPOSER_PACE_LEAVES);
-            class_leaves[RareClass::Preferences as usize] =
-                orbit_class_leaves(lifetime_epochs, PREFERENCES_PACE_LEAVES);
+            let (proposer, preferences) = profile_class_leaves(lifetime_epochs, Profile::Devnet);
+            class_leaves[RareClass::Proposer as usize] = proposer;
+            class_leaves[RareClass::Preferences as usize] = preferences;
             class_leaves[RareClass::Ptc as usize] = ptc_window_leaves(lifetime_epochs);
         }
         let layout = Layout {
@@ -440,6 +534,15 @@ impl Layout {
         self.allows(class) && class != RareClass::Attestation && self.class_leaves[class as usize] > 0
     }
 
+    /// The first leaf of the region of `class` under this layout: the PTC window of orbit-v0 from [`PTC_WINDOW_BASE`],
+    /// every other class from [`RareClass::base`].
+    pub fn class_base(&self, class: RareClass) -> u32 {
+        match (self.kind, class) {
+            (Kind::Orbit(_), RareClass::Ptc) => PTC_WINDOW_BASE,
+            _ => class.base(),
+        }
+    }
+
     /// How the duties of `class` get their leaves under this layout: the PTC of orbit-v0 is an epoch window
     /// ([`Layout::ptc_leaf`]), every other class as [`RareClass::allocation`].
     pub fn allocation(&self, class: RareClass) -> Allocation {
@@ -449,7 +552,8 @@ impl Layout {
         }
     }
 
-    /// The leaf of the PTC duty of `epoch` of an orbit-v0 key that starts at `start_epoch`: `base + (epoch − start)`,
+    /// The leaf of the PTC duty of `epoch` of an orbit-v0 key that starts at `start_epoch`:
+    /// `PTC_WINDOW_BASE + (epoch − start)`,
     /// one leaf per epoch of the key (at most one PTC seat per validator per epoch, [`ptc_window_leaves`]). It refuses
     /// a key without the PTC window, a gasper-v0 layout (counted PTC), an epoch before the start and one past the window.
     pub fn ptc_leaf(&self, epoch: u64, start_epoch: u64) -> Result<u32, String> {
@@ -463,7 +567,7 @@ impl Layout {
             .checked_sub(start_epoch)
             .ok_or_else(|| format!("epoch {epoch} is before the key's start epoch {start_epoch}"))?;
         match since < self.limit(RareClass::Ptc) as u64 {
-            true => Ok(RareClass::Ptc.base() + since as u32),
+            true => Ok(PTC_WINDOW_BASE + since as u32),
             false => Err(format!("epoch {epoch} is past the PTC window of the key")),
         }
     }
@@ -492,8 +596,12 @@ impl Layout {
     /// The layout with `class` covered by `leaves` leaves, 1 to [`CLASS_REGION`], the other classes as they are. A
     /// class that the layout does not have is refused.
     pub fn with_class_leaves(self, class: RareClass, leaves: u32) -> Result<Layout, String> {
-        if !(1..=CLASS_REGION).contains(&leaves) {
-            return Err(format!("the leaves of a class are 1 to {CLASS_REGION}, not {leaves}"));
+        let max = match self.allocation(class) {
+            Allocation::EpochWindow => RARE_BASE - ATTESTATION_BASE,
+            _ => CLASS_REGION,
+        };
+        if !(1..=max).contains(&leaves) {
+            return Err(format!("the leaves of a class are 1 to {max}, not {leaves}"));
         }
         if !self.allows(class) {
             return Err(format!("{} has no {class:?} class", self.id()));
@@ -512,7 +620,8 @@ impl Layout {
     pub fn id(&self) -> &'static str {
         match self.kind {
             Kind::Gasper => GASPER_V0,
-            Kind::Orbit(_) => ORBIT_V0,
+            Kind::Orbit(_) if self.has_class(RareClass::Ptc) => ORBIT_V0,
+            Kind::Orbit(_) => ORBIT_V0_MINIMAL,
         }
     }
 
@@ -574,7 +683,7 @@ impl Layout {
             return Err(format!("the key has no {class:?} class"));
         }
         match counter < self.limit(class) {
-            true => Ok(class.base() + counter),
+            true => Ok(self.class_base(class) + counter),
             false => Err(format!(
                 "the {class:?} class has used its {} leaves; rotate the key",
                 self.limit(class)
@@ -597,7 +706,7 @@ impl Layout {
         let rare = ALL_CLASSES
             .into_iter()
             .filter(|&class| self.has_class(class))
-            .map(|class| (class.base(), class.base() + self.limit(class) - 1));
+            .map(|class| (self.class_base(class), self.class_base(class) + self.limit(class) - 1));
         Ranges::new([vec![(POP_LEAF, self.one_off_end() - 1)], attestations, rare.collect()].concat())
     }
 
@@ -648,11 +757,13 @@ impl Layout {
     }
 }
 
-/// The boundaries of the logical regions of the layouts: the start of the attestation region, of each class region and
-/// the end of the last one. Below the first are the one-offs.
+/// The boundaries of the logical regions of the layouts: the start of the attestation region, of each class region, the
+/// end of the last one and the start of orbit-v0's PTC window. Below the first are the one-offs.
 fn region_boundaries() -> impl Iterator<Item = u64> {
     let classes = (0..=CLASSES as u64).map(|k| u64::from(RARE_BASE) + k * u64::from(CLASS_REGION));
-    std::iter::once(u64::from(ATTESTATION_BASE)).chain(classes)
+    std::iter::once(u64::from(ATTESTATION_BASE))
+        .chain(classes)
+        .chain(std::iter::once(u64::from(PTC_WINDOW_BASE)))
 }
 
 /// The partitions of the leaves of `ranges` by logical region: each range split at every region boundary inside it, so
@@ -672,10 +783,21 @@ pub fn partitions(ranges: &Ranges) -> Vec<(u32, u32)> {
     partitions
 }
 
+/// Fails unless the leaves of `ranges` fit the layout `name` ([`check_key_ranges`]), and a key of [`ORBIT_V0_MINIMAL`]
+/// covers no leaf of the PTC window, the check before a key of a named layout is generated.
+pub fn check_layout_ranges(name: &str, ranges: &Ranges) -> Result<(), String> {
+    one_off_end_of(name).ok_or_else(|| format!("the layout {name:?} is not known"))?;
+    check_key_ranges(ranges)?;
+    if name == ORBIT_V0_MINIMAL && ranges.as_slice().iter().any(|&(_, last)| last >= PTC_WINDOW_BASE) {
+        return Err(format!("a key of {ORBIT_V0_MINIMAL} has no PTC window"));
+    }
+    Ok(())
+}
+
 /// Fails unless the leaves of `ranges` fit the regions of the layouts, the check before a key is generated: every
 /// partition ([`partitions`]) is in one region, the one-offs start at the proof of possession and end below
 /// [`GASPER_ONE_OFF_END`], a class partition starts at the base of its class (a counter takes leaves from the base),
-/// and no leaf lies between the regions or past the last class.
+/// a PTC window partition starts at [`PTC_WINDOW_BASE`], and no leaf lies between the regions.
 pub fn check_key_ranges(ranges: &Ranges) -> Result<(), String> {
     for (first, last) in partitions(ranges) {
         let refuse = |why: &str| Err(format!("the leaf range [{first}, {last}] {why}"));
@@ -685,6 +807,10 @@ pub fn check_key_ranges(ranges: &Ranges) -> Result<(), String> {
             }
         } else if first >= ATTESTATION_BASE && last < RARE_BASE {
             // Any epochs of the attestation region.
+        } else if first >= PTC_WINDOW_BASE {
+            if first != PTC_WINDOW_BASE {
+                return refuse("does not start at the base of the PTC window");
+            }
         } else if first >= RARE_BASE {
             let class = (first - RARE_BASE) / CLASS_REGION;
             if class as usize >= CLASSES {
@@ -703,7 +829,8 @@ pub fn check_key_ranges(ranges: &Ranges) -> Result<(), String> {
 /// The regions do not overlap, and the last one ends within `MAX_KEYS` leaves of the tree.
 const _: () = assert!(POP_LEAF < ORBIT_ONE_OFF_END && ORBIT_ONE_OFF_END <= GASPER_ONE_OFF_END);
 const _: () = assert!(GASPER_ONE_OFF_END <= ATTESTATION_BASE && ATTESTATION_BASE < RARE_BASE);
-const _: () = assert!(RARE_BASE as u64 + CLASSES as u64 * CLASS_REGION as u64 <= 1 << 31);
+const _: () = assert!(RARE_BASE as u64 + CLASSES as u64 * CLASS_REGION as u64 <= PTC_WINDOW_BASE as u64);
+const _: () = assert!(PTC_WINDOW_BASE as u64 + (RARE_BASE - ATTESTATION_BASE) as u64 <= 1 << 32);
 const _: () = assert!(RARE_BASE.is_multiple_of(CLASS_REGION) && MIN_CLASS_LEAVES <= MAINNET_CLASS_LEAVES);
 const _: () = assert!(MAINNET_CLASS_LEAVES <= CLASS_REGION && MIN_CLASS_LEAVES.is_power_of_two());
 
@@ -933,8 +1060,10 @@ mod tests {
         let ranges = layout.key_ranges(ANCHOR + 1000, 64).unwrap();
         let a = ATTESTATION_BASE + 1000;
         let class = |k: u32| (RARE_BASE + (k << 16), RARE_BASE + (k << 16) + (1 << 14) - 1);
-        // A 3-year key: proposer and preferences of 2^14, no PTC window (longer than 2^16 epochs).
-        assert_eq!(ranges.as_slice(), [(0, 15), (a, a + 63), class(0), class(1)]);
+        // A 3-year key (the devnet profile): proposer and preferences of 2^14, and the PTC window of the key's lifetime
+        // in its own region past the classes.
+        let ptc = (PTC_WINDOW_BASE, PTC_WINDOW_BASE + LIFE as u32 - 1);
+        assert_eq!(ranges.as_slice(), [(0, 15), (a, a + 63), class(0), class(1), ptc]);
         assert_eq!(layout.attestation_leaf(ANCHOR + 1000), Ok(a));
         assert_eq!(layout.one_off_leaf(OneOff::ProofOfPossession), Ok(0));
         assert_eq!(layout.one_off_leaf(OneOff::DepositProof), Ok(1));
@@ -965,7 +1094,14 @@ mod tests {
         let ranges = both.key_ranges(ANCHOR + 1000, 64).unwrap();
         assert_eq!(
             ranges.as_slice(),
-            [(0, 15), (a, a + 63), class(0), class(1), class(2), class(4)]
+            [
+                (0, 15),
+                (a, a + 63),
+                class(0),
+                class(1),
+                class(4),
+                (PTC_WINDOW_BASE, PTC_WINDOW_BASE + (1 << 14) - 1)
+            ]
         );
         assert!(ranges.contains(both.attestation_leaf(ANCHOR + 1063).unwrap()));
         assert!(ranges.contains(both.rare_leaf(RareClass::Attestation, 0).unwrap()));
@@ -976,6 +1112,7 @@ mod tests {
         assert!(gasper.one_off_leaf(OneOff::Spare(253)).is_err());
         assert_eq!(one_off_end_of("gasper-v0"), Some(256));
         assert_eq!(one_off_end_of("orbit-v0"), Some(16));
+        assert_eq!(one_off_end_of("orbit-v0-minimal"), Some(16));
         assert_eq!(one_off_end_of("other"), None);
         assert!(
             Layout::gasper_v0(ANCHOR, LIFE)
@@ -995,7 +1132,10 @@ mod tests {
         assert_eq!(orbit.attestation_leaf(ANCHOR + 7), Ok(ATTESTATION_BASE + 7));
         assert!(!orbit.has_class(RareClass::Attestation));
         assert!(orbit.rare_leaf(RareClass::Attestation, 0).is_err());
-        assert!(!orbit.has_class(RareClass::Ptc));
+        assert!(
+            orbit.has_class(RareClass::Ptc),
+            "every key of the devnet profile has the PTC window"
+        );
         // A key that counts its orbit attestations, sized like the others by one override.
         let o = RareClass::Attestation.base();
         assert_eq!(o, RARE_BASE + (4 << 16));
@@ -1012,8 +1152,8 @@ mod tests {
                 (0, 15),
                 (a, a + 63),
                 prefix(RARE_BASE),
-                prefix(RareClass::Ptc.base()),
-                prefix(o)
+                prefix(o),
+                prefix(PTC_WINDOW_BASE)
             ]
         );
         // The orbit of epochs 7 and 9, learned two epochs ahead in any order: one leaf each. A PTC seat takes no counter
@@ -1055,8 +1195,8 @@ mod tests {
             (DEVNET_LIFETIME_EPOCHS, 4_096, 2_048, 12_600),
             (25_200, 4_096, 2_048, 25_200),
             (65_536, 8_192, 8_192, 65_536),
-            (65_537, 8_192, 8_192, 0),
-            (MAINNET_LIFETIME_EPOCHS, 16_384, 16_384, 0),
+            (65_537, 8_192, 8_192, 65_537),
+            (MAINNET_LIFETIME_EPOCHS, 16_384, 16_384, 246_544),
         ] {
             assert_eq!(
                 orbit_class_leaves(lifetime, PROPOSER_PACE_LEAVES),
@@ -1078,6 +1218,88 @@ mod tests {
         );
     }
 
+    /// The vectors of the mainnet profile, which charon's `eth2util/dvlayout` mirrors: `ceil(2 × 2 × 32 × L × 8,192 /
+    /// 35,000,000)` leaves for proposer and preferences alike, linear in the lifetime, from 16 to 2^16.
+    #[test]
+    fn the_mainnet_profile_sizes_the_counted_classes_from_the_proposal_rate() {
+        for (lifetime, leaves) in [
+            (1, 16),
+            (500, 16),
+            (DEVNET_LIFETIME_EPOCHS, 378),
+            (82_181, 2_463),
+            (MAINNET_LIFETIME_EPOCHS, 7_387),
+            (10_000_000, CLASS_REGION),
+        ] {
+            assert_eq!(mainnet_counted_class_leaves(lifetime), leaves, "mainnet {lifetime}");
+            assert_eq!(profile_class_leaves(lifetime, Profile::Mainnet), (leaves, leaves));
+        }
+        // The expected leaves of a maximum-balance validator are half the class: the margin is 2 at 35M ETH.
+        let expected = |lifetime: u64| 2.0 * 32.0 * lifetime as f64 * 8_192.0 / 35_000_000.0;
+        for lifetime in [DEVNET_LIFETIME_EPOCHS, 82_181, MAINNET_LIFETIME_EPOCHS] {
+            let ratio = mainnet_counted_class_leaves(lifetime) as f64 / expected(lifetime);
+            assert!((2.0..2.01).contains(&ratio), "margin {ratio} at {lifetime}");
+        }
+        // The devnet profile keeps the 8-week paces.
+        assert_eq!(
+            profile_class_leaves(DEVNET_LIFETIME_EPOCHS, Profile::Devnet),
+            (4_096, 2_048)
+        );
+        // An 8-week mainnet key with and without the PTC window, and the devnet key.
+        let count = |profile, ptc| {
+            Layout::orbit_v0_plan(0, Role::Core, DEVNET_LIFETIME_EPOCHS, profile, ptc)
+                .key_ranges(0, DEVNET_LIFETIME_EPOCHS)
+                .unwrap()
+                .count()
+        };
+        assert_eq!(count(Profile::Mainnet, true), 16 + 12_600 + 378 + 378 + 12_600);
+        assert_eq!(count(Profile::Mainnet, false), 16 + 12_600 + 378 + 378);
+        assert_eq!(count(Profile::Devnet, true), 31_360);
+        assert_eq!(count(Profile::Devnet, false), 18_760);
+        let minimal = Layout::orbit_v0_plan(0, Role::Core, DEVNET_LIFETIME_EPOCHS, Profile::Mainnet, false);
+        assert_eq!(minimal.id(), ORBIT_V0_MINIMAL);
+        assert!(!minimal.has_class(RareClass::Ptc));
+        assert!(minimal.ptc_leaf(5, 0).is_err());
+        let full = Layout::orbit_v0_plan(0, Role::Core, DEVNET_LIFETIME_EPOCHS, Profile::Mainnet, true);
+        assert_eq!(full.id(), ORBIT_V0);
+        // The named check refuses a minimal key that covers the PTC window, and passes the full key under its name.
+        let full_ranges = full.key_ranges(0, DEVNET_LIFETIME_EPOCHS).unwrap();
+        check_layout_ranges(ORBIT_V0, &full_ranges).unwrap();
+        assert!(check_layout_ranges(ORBIT_V0_MINIMAL, &full_ranges).is_err());
+        check_layout_ranges(
+            ORBIT_V0_MINIMAL,
+            &minimal.key_ranges(0, DEVNET_LIFETIME_EPOCHS).unwrap(),
+        )
+        .unwrap();
+        assert!(check_layout_ranges("orbit-v9", &full_ranges).is_err());
+    }
+
+    /// Every region of every profile's keys stays in its own region, for short and long keys: the one-offs below 2^4,
+    /// the attestation window in `[2^24, 2^30)`, each counted class in its 2^16 region from its base, and the PTC window
+    /// from 2^31 within the tree of height 32; so the ranges are disjoint and the key check passes.
+    #[test]
+    fn the_regions_of_every_profile_are_disjoint_and_fit_the_tree() {
+        for profile in [Profile::Mainnet, Profile::Devnet] {
+            for ptc in [true, false] {
+                for lifetime in [8, DEVNET_LIFETIME_EPOCHS, 65_537, 82_181, MAINNET_LIFETIME_EPOCHS] {
+                    let layout = Layout::orbit_v0_plan(ANCHOR, Role::Core, lifetime, profile, ptc);
+                    let ranges = layout.key_ranges(ANCHOR + 3, lifetime).unwrap();
+                    check_key_ranges(&ranges).unwrap();
+                    let parts = partitions(&ranges);
+                    assert_eq!(parts.len(), if ptc { 5 } else { 4 }, "{profile:?} {ptc} {lifetime}");
+                    assert_eq!(parts[0], (0, ORBIT_ONE_OFF_END - 1));
+                    assert!(parts[1].0 >= ATTESTATION_BASE && parts[1].1 < RARE_BASE);
+                    for (k, part) in parts[2..4].iter().enumerate() {
+                        let base = RARE_BASE + k as u32 * CLASS_REGION;
+                        assert!(part.0 == base && part.1 < base + CLASS_REGION);
+                    }
+                    if ptc {
+                        assert_eq!(parts[4], (PTC_WINDOW_BASE, PTC_WINDOW_BASE + lifetime as u32 - 1));
+                    }
+                }
+            }
+        }
+    }
+
     /// The PTC window of orbit-v0 gives each epoch of the key one leaf, `base + (epoch − start)`, and no counter: at most
     /// one PTC seat per validator per epoch (consensus-specs v1.7.5, specs/izar/beacon-chain.md: Izar's
     /// `get_active_validator_indices` is the attesting set, each attester sits in one slot's committees of an epoch, and
@@ -1088,7 +1310,8 @@ mod tests {
         let start = ANCHOR + 100;
         let layout = Layout::orbit_v0(ANCHOR, Role::Core, DEVNET_LIFETIME_EPOCHS);
         assert_eq!(layout.allocation(RareClass::Ptc), Allocation::EpochWindow);
-        let base = RareClass::Ptc.base();
+        let base = PTC_WINDOW_BASE;
+        assert_eq!(layout.class_base(RareClass::Ptc), base);
         assert_eq!(layout.ptc_leaf(start, start), Ok(base));
         assert_eq!(layout.ptc_leaf(start + 7, start), Ok(base + 7));
         assert_eq!(
@@ -1103,8 +1326,14 @@ mod tests {
         }
         // PTC duties take no counter in orbit-v0; gasper-v0 still plans them.
         assert!(layout.plan(&[0; CLASSES], &[duty(DutyKind::Ptc, 3)]).is_err());
+        // A 3-year key keeps its PTC window (its own region past the classes); a key that opted out has none.
+        let long = Layout::orbit_v0(ANCHOR, Role::Core, MAINNET_LIFETIME_EPOCHS);
+        assert_eq!(
+            long.ptc_leaf(start + MAINNET_LIFETIME_EPOCHS - 1, start),
+            Ok(base + MAINNET_LIFETIME_EPOCHS as u32 - 1)
+        );
         assert!(
-            Layout::orbit_v0(ANCHOR, Role::Core, MAINNET_LIFETIME_EPOCHS)
+            Layout::orbit_v0_plan(ANCHOR, Role::Core, DEVNET_LIFETIME_EPOCHS, Profile::Devnet, false)
                 .ptc_leaf(start, start)
                 .is_err()
         );
@@ -1124,7 +1353,7 @@ mod tests {
             )
             .unwrap();
         let ranges = full.key_ranges(0, DEVNET_LIFETIME_EPOCHS).unwrap();
-        assert_eq!(ranges.as_slice().len(), 3);
+        assert_eq!(ranges.as_slice().len(), 4);
         let class = |k: u32| (RARE_BASE + k * CLASS_REGION, RARE_BASE + (k + 1) * CLASS_REGION - 1);
         assert_eq!(
             partitions(&ranges),
@@ -1133,7 +1362,7 @@ mod tests {
                 (ATTESTATION_BASE, ATTESTATION_BASE + 12_599),
                 class(0),
                 class(1),
-                class(2)
+                (PTC_WINDOW_BASE, PTC_WINDOW_BASE + CLASS_REGION - 1)
             ]
         );
         check_key_ranges(&ranges).unwrap();
@@ -1152,6 +1381,8 @@ mod tests {
             vec![(RARE_BASE + 100, RARE_BASE + CLASS_REGION + 3)],
             vec![(RARE_BASE + 5 * CLASS_REGION, RARE_BASE + 5 * CLASS_REGION)],
             vec![(ATTESTATION_BASE - 1, ATTESTATION_BASE)],
+            // A PTC window that does not start at its base.
+            vec![(PTC_WINDOW_BASE + 3, PTC_WINDOW_BASE + 9)],
         ] {
             let ranges = Ranges::new(bad.clone()).unwrap();
             assert!(check_key_ranges(&ranges).is_err(), "{bad:?}");

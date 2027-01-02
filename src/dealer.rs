@@ -196,8 +196,7 @@ fn deal_from_seed(
     }
     let ranges = &spec.ranges;
     if let Some(name) = spec.layout.as_deref() {
-        crate::layout::one_off_end_of(name).ok_or_else(|| format!("the layout {name:?} is not known"))?;
-        crate::layout::check_key_ranges(ranges)?;
+        crate::layout::check_layout_ranges(name, ranges)?;
     }
     if let Some((first, last)) = spec.vrf_slots
         && first > last
