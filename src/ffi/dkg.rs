@@ -1513,8 +1513,9 @@ mod tests {
             (code, sizes.chain_batches),
             (crate::ffi::OK, (80 * 16_952u64).div_ceil(256))
         );
-        // The default devnet orbit-v0 key: with 1 MiB of headroom it needs 82,271,756 bytes, more than an empty 64 MiB
-        // mount (Docker's default /dev/shm) at N = 20, as does the gasper-v0 key above.
+        // The default devnet orbit-v0 key (proposer 4,096, preferences 2,048, PTC window 12,600): with 1 MiB of headroom
+        // it needs 153,461,036 bytes, more than an empty 64 MiB mount (Docker's default /dev/shm) at N = 20, as does the
+        // gasper-v0 key above.
         let orbit = crate::layout::Layout::orbit_v0(0, crate::layout::Role::Core, DEVNET_LIFETIME_EPOCHS)
             .key_ranges(0, DEVNET_LIFETIME_EPOCHS)
             .unwrap();
@@ -1525,6 +1526,6 @@ mod tests {
             .collect();
         let code = unsafe { tlxmss_dkg_sizes(orbit.as_ptr(), orbit.len(), 0, &mut sizes, null_mut(), 0) };
         assert_eq!(code, crate::ffi::OK);
-        assert_eq!((sizes.leaves, sizes.staged_tree_bytes), (16_712, 81_223_180));
+        assert_eq!((sizes.leaves, sizes.staged_tree_bytes), (31_360, 152_412_460));
     }
 }
