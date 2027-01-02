@@ -684,8 +684,9 @@ pub fn encrypt(secret: &[u8], fields: &[u8], password: &[u8], kdf: Kdf) -> Crypt
     encrypt_with(secret, fields, password, kdf, &fixed.salt, &fixed.iv)
 }
 
-/// [`encrypt`], with this salt and IV: for test vectors only.
-pub fn encrypt_with(secret: &[u8], fields: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], iv: &[u8; 16]) -> Crypto {
+/// [`encrypt`], with this salt and IV. Private: a reused salt or IV weakens every keystore that shares it, so only
+/// [`encrypt`] (fresh random values) and the test vectors (`Keystore::new_with`, test builds only) reach it.
+fn encrypt_with(secret: &[u8], fields: &[u8], password: &[u8], kdf: Kdf, salt: &[u8; 32], iv: &[u8; 16]) -> Crypto {
     let kdf = match kdf {
         Kdf::Scrypt { log_n, r, p } => Module {
             function: "scrypt".into(),
@@ -774,11 +775,17 @@ fn check_version_scheme(version: Option<u64>, scheme: Option<&str>) -> Result<()
 impl Keystore {
     /// A new keystore of `share` under `password`, with a random salt, IV and UUID.
     pub fn new(share: &Share, public: &Public, password: &str, kdf: Kdf) -> Keystore {
-        Keystore::new_with(share, public, password, kdf, &Fixed::random())
+        Keystore::with_fixed(share, public, password, kdf, &Fixed::random())
     }
 
-    /// A new keystore of `share` under `password`, with the salt, IV and UUID of `fixed`.
-    pub fn new_with(share: &Share, public: &Public, password: &str, kdf: Kdf, fixed: &Fixed) -> Keystore {
+    /// A new keystore of `share` under `password`, with the salt, IV and UUID of `fixed`: for the test vectors only, so
+    /// it exists in test builds alone.
+    #[cfg(test)]
+    pub(crate) fn new_with(share: &Share, public: &Public, password: &str, kdf: Kdf, fixed: &Fixed) -> Keystore {
+        Keystore::with_fixed(share, public, password, kdf, fixed)
+    }
+
+    fn with_fixed(share: &Share, public: &Public, password: &str, kdf: Kdf, fixed: &Fixed) -> Keystore {
         Keystore {
             crypto: encrypt_with(
                 &share.bytes(),
@@ -942,33 +949,81 @@ mod tests {
     use crate::keystore::*;
     use crate::node::store::tests::temp_dir;
 
-    /// The scrypt and PBKDF2 test vectors of ERC-8519, which encrypt the account seed of ERC-8517 test case 0.
-    const SCRYPT: &str = r#"{"crypto":{"kdf":{"function":"scrypt","params":{"dklen":64,"n":262144,"p":1,"r":8,"salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003"},"cipher":{"function":"aes-256-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2"}},"description":"This is a test keystore that uses scrypt to secure the secret.","scheme":"leanxmss","pubkey":"9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04","path":"m/5326/3600/1/0/0","uuid":"8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60","version":5}"#;
-    const PBKDF2: &str = r#"{"crypto":{"kdf":{"function":"pbkdf2","params":{"dklen":64,"c":262144,"prf":"hmac-sha256","salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168"},"cipher":{"function":"aes-256-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8"}},"description":"This is a test keystore that uses PBKDF2 to secure the secret.","scheme":"leanxmss","pubkey":"9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04","path":"m/5326/3600/1/0/0","uuid":"3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34","version":5}"#;
+    /// The scrypt, PBKDF2 and builder test vectors of ERC-8519 (merged text, `ERCS/erc-8519.md`, "Test Cases"). The
+    /// validators encrypt the account seed of ERC-8517 test case 0 (`m/5326/3600/1/0/0/0`), the builder that of test
+    /// case 2 (`m/5326/3600/1/1/0/0`).
+    const SCRYPT: &str = r#"{"crypto":{"kdf":{"function":"scrypt","params":{"dklen":64,"n":262144,"p":1,"r":8,"salt":"cf891b609508bcbb105fd9147f881d9c9e195e1bbd5817b7185be614015de811"},"message":""},"checksum":{"function":"sha256","params":{},"message":"65b3997a19b966955ccbcbc6ceacb60c8cd0aaddb85d3bc9b19de0d5f4c74bbb"},"cipher":{"function":"aes-256-ctr","params":{"iv":"757fb40f98a9654c92ac2497f32d3e46"},"message":"1eff6e1449779c95f5d2c99d3eb9d6a9a741fdbb8b0cb5a8cec360a4ebf343e1"}},"description":"This is a test keystore that uses scrypt to secure the secret.","scheme":"leanxmss","chain_id":1,"role":0,"pubkey":"a0269a5e0a6e89aa7d01e5b71fa2d2b1796734a007d57ef201f937965ddd48441e9ab761923d6b4f","vrf_root":"52ab4f181f3a989d155dbe786814ad2be2f74e5321ce908cc2ab1c5df996f3f2dc01c333f8dffd3f","path":"m/5326/3600/1/0/0/0","uuid":"8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60","version":5}"#;
+    const PBKDF2: &str = r#"{"crypto":{"kdf":{"function":"pbkdf2","params":{"dklen":64,"c":262144,"prf":"hmac-sha256","salt":"794c69e6325692f74cfa6c9c5ec9c9675e5d6027a02acf6152fffc5924cec4eb"},"message":""},"checksum":{"function":"sha256","params":{},"message":"ad26a4489b8010e3bfe4f102e2686fe16f6a4a9e3efdcbc4a26836723e8cb30f"},"cipher":{"function":"aes-256-ctr","params":{"iv":"9e52c11a7896584fcb7adced787c1b07"},"message":"1351dd9ec0b3b38451fb2873e62caea09e200ec01c9f2fb8243dd27c6ada90bb"}},"description":"This is a test keystore that uses PBKDF2 to secure the secret.","scheme":"leanxmss","chain_id":1,"role":0,"pubkey":"a0269a5e0a6e89aa7d01e5b71fa2d2b1796734a007d57ef201f937965ddd48441e9ab761923d6b4f","vrf_root":"52ab4f181f3a989d155dbe786814ad2be2f74e5321ce908cc2ab1c5df996f3f2dc01c333f8dffd3f","path":"m/5326/3600/1/0/0/0","uuid":"3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34","version":5}"#;
+    const BUILDER: &str = r#"{"crypto":{"kdf":{"function":"pbkdf2","params":{"dklen":64,"c":262144,"prf":"hmac-sha256","salt":"e1c1abd3a7d8834ed4cbc2a3fc06c25c069b436d8ec3245ced8ebba9c2ba7288"},"message":""},"checksum":{"function":"sha256","params":{},"message":"ac27fcb66a942c3a144363b55a168e6cb68b0e98c70a24d930eb87f18df44190"},"cipher":{"function":"aes-256-ctr","params":{"iv":"8464b4ab65957a6ff69e6f86664e876f"},"message":"67d50f570d7397a9248f459ec6fedc95befca08af74fa59bc73bdddf09dcaa7a"}},"description":"This is a test keystore for a builder that uses PBKDF2 to secure the secret.","scheme":"leanxmss","chain_id":1,"role":1,"pubkey":"ab64f6242ab6f940b5aef800a76804a47858437b985486d0f4e0a1d95a0e2042faa5c5693cd3702c","path":"m/5326/3600/1/1/0/0","uuid":"4cd4b4de-6875-4032-95e6-0c0920d4ea32","version":5}"#;
     static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::test_passwords::password("erc"));
-    const SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
+    const SEED: &str = "ee1d40066f53bd0d20a88ab57c1280de92664310e9d761cbbdaeca74a4f423ee";
+    const BUILDER_SEED: &str = "470b58a1f4c83393bb23a1624580572e97498ee71db90638020242ba5e32dfb8";
 
     /// A cheap KDF for the tests.
     const FAST: Kdf = Kdf::Scrypt { log_n: 4, r: 8, p: 1 };
 
-    /// The key derivation and the cipher of ERC-8519 on both of its test vectors: the password, the KDF and AES-256-CTR
-    /// give the vectors' account seed. The checksum differs by design ([`Public::checksum_fields`]), so it isn't
-    /// compared.
+    /// ERC-8519's password verification for a whole key, for its test vectors only (this crate reads threshold shares,
+    /// whose checksum adds the ciphertext's length and the share's fields): `SHA256(DK_slice | iv | cipher_message |
+    /// pubkey | vrf_root | BE32(chain_id) | BE32(role) | BE32(xmss_log_lifetime) | BE32(vrf_log_lifetime))`, where a
+    /// builder has no `vrf_root` and no VRF lifetime, and an omitted lifetime counts as 32.
+    fn erc_8519_checksum(value: &Value, key: &[u8; DKLEN]) -> [u8; 32] {
+        let bytes = |field: &str| hex::decode(value[field].as_str().unwrap()).unwrap();
+        let be32 = |field: &str, default: u64| (value[field].as_u64().unwrap_or(default) as u32).to_be_bytes();
+        let crypto = &value["crypto"];
+        let mut pre_image = key[32..].to_vec();
+        pre_image.extend(hex::decode(crypto["cipher"]["params"]["iv"].as_str().unwrap()).unwrap());
+        pre_image.extend(hex::decode(crypto["cipher"]["message"].as_str().unwrap()).unwrap());
+        pre_image.extend(bytes("pubkey"));
+        let validator = value["role"] == 0;
+        if validator {
+            pre_image.extend(bytes("vrf_root"));
+        }
+        pre_image.extend(be32("chain_id", 0));
+        pre_image.extend(be32("role", 0));
+        pre_image.extend(be32("xmss_log_lifetime", 32));
+        if validator {
+            pre_image.extend(be32("vrf_log_lifetime", 32));
+        }
+        Sha256::digest(&pre_image).into()
+    }
+
+    /// ERC-8519's three test vectors: the password, the KDF and AES-256-CTR give each vector's account seed, and its
+    /// password verification (the checksum) holds. Changing the IV, the VRF root or the network fails it.
     #[test]
-    fn the_kdf_and_cipher_decrypt_both_test_vectors_of_erc_8519() {
+    fn the_erc_8519_test_vectors_decrypt_and_verify() {
         let password = encode_password(&PASSWORD);
         assert_eq!(hex::encode(&password), "7465737470617373776f7264f09f9491");
-        for json in [SCRYPT, PBKDF2] {
+        for (json, seed) in [(SCRYPT, SEED), (PBKDF2, SEED), (BUILDER, BUILDER_SEED)] {
             let value: Value = serde_json::from_str(json).unwrap();
             let crypto: Crypto = serde_json::from_value(value["crypto"].clone()).unwrap();
             let key = decryption_key(&password, &crypto.kdf).unwrap();
+            assert_eq!(hex::encode(erc_8519_checksum(&value, &key)), crypto.checksum.message);
             let iv: [u8; 16] = hex::decode(crypto.cipher.params["iv"].as_str().unwrap())
                 .unwrap()
                 .try_into()
                 .unwrap();
             let mut bytes = hex::decode(&crypto.cipher.message).unwrap();
             apply_keystream(&key, &iv, &mut bytes);
-            assert_eq!(hex::encode(bytes), SEED);
+            assert_eq!(hex::encode(bytes), seed);
+
+            let changed = |edit: &dyn Fn(&mut Value)| {
+                let mut value = value.clone();
+                edit(&mut value);
+                hex::encode(erc_8519_checksum(&value, &key)) != crypto.checksum.message
+            };
+            assert!(changed(&|v| {
+                let iv = v["crypto"]["cipher"]["params"]["iv"].as_str().unwrap().to_owned();
+                let last = u8::from_str_radix(&iv[30..], 16).unwrap() ^ 1;
+                v["crypto"]["cipher"]["params"]["iv"] = json!(format!("{}{last:02x}", &iv[..30]));
+            }));
+            assert!(changed(&|v| v["chain_id"] = json!(2)));
+            assert!(!changed(&|v| v["xmss_log_lifetime"] = json!(32)));
+            if value["role"] == 0 {
+                assert!(changed(&|v| {
+                    let root = v["vrf_root"].as_str().unwrap().to_owned();
+                    v["vrf_root"] = json!(format!("53{}", &root[2..]));
+                }));
+            }
         }
     }
 
