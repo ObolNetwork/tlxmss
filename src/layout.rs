@@ -69,8 +69,9 @@
 //! [`Layout::ptc_leaf`]) in its own region from [`PTC_WINDOW_BASE`]: the leaf of epoch `e` is
 //! `PTC_WINDOW_BASE + (e − start_epoch)`, with no counter, for a key of any lifetime. A validator holds at most one PTC
 //! seat per epoch whatever the sizes, and a core validator holds one in about 28 % of epochs at v1.7.5 (about 3,580 in
-//! 8 weeks, 70,000 in 3 years), more on small networks, so a counter class would run out. A cluster constrained by
-//! key-generation traffic can leave the window out (`ptc: false`): its keys never vote in the PTC.
+//! 8 weeks, 70,000 in 3 years), more on small networks, so a counter class would run out. A cluster that wants smaller,
+//! faster keys uses [`ORBIT_V0_MINIMAL`]: the same regions without the PTC window, so its keys never vote in the PTC,
+//! which earns no rewards.
 //!
 //! A leaf guard ([`crate::guard`]) keeps a window of 64 leaves per partition, so attestations may complete out of order
 //! within 64 epochs, and counted duties within 64 duties.
@@ -124,6 +125,10 @@ pub const GASPER_V0: &str = "gasper-v0";
 
 /// The name of the layout for the consensus-specs `pq-orbit` branch (core and orbit attesters, no aggregation).
 pub const ORBIT_V0: &str = "orbit-v0";
+
+/// The name of orbit-v0 without the PTC window: the same regions, and keys that never vote in the payload timeliness
+/// committee (which earns no rewards), about half the leaves. A cluster chooses it to make keys faster.
+pub const ORBIT_V0_MINIMAL: &str = "orbit-v0-minimal";
 
 /// The leaf of the proof of possession (EIP-8483), a canonical message.
 pub const POP_LEAF: u32 = 0;
@@ -186,7 +191,7 @@ impl OneOff {
 pub fn one_off_end_of(name: &str) -> Option<u32> {
     match name {
         GASPER_V0 => Some(GASPER_ONE_OFF_END),
-        ORBIT_V0 => Some(ORBIT_ONE_OFF_END),
+        ORBIT_V0 | ORBIT_V0_MINIMAL => Some(ORBIT_ONE_OFF_END),
         _ => None,
     }
 }
@@ -482,9 +487,9 @@ impl Layout {
     }
 
     /// The orbit-v0 layout of a key of `lifetime_epochs` made for a network of `profile`: the counted classes of
-    /// [`profile_class_leaves`], and the PTC window ([`ptc_window_leaves`]) unless `ptc` is false (a cluster that
-    /// opts out of the PTC to save key generation: its keys never vote in it). Every operator derives the same ranges
-    /// from the same inputs.
+    /// [`profile_class_leaves`], and the PTC window ([`ptc_window_leaves`]) unless `ptc` is false, which is
+    /// [`ORBIT_V0_MINIMAL`] (a cluster that makes smaller keys: they never vote in the PTC). Every operator derives the
+    /// same ranges from the same inputs.
     pub fn orbit_v0_plan(anchor_epoch: u64, role: Role, lifetime_epochs: u64, profile: Profile, ptc: bool) -> Layout {
         let mut layout = Layout::of(Kind::Orbit(role), anchor_epoch, lifetime_epochs);
         let (proposer, preferences) = profile_class_leaves(lifetime_epochs, profile);
@@ -615,7 +620,8 @@ impl Layout {
     pub fn id(&self) -> &'static str {
         match self.kind {
             Kind::Gasper => GASPER_V0,
-            Kind::Orbit(_) => ORBIT_V0,
+            Kind::Orbit(_) if self.has_class(RareClass::Ptc) => ORBIT_V0,
+            Kind::Orbit(_) => ORBIT_V0_MINIMAL,
         }
     }
 
@@ -775,6 +781,17 @@ pub fn partitions(ranges: &Ranges) -> Vec<(u32, u32)> {
         partitions.push((start as u32, last));
     }
     partitions
+}
+
+/// Fails unless the leaves of `ranges` fit the layout `name` ([`check_key_ranges`]), and a key of [`ORBIT_V0_MINIMAL`]
+/// covers no leaf of the PTC window, the check before a key of a named layout is generated.
+pub fn check_layout_ranges(name: &str, ranges: &Ranges) -> Result<(), String> {
+    one_off_end_of(name).ok_or_else(|| format!("the layout {name:?} is not known"))?;
+    check_key_ranges(ranges)?;
+    if name == ORBIT_V0_MINIMAL && ranges.as_slice().iter().any(|&(_, last)| last >= PTC_WINDOW_BASE) {
+        return Err(format!("a key of {ORBIT_V0_MINIMAL} has no PTC window"));
+    }
+    Ok(())
 }
 
 /// Fails unless the leaves of `ranges` fit the regions of the layouts, the check before a key is generated: every
@@ -1095,6 +1112,7 @@ mod tests {
         assert!(gasper.one_off_leaf(OneOff::Spare(253)).is_err());
         assert_eq!(one_off_end_of("gasper-v0"), Some(256));
         assert_eq!(one_off_end_of("orbit-v0"), Some(16));
+        assert_eq!(one_off_end_of("orbit-v0-minimal"), Some(16));
         assert_eq!(one_off_end_of("other"), None);
         assert!(
             Layout::gasper_v0(ANCHOR, LIFE)
@@ -1237,9 +1255,22 @@ mod tests {
         assert_eq!(count(Profile::Mainnet, false), 16 + 12_600 + 378 + 378);
         assert_eq!(count(Profile::Devnet, true), 31_360);
         assert_eq!(count(Profile::Devnet, false), 18_760);
-        let opted_out = Layout::orbit_v0_plan(0, Role::Core, DEVNET_LIFETIME_EPOCHS, Profile::Mainnet, false);
-        assert!(!opted_out.has_class(RareClass::Ptc));
-        assert!(opted_out.ptc_leaf(5, 0).is_err());
+        let minimal = Layout::orbit_v0_plan(0, Role::Core, DEVNET_LIFETIME_EPOCHS, Profile::Mainnet, false);
+        assert_eq!(minimal.id(), ORBIT_V0_MINIMAL);
+        assert!(!minimal.has_class(RareClass::Ptc));
+        assert!(minimal.ptc_leaf(5, 0).is_err());
+        let full = Layout::orbit_v0_plan(0, Role::Core, DEVNET_LIFETIME_EPOCHS, Profile::Mainnet, true);
+        assert_eq!(full.id(), ORBIT_V0);
+        // The named check refuses a minimal key that covers the PTC window, and passes the full key under its name.
+        let full_ranges = full.key_ranges(0, DEVNET_LIFETIME_EPOCHS).unwrap();
+        check_layout_ranges(ORBIT_V0, &full_ranges).unwrap();
+        assert!(check_layout_ranges(ORBIT_V0_MINIMAL, &full_ranges).is_err());
+        check_layout_ranges(
+            ORBIT_V0_MINIMAL,
+            &minimal.key_ranges(0, DEVNET_LIFETIME_EPOCHS).unwrap(),
+        )
+        .unwrap();
+        assert!(check_layout_ranges("orbit-v9", &full_ranges).is_err());
     }
 
     /// Every region of every profile's keys stays in its own region, for short and long keys: the one-offs below 2^4,

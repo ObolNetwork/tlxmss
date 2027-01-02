@@ -221,11 +221,6 @@ struct DealArgs {
         help = "The network sizing of orbit-v0's proposer and preferences classes: mainnet (large networks) or devnet"
     )]
     profile: ProfileName,
-    #[arg(
-        long,
-        help = "orbit-v0 keys without the PTC window (for clusters constrained by key-generation traffic)"
-    )]
-    no_ptc: bool,
     #[arg(long, help = "The anchor epoch of the layout, the network's PQ fork epoch")]
     anchor_epoch: u64,
     #[arg(
@@ -276,6 +271,8 @@ enum LayoutName {
     GasperV0,
     #[value(name = "orbit-v0")]
     OrbitV0,
+    #[value(name = "orbit-v0-minimal")]
+    OrbitV0Minimal,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -323,7 +320,7 @@ fn deal(args: DealArgs) {
     let start = args.start_epoch.unwrap_or(args.anchor_epoch);
     let (mut layout, role) = match args.layout {
         LayoutName::GasperV0 => (Layout::gasper_v0(args.anchor_epoch, args.lifetime_epochs), None),
-        LayoutName::OrbitV0 => {
+        LayoutName::OrbitV0 | LayoutName::OrbitV0Minimal => {
             let (role, name) = match args.role {
                 RoleName::Core => (Role::Core, "core"),
                 RoleName::Orbit => (Role::Orbit, "orbit"),
@@ -333,7 +330,13 @@ fn deal(args: DealArgs) {
                 ProfileName::Devnet => tlxmss::layout::Profile::Devnet,
             };
             (
-                Layout::orbit_v0_plan(args.anchor_epoch, role, args.lifetime_epochs, profile, !args.no_ptc),
+                Layout::orbit_v0_plan(
+                    args.anchor_epoch,
+                    role,
+                    args.lifetime_epochs,
+                    profile,
+                    matches!(args.layout, LayoutName::OrbitV0),
+                ),
                 Some(name.to_string()),
             )
         }
